@@ -8,38 +8,44 @@
 
 ## 1. 项目是什么
 
-在一台 **Apple Silicon Mac（128 GiB 为设计点）** 上跑**完整、未剪枝**的
-GLM-5.3-flash（≈306 GiB）/ DeepSeek-V4.1-Flash-1017（≈475 GiB）/
-MiniMax-M3.1-Flash（≈233 GiB）：一个 C 二进制，按发布原样读 checkpoint
-（不转换、不剪枝、top-k 不降），内置 OpenAI 兼容服务端 + 单页控制台 + 模型库 + 2 个 H5 应用。
-权重留在 SSD 上流式读，每个 token 真正过总线的只有几 GB —— 这就是项目名"灯芯"的意思。
+CWICK 在 Apple Silicon Mac 上实现了 **十个 checkpoint**：六个文本/多模态模型
+（GLM-5.3-flash、DeepSeek-V4.1-Flash-1017、MiniMax-M3.1-Flash、Qwen3.5-9B、
+Inkling-2-Mini、WeMM-Video-35BA3B）和四条生成/语音管线（MiniMax-H3-Image、
+MiniMax-H3、MiniMax-Music3、Sophon-Realtime-32B-Tag）。一个 C 二进制按发布原样读
+checkpoint，不在运行时转换、不剪枝，内置 OpenAI 兼容服务端、单页控制台、模型库和五个
+H5 应用。
+大型文本模型的权重留在 SSD 上流式读，稠密及较小的多模态模型整份常驻。
 
-产品由两件事定义，而且这两件都是硬约束而不是愿景：checkpoint **整份跑**（不剪枝、
-不降 top-k、不降精度）在一台 128 GiB 的机器上；常驻模型**有两种用法**——OpenAI 兼容
-服务端，以及 `POST /v1/systemone`，它从一次 prefill 的分布里读出类型化决策，于是同一份
-权重不必重训、不必换调用栈就成了一个基于概率的决策服务。
+**十个 checkpoint 同一时刻只常驻一个模型。** 文本/多模态 checkpoint 整份运行：
+不剪枝、不降 top-k、不降精度。常驻模型可通过 OpenAI 兼容 API 使用；启用 `--jev` 后还可
+调用 `POST /v1/systemone`，从一次 prefill 的分布里读出类型化决策，不做 decode。图像、
+视频、音乐和语音管线共用同一常驻槽位，加载前先释放前一个模型。
 
-本机实测 decode 是 3.63 / 2.78 / 1.48 tok/s（`--backend metal`，走完整 API 请求）。
-拉开差距的是每步字节数对上 123.5 GB/s 的内存读上限，不是少了一个优化——数字与推导都在
-`docs/PERF.zh-CN.md`。
+GLM / DeepSeek / MiniMax 的本机实测 decode 为 3.63 / 2.78 / 1.48 tok/s
+（`--backend metal`，走完整 API 请求）。WeMM 等当前实测数据见 `docs/PERF.md`，
+WeMM 数据汇总在第 3 节。
 
 ## 2. 硬约束（动手前先读，这些不是建议）
 
-- **只用 C**。C11 + 两个 Objective-C 文件（`src/metal_objc.m`，专家/主干 GEMV 的 Metal 桥；
-  `src/q35_gpu.m`，Qwen3.5 整步前向的 encode 层）。链接的
-  只有 macOS 系统框架（Accelerate / Metal / CoreImage / ImageIO / CoreGraphics）
-  与系统 `sqlite3`（`Makefile:15-16`）。不引入第三方库、不用 Python、没有权重转换步骤。
-  一次性验证工具也写纯 C（`tools/*.c`），shell 只负责驱动编译与运行。
-- **五条模型路径**：各自持有加载器、前向与 prompt 模板，只共享进程、采样器和服务器。
-  加一个模型是「再加一条」，不是重写其它四条。
+- **只用 C**。C11 + 七个 Objective-C 文件（`src/metal_objc.m`、`src/q35_gpu.m`、
+  `src/h3_gpu.m`、`src/h3v_gpu.m`、`src/h3v_mp4.m`、`src/wemm_decode.m`、`src/qr.m`），
+  用于 Metal 桥、原生媒体解码和二维码。只链接 macOS 系统框架（Accelerate / Metal /
+  Foundation / CoreImage / ImageIO / CoreGraphics / CoreVideo / CoreMedia /
+  VideoToolbox / AudioToolbox / AVFoundation）与系统 `sqlite3` / `libcurl`
+  （`Makefile:15-19`）。不引入第三方库、不用 Python、没有运行时权重转换步骤；
+  Music3 使用预处理后的 checkpoint 布局。一次性验证工具也写纯 C（`tools/*.c`），
+  shell 只负责驱动编译与运行。
+- **十条 checkpoint 路径**：六个文本/多模态后端和四条生成/语音管线共享进程、采样器和
+  服务器。同一时刻只常驻一个 checkpoint 或管线；切换时先释放旧模型再加载新模型。
+  各自持有加载器、前向路径及 prompt 或请求契约。加一个是「再加一条」，不是重写已有路径。
   - GLM-5.3-flash：`spine.c`（常驻权重/内存计划）、`engine.c`（请求→prefill/decode）、
     `attention.c`（MLA/GQA/DeltaNet）、`moe.c`（路由 + 专家 GEMV/GEMM）；
   - DeepSeek-V4.1：`ds_model.c` / `ds_engine.c` / `ds_ops.c` / `ds_quant.c` / `ds_prompt.c`；
   - MiniMax-M3.1：`mm_model.c` / `mm_engine.c` / `mm_prompt.c`（+ `mm.h`）；
   - Qwen3.5：`q35_model.c` / `q35_engine.c` / `q35_prompt.c`（+ `q35.h`），GPU decode 步在
     `q35_gpu.c` / `q35_gpu.m` / `q35_shader.c`。32 层里 24 层是
-    Gated DeltaNet 的稠密 BF16，不流式读盘、不需要专家缓存。它是唯一小到能整份放进核里的
-    checkpoint：`q35_model_open` 在尺寸策略允许时把 17.98 GiB 全部装入并 wire（连 KV /
+    Gated DeltaNet 的稠密 BF16，不流式读盘、不需要专家缓存。它小到可以整份放进核里：
+    `q35_model_open` 在尺寸策略允许时把 17.98 GiB 全部装入并 wire（连 KV /
     DeltaNet 状态一起），prefill 则按 value head（delta 递推）并行——这段原本占 prefill 的 58%
     且只用一个核。attention 是**两次 GEMM**（score 与 output）走 Accelerate，因果掩码以
     -1e30 写进矩形里、softmax 的参数不变；手写分块在同一形状上只有 22 GMAC/s，cblas 是 750
@@ -77,11 +83,22 @@ MiniMax-M3.1-Flash（≈233 GiB）：一个 C 二进制，按发布原样读 che
     常驻，图像 prefill 把激活专家即时反量化到临时 BF16 缓冲，decode 使用打包
     Metal。Chat Completions、Responses 和 Anthropic Messages 共用同一套文本/图像/工具
     prompt 路径。
-  接一个新模型 = 新加载器 + 新反量化 + 新 prompt 模板 + 新内核，**不是改一个 config**。
+  - WeMM-Video-35BA3B：`wemm_model.c` / `wemm_engine.c` / `wemm_prompt.c` /
+    `wemm_media.c` / `wemm_vision.c` / `wemm_audio.c` / `wemm_decode.m`（+ `wemm*.h`）。
+    完整 BF16 ≈67.39 GiB；40 层 Qwen3.5-MoE（30 Gated DeltaNet + 10 GQA）、
+    256 experts top-8，另有 ViT、Whisper/Q-Former 音频塔和原生视频解码。文本/图像/音频/
+    视频共用一条有序 prompt 路径，支持 Chat Completions、Responses、Anthropic Messages
+    和 System One。
+  - 生成/语音：MiniMax-H3-Image（`h3*.c/.m`，`/v1/images/generations` 与
+    `/v1/images/edits`）、MiniMax-H3（`h3v*.c/.m`，`/v1/videos`）、MiniMax-Music3
+    （`music.c`，`/v1/generate`）、Sophon-Realtime-32B-Tag（`rt_*.c`，`/v1/realtime`）。
+    它们与六个文本/多模态后端共用同一单常驻槽位。
+  接一个新 checkpoint = 新加载器 + 所需反量化 + 新 prompt 或请求契约 + 新内核，
+  **不是改一个 config**。
 - **质量铁律**：top-k 取 checkpoint 自己的 `num_experts_per_token`，专家不剪、
   embedding 不共享、缺分片 fail closed（宁可起不来，也不悄悄跑小一号的模型）。
-- **文档口径**：注释与文档只写机制和实测数字，**不写参考过哪些工程**。
-  `goal.md`「文档规范」一节把这当作硬约束，代码注释、`docs/`、`README` 三处都算。
+- **文档口径**：注释与文档只写机制和实测数字，**不写参考过哪些工程**。这是硬约束，
+  代码注释、`docs/`、`README` 和这两份交接文件都算。
 - **文档双语**：`docs/X.md`（英文）+ `docs/X.zh-CN.md`（中文），第 3 行是同一行切换器；
   `README.md` / `README.zh-CN.md` 同理。新增文档要么同时给两版，要么别加。
 
@@ -89,16 +106,36 @@ MiniMax-M3.1-Flash（≈233 GiB）：一个 C 二进制，按发布原样读 che
 
 ### ✅ 已落地
 
-- 三个 checkpoint 端到端：加载 + `/v1/models` + 生成 + 切换，逐位验证过
-  （DeepSeek 全链路 0 误差；GLM 走 `doctor` 结构校验，见 `docs/PRECISION*.md`）。
-- Inkling-2-Mini 走 Metal：完整循环模型与视觉塔常驻并 wired，三种聊天方言和
-  `/v1/systemone` 支持文本/图像理解，支持流式/非流式工具调用、工具结果回放和
-  Web 图片上传。正确性锚点与全链路数据见 `docs/PERF.md`；前向修复见
-  `docs/DECISIONS.md` §117，打包/图像策略与 GPU attention A/B 见 §118。GPU
-  attention 仅显式开启（`CWICK_IK_GPU_ATTN=1`），默认走已验证正确性的 CPU 路径。
-- 内置 Web 输入区支持多张本地图片，使用有容量上限的 IndexedDB 保存 blob，并在
-  Chat Completions、Responses、Anthropic Messages 中回放；也可提交仅含图片的
-  System One 选择题，问题和选项由页面配置。
+- 十个 checkpoint 已端到端接通：六个文本/多模态后端（GLM、DeepSeek、MiniMax-M3.1、
+  Qwen3.5-9B、Inkling-2-Mini、WeMM-Video-35BA3B）加 MiniMax-H3-Image、MiniMax-H3、
+  MiniMax-Music3、Sophon-Realtime-32B-Tag。都走 `/v1/models` 和同一套校验后切换路径，
+  同一时刻只常驻一个。DeepSeek 在已验证链路中逐位一致；GLM 走 `doctor` 结构校验
+  （见 `docs/PRECISION*.md`）。
+- Inkling-2-Mini 走 Metal：完整循环模型与视觉塔常驻并 wired，Chat Completions、
+  Responses、Anthropic Messages 和 `/v1/systemone` 支持文本/图像理解，支持流式/
+  非流式工具调用、工具结果回放和 Web 图片上传。正确性锚点与全链路数据见
+  `docs/PERF.md`；前向修复见 `docs/DECISIONS.md` §117，打包/图像策略与 GPU attention
+  A/B 见 §118。GPU attention 仅显式开启（`CWICK_IK_GPU_ATTN=1`），默认走已验证
+  正确性的 CPU 路径。
+- WeMM-Video-35BA3B 以完整 BF16 ≈67.39 GiB 常驻并 wired。40 层 Qwen3.5-MoE
+  主干（30 DeltaNet + 10 GQA、256 experts top-8）、ViT、Whisper/Q-Former 音频塔和
+  原生视频解码器支持 Chat Completions、Responses、Anthropic Messages、System One
+  的文本/图像/音频/视频输入。`start.sh wemm` 使用 131072 上下文；GQA/DeltaNet
+  状态 ≈5.06 GiB，128 GiB 机器实测 RSS ≈73.6 GiB。附件只收 inline base64/data URL，
+  远程 URL fail closed。
+- WeMM 代表性全链路 prefill 为 27.72–35.25 tok/s，decode 为 12.02–14.38 tok/s；
+  分组短 decode 为 17.30 tok/s。80 tok/s prefill / 40 tok/s decode 目标未达到。
+  256-token prefill chunk 曾达 46.43 tok/s，但因正确性问题被否决，当前未启用。
+- 内置 Web 输入区支持多张本地图片、多个音频和视频，使用有容量上限的 IndexedDB
+  保存 blob，并按顺序在 Chat Completions、Responses、Anthropic Messages 中回放。
+  System One 接收有序媒体数组，也可提交带问题和选项的仅含图片选择题。
+- MiniMax-Music3 与 App5（`apps/music/`）支持纯音乐和带人声生成。源音频先由 WeMM
+  生成时长感知的 Structured Caption，随后单常驻槽位切到 Music3。两种模式均有已验收
+  的 10 s 产物；生成音频交给 WeMM System One 质量门禁（clean / coherent / pleasant，
+  目标 90 分）回评，建议只用于改写描述，不自动重生成。RVQ depth active-row QKV
+  workspace bug 已修复：残差流保留八 codebook stride，打包 QKV/MLP workspace 使用
+  `B*n`；旧布局会让前六个 residual codebook 读到零 V。一致性为 hidden 0.9999915 /
+  logits 0.9999950。
 - Realtime 语音（`--rt`，`Sophon-Realtime-32B-Tag`）：WebSocket `/v1/realtime`，
   音频前端 + 64 层 thinker + talker/flow/HiFT，流式 PCM16 回复并逐轮给耗时；
   Metal 实机端到端验证（53 个音频 delta / 10.44 s 非静音语音，热轮 prefill
@@ -125,17 +162,19 @@ MiniMax-M3.1-Flash（≈233 GiB）：一个 C 二进制，按发布原样读 che
   `message_start → content_block_* → message_delta → message_stop`，没有 `[DONE]`。
   同样的适配器规则：`anthropic_parse` 重建 chat body 后交给 `validate_body`，
   `messages_body` / `msg_stream_*` 只写信封。错误用 `{"type":"error","error":{…}}`；
-  `x-api-key` 与 `Authorization: Bearer` 等效。按名拒绝：`stop_sequences`、
-  图像/文档 block、`tool_choice.any`。
+  `x-api-key` 与 `Authorization: Bearer` 等效。Inkling 接收 base64 `image` block；
+  WeMM 另接收 base64 `audio` / `video` source block。按名拒绝：非空 `stop_sequences`、
+  文档 block、`tool_choice.any`。
 - 决策接口（`--jev`）：`POST /v1/systemone`（也可用 `/inference/v1/systemone`）一次
   prefill 读选项字母的分布，不生成 token；两条路径的 `GET` 报告实时适配器（家族 /
   prompt 语法 / 可读字母数）。适配器在 tokenizer 加载与每次 `POST /v1/models/switch`
   后重新解析，所以切模型同时切接口；请求里写过期模型名会被 400 点名拒绝。
   `make jevprobe` 只读 tokenizer 打印字母表。报文格式按发布协议：`state` 可以是字符串
   或任意 JSON 值，`noul` 的 `criteria` 指定陈述两侧（真的一侧永远在前），`instructions`
-  必填，`stream`/`reasoning_effort`/`thinking` 一律点名拒绝；Inkling 接受有序的
-  `image`/`images` 输入，纯文本模型则拒绝。状态码区分 422（根本不是决策请求）与
-  400（合法但不提供）。十个问题与 26 个选项是有意保留的差异
+  必填，`stream`/`reasoning_effort`/`thinking` 一律点名拒绝。Inkling 接受有序的
+  `image`/`images`；WeMM 接受有序的 `images`/`audios`/`videos`；纯文本模型拒绝媒体。
+  状态码区分 422（根本不是决策请求）与 400（合法但不提供）。十个问题与 26 个选项是
+  有意保留的差异
   （`docs/DECISIONS.zh-CN.md` §48）。
 - 决策 prefill（`jev.c` + `engine.c`，`docs/DECISIONS.zh-CN.md` §44）：一个请求里的问题
   先全部编码，取 token 级最长公共前缀只 prefill 一次，每个问题从那里续算。MiniMax：
@@ -144,8 +183,9 @@ MiniMax-M3.1-Flash（≈233 GiB）：一个 C 二进制，按发布原样读 che
   **复用只在 MiniMax 上打开**——在另两个后端强开，答案会变（§44 的表）。
   真正见效的是抬高块上限（550 token：109.3 → 95.5 s）；把 prompt 均匀切两半反而慢 4%，
   那个变体留在 `CWICK_JEV_CHUNK_EVEN=1` 后面。
-- 上下文：`--context` 是 KV 容量，`serve` 默认 131072，`start.sh` 对 GLM/DeepSeek
-  用 500000、MiniMax 用 32768（它的 KV 是 2.3 KiB/位置/层，500K 要 64 GiB）。
+- 上下文：`--context` 是 KV 容量，`serve` 默认 131072。`start.sh` 对 GLM/DeepSeek
+  用 500000，MiniMax/Inkling 用 32768，Qwen3.5/WeMM 用 131072
+  （MiniMax/Inkling 的 KV 是 2.3 KiB/位置/层，500K 要 64 GiB）。
 - 思考强度：关/低/中/高/超高/极致 → 0/512/2048/8192/16384/32768，
   **上限由引擎自己执行**（到顶时把闭合标记写进输出和上下文）。
   **请求不带思考字段时默认「关」**（`server.c` 的 `CWICK_THINK_DEFAULT_LEVEL`），
@@ -162,8 +202,9 @@ MiniMax-M3.1-Flash（≈233 GiB）：一个 C 二进制，按发布原样读 che
   `MM_CHUNK` / `DS_CHUNK` = 1024，典型决策 prompt 就是**一块**，满块在 60 层上要
   140–200 s，所以必须按层打，否则单块 prompt 几分钟 0 行），decode 的每步行与
   定期进度行都分 `decode(thinking)` / `decode(content)` / `decode(tools)`。
-  阶段提示会推给全部四个后端（`engine.c`：DS / MiniMax / Qwen3.5 / GLM），
-  切换行还带刚结束那一段的速率。Qwen3.5 的 prompt 以 `<think>\n` 结尾，
+  阶段提示会推给全部六个文本/多模态后端（`engine.c`：DS / MiniMax / Qwen3.5 /
+  GLM / Inkling / WeMM），切换行还带刚结束那一段的速率。Qwen3.5 的 prompt 以
+  `<think>\n` 结尾，
   所以开标记要用 4 token 窗口找（§56）。
 - `/v1/metrics`：vLLM 命名，槽位忙时照样能读。
 - 控制台（`webui.c` + `src/webui_embed.c`）：对话 / 应用 / 模型 / 日志 / 设置五个 tab；
@@ -176,10 +217,12 @@ MiniMax-M3.1-Flash（≈233 GiB）：一个 C 二进制，按发布原样读 che
   Prometheus 指标浏览器（HELP/TYPE、名称筛选、任选 4 个序列各自成图、原始值或每秒增量）、
   `cwick:model_info` 全标签、生成参数、只读运行配置、本地模型切换。全部同源，
   **不能**把控制台指向第三方 OpenAI 地址；`--lan` 给每个应用二维码。
-- 应用市场：`apps/` 下井字棋（人先手，问「哪格赢的概率最大」，右侧栏画出各格读数）与
-  3D 卡丁车（莫比乌斯环，实时洗牌的 12 选 1 决策以难度最大为目标，右侧栏是路障与车身统计），
-  各自一个 sqlite（`store.c`，`--store DIR`，默认 `~/.cwick/apps`），两者都通过
-  `/v1/systemone` 决策；状态在服务端而不是 localStorage。
+- `apps/` 下有五个 H5 应用：井字棋（人先手，问「哪格赢的概率最大」，右侧栏画出各格
+  读数）、3D 卡丁车（莫比乌斯环，实时洗牌的 12 选 1 决策以难度最大为目标，右侧栏是
+  路障与车身统计）、imagegen（图像生成/编辑）、teachme（实时语音）、music
+  （App5：Music3 + WeMM 描述/回评）。井字棋和卡丁车各自一个 sqlite（`store.c`，
+  `--store DIR`，默认 `~/.cwick/apps`），都通过 `/v1/systemone` 决策；状态在服务端
+  而不是 localStorage。
 - 模型库（`hub.c`）：权重落 `./models/<owner>/<name>/`，`.incomplete` + Range 断点续传，
   后台任务表 + 目录只读检索；五个 `/v1/hub/*` 端点都在生成槽位之前应答。
   `DELETE /v1/hub/models/<name>` 删除已下载 checkpoint（递归、realpath 限制在库根内、
@@ -191,14 +234,14 @@ MiniMax-M3.1-Flash（≈233 GiB）：一个 C 二进制，按发布原样读 che
   config 不合法返回 400 且常驻模型不动；生成或排队中返回 409。`/v1/models` 与
   `/v1/hub/models` 都报 `supported`（发现目录时算好缓存，轮询不会在生成锁内读文件），
   `cwick:model_loaded` 是实时 1/0 指标。
-- `make test`：**869 项断言，当前全 PASS**（`./tests/test_cwick` 每项一行 `ok:`）。
+- `make test`：**完整测试套件 PASS**（`./tests/test_cwick` 每项一行 `ok:`）。
 - `cwick doctor`、`download_model.sh`（断点续传、>100 GiB、一行进度）。
 
 ### ⚠️ 已知但还算能用
 
-- **decode 在三个模型上都是带宽受限**：GLM 3.63 / DeepSeek 2.78 / MiniMax 1.48 tok/s
-  （最后一个是 `docs/DECISIONS.zh-CN.md` §27 那轮改动之后的数字）。挡路的是每步字节数
-  对上同 shard 读天花板，不是缓存没做好 —— 动之前先读那一节和 `docs/PERF*.md` 的 roofline。
+- **GLM、DeepSeek、MiniMax 的 decode 都受带宽限制**：分别为 3.63 / 2.78 / 1.48 tok/s
+  （最后一个是 `docs/DECISIONS.zh-CN.md` §27 那轮改动之后的数字）。实测成本随每步
+  字节数对上同 shard 读天花板变化；roofline 推导见 `docs/PERF*.md`。
 - `cwick doctor` 的张量清单按 `model.language_model.*` 命名写死（KDA / DSA / MLA
   三个分支都有）。换成别的前缀命名（MiniMax 就是），会打一串 `FAIL missing` ——
   那是**清单不匹配，不是权重坏了**；判定以 `serve` 能否加载 + `make test` 为准。
@@ -209,15 +252,14 @@ MiniMax-M3.1-Flash（≈233 GiB）：一个 C 二进制，按发布原样读 che
 - **GLM 与 DeepSeek 不能原地续算 prefill。** 强开会让决策概率偏移 0.41（GLM）/
   0.56（DeepSeek），三个问题里变 1–2 个答案：压缩 KV 与未填满的 DSA 池不是只按位置
   寻址的；GLM 走快照回放好一些，也还有 `|dp| = 0.11`。所以 `/v1/systemone` 只在
-  MiniMax 上共享前缀，另两个后端每个问题付一次完整 prefill。让它们变精确是下一项
-  工程工作，不是一个开关。
+  MiniMax 上共享前缀，另两个后端每个问题付一次完整 prefill。
 
-### ⬜ 没做 / 明确不做
+### 实测边界与否决过的改动
 
-- 在这台硬件上把 decode 再往上抬：失败的杠杆都在 §7，剩下的是架构性的——每步字节更少，
-  或一次权重读取产出多个 token。
+- 当前启用的 WeMM 路径就是第 3 节的代表性速率；80/40 tok/s 目标未达到，更快的
+  256-token chunk 未通过正确性检查。
 - DeepSeek 的专家缓存 **不要** wire：实测更慢（wire 之后命中率不变、步时变长）。
-- MiniMax 上 GPU（要先把 GPU 侧的访存模式改掉，不是换个 backend 开关）。
+- MiniMax 上 GPU：在这些形状上实测更慢，不是换个 backend 开关就能用。
 
 ## 4. 目录速览
 
@@ -232,25 +274,34 @@ src/
   moe.c            路由 + 专家 GEMV/GEMM
   sample.c         采样（t<=0 argmax；top_k → top_p → 抽样，HF 顺序）
   pfx.c            前缀缓存快照（磁盘 KV checkpoint）
-  models.c         模型发现 + 对外别名（glm-5.3-flash / deepSeek-v4.1-flash-1017 /
-                   MiniMax-M3.1-Flash）
+  models.c         十个 checkpoint 的模型发现 + 对外别名
   tokenizer.c      BPE；log.c 日志；logcap.c 环形缓冲（/v1/logs）
   mem.c / pool.c   内存与 NEON 线程池；prof.c 分相计时（CWICK_PROFILE=1）
   metal*.c/.m      Metal 内核与零拷贝 arena
   ds_*.c           DeepSeek 后端（FP4 专家、FP8 attention、prompt 模板）
   mm_*.c           MiniMax 后端（NVFP4 专家、bf16 GQA、<mm:think> 标记）
+  q35_*.c/.m       Qwen3.5 稠密 BF16 后端、GPU decode 与 shader
+  ik_*.c           Inkling loop MoE、打包专家、prompt 与视觉塔
+  wemm_*.c/.h/.m   WeMM Qwen3.5-MoE、prompt/media、ViT、Whisper/Q-Former、原生解码
+  h3*.c/.m         MiniMax-H3-Image 管线
+  h3v*.c/.m        MiniMax-H3 视频管线与 MP4 封装
+  music.c/.h       MiniMax-Music3 global/depth LM、flow DiT 与 Flow-VAE
+  rt_*.c/.h        Sophon 实时音频前端、thinker、talker、flow 与 HiFT
   jev.c            决策端点：按家族选 prompt 语法、字母读出、请求内共享前缀
   hub.c            模型库：可续传下载（libcurl）+ 目录检索
   metrics.c        /v1/metrics 背后的 vLLM 命名计数器
   store.c          每应用一个 sqlite；auth.c API key/会话；qr.m 二维码
   webui.c          控制台后端；webui_embed.c 由 Makefile 生成（勿手改）
 web/              控制台源码：index.html / app.js / app.css / login.html
-apps/             两个 H5 应用 + manifest.json
+apps/             五个 H5 应用（tictactoe、kart、imagegen、teachme、music）+ manifest.json
 models/           在线下载的权重（gitignore，启动时扫描）
-docs/             架构、存储、性能、决策、服务端、精度、DeepSeek 移植（中英各一份）
-tests/test_cwick.c 869 项断言
-tools/            独立 C 探针：内核基准、分层测试、模型运行器
-start.sh          推荐入口：前缀缓存 + web + 局域网 + 三个模型目录 + 密码
+docs/             架构、存储、性能、决策、服务端、精度、DeepSeek 移植、图像、实时语音
+                  （中英各一份）
+tests/test_cwick.c 完整回归套件
+tools/            独立 C 探针：内核基准、分层测试、模型运行器；
+                 musicprobe（Music3）、wemmprobe 与 wemmmediaprobe（WeMM）
+start.sh          推荐入口：前缀缓存 + web + 局域网 + 六个文本/模型别名 + 四条管线目录
+                  + 密码
 ```
 
 ## 5. 关键约定（Agent 必须遵守）
@@ -275,7 +326,7 @@ start.sh          推荐入口：前缀缓存 + web + 局域网 + 三个模型�
 
 ```sh
 git clone <repo> cwick && cd cwick
-make && make test                      # 完整回归，869 项
+make && make test                      # 完整回归套件
 
 ./download_model.sh deepseek-ai/DeepSeek-V4.1-Flash-1017 \
     -o ./deepseek-ai/DeepSeek-V4.1-Flash-1017 \
@@ -296,7 +347,7 @@ GEMM，近似并列的 argmax 会翻转（`short` -> `shorter`）。默认关闭
 `docs/DECISIONS.zh-CN.md` §28：8 个位置的块要约 2 倍于单 token 一步的专家字节，
 所以草稿器要在普通文本上做到每前向 > 2.5 个 token 才划算。
 
-**读路径（已经没有可做的了）**
+**读路径的实测边界**
 
 - `dd` 测到的 6.7 GB/s 是页缓存；stream fd 带 `F_NOCACHE`，**3.4–4.0 GB/s 才是设备限**。
 - 把专家读**按文件偏移排序**反而更慢（3.65 vs 3.98 GB/s）——顺序已经不是瓶颈。

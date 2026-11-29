@@ -30,6 +30,8 @@
 #include "q35_engine.h"
 #include "ik_engine.h"
 #include "ik_prompt.h"
+#include "wemm_engine.h"
+#include "wemm_media.h"
 #include "sample.h"
 
 /* A turn ends on any id in the checkpoint's stop set, not just the first. */
@@ -80,6 +82,7 @@ struct cwick_engine {
      * when the checkpoint is that architecture. Its weights are fully
      * resident and wired, so there is no spine and no expert cache to share. */
     ik_engine *ik;
+    wemm_engine *wemm;
     cwick_spine spine;
     /* `spine` is embedded, not allocated, so a second engine can share the
      * weights by copying the struct: every member is a pointer to something
@@ -249,6 +252,7 @@ void cwick_engine_set_think_budget(cwick_engine *eng, int64_t budget,
         if (eng->mm) eng->mm->ctx.think_budget = -1;
         if (eng->q35) eng->q35->ctx.think_budget = -1;
         if (eng->ik) eng->ik->ctx.think_budget = -1;
+        if (eng->wemm) eng->wemm->ctx.think_budget = -1;
         return;
     }
     eng->think_budget = budget;
@@ -284,6 +288,12 @@ void cwick_engine_set_think_budget(cwick_engine *eng, int64_t budget,
         eng->ik->ctx.think_close_id = close_id;
         eng->ik->ctx.think_open_at_start = open_at_start;
     }
+    if (eng->wemm) {
+        eng->wemm->ctx.think_budget = budget;
+        eng->wemm->ctx.think_open_id = open_id;
+        eng->wemm->ctx.think_close_id = close_id;
+        eng->wemm->ctx.think_open_at_start = open_at_start;
+    }
 }
 
 void cwick_engine_set_think_closed_at_start(cwick_engine *eng, bool closed) {
@@ -291,6 +301,7 @@ void cwick_engine_set_think_closed_at_start(cwick_engine *eng, bool closed) {
     if (eng->mm) eng->mm->ctx.think_closed_at_start = closed;
     if (eng->q35) eng->q35->ctx.think_closed_at_start = closed;
     if (eng->ik) eng->ik->ctx.think_closed_at_start = closed;
+    if (eng->wemm) eng->wemm->ctx.think_closed_at_start = closed;
 }
 
 cwick_status cwick_gen_window(int64_t pos, int64_t prompt_len,
@@ -380,6 +391,7 @@ void cwick_engine_set_decode_phase(cwick_engine *eng, const char *phase) {
     if (eng->ds) eng->ds->ctx.decode_phase = phase;
     if (eng->mm) eng->mm->ctx.decode_phase = phase;
     if (eng->q35) eng->q35->ctx.decode_phase = phase;
+    if (eng->wemm) eng->wemm->ctx.decode_phase = phase;
     if (eng->ik) eng->ik->ctx.decode_phase = phase;
 }
 
@@ -482,6 +494,7 @@ void cwick_engine_set_stop(cwick_engine *eng, volatile int *stop) {
     if (eng->ds) eng->ds->ctx.stop = stop;
     if (eng->mm) eng->mm->ctx.stop = stop;
     if (eng->q35) eng->q35->ctx.stop = stop;
+    if (eng->wemm) eng->wemm->ctx.stop = stop;
     if (eng->ik) eng->ik->ctx.stop = stop;
 }
 
@@ -501,6 +514,10 @@ void cwick_engine_set_abort_poll(cwick_engine *eng, bool (*poll)(void *),
     if (eng->q35) {
         eng->q35->ctx.abort_poll = poll;
         eng->q35->ctx.abort_poll_user = user;
+    }
+    if (eng->wemm) {
+        eng->wemm->ctx.abort_poll = poll;
+        eng->wemm->ctx.abort_poll_user = user;
     }
     if (eng->ik) {
         eng->ik->ctx.abort_poll = poll;
@@ -687,6 +704,7 @@ void cwick_engine_set_verbose(cwick_engine *eng, bool verbose) {
     if (eng && eng->mm) eng->mm->ctx.verbose = verbose;
     if (eng && eng->q35) eng->q35->ctx.verbose = verbose;
     if (eng && eng->ik) eng->ik->ctx.verbose = verbose;
+    if (eng && eng->wemm) eng->wemm->ctx.verbose = verbose;
 }
 
 static bool engine_stopped(const cwick_engine *eng) {
@@ -2945,6 +2963,37 @@ cwick_status cwick_engine_new(const cwick_engine_options *opt, cwick_engine **ou
         return CWICK_OK;
     }
 
+    /* ---- WeMM-Video: Qwen3.5-MoE text core plus media embedding spans ---- */
+    if (strcmp(eng->spec.model_type, "wemm_qwen3_5_moe") == 0) {
+        eng->capacity = next_capacity(&eng->spec, opt->max_context);
+        eng->wemm = cwick_xmalloc(sizeof(wemm_engine));
+        if (wemm_engine_open(eng->wemm, opt->model_root, eng->capacity, err) != 0) {
+            free(eng->wemm);
+            eng->wemm = NULL;
+            cwick_engine_free(eng);
+            return CWICK_ERR_STATE;
+        }
+        eng->capacity = eng->wemm->capacity;
+        eng->wemm->ctx.stop = opt->stop;
+        eng->wemm->ctx.abort_poll = NULL;
+        eng->wemm->ctx.abort_poll_user = NULL;
+        eng->wemm->ctx.verbose = opt->verbose;
+        eng->wemm->ctx.tag = eng->req_tag;
+        eng->wemm->ctx.spec = &eng->spec;
+        eng->wemm->smp = eng->smp;
+        eng->max_new = opt->max_new_tokens > 0 ? opt->max_new_tokens : 512;
+        CWICK_INFO("init", "WeMM-Video engine ready: dim=%lld layers=%lld "
+                   "experts=%lld top-%lld context=%lld cache=%.2fGiB",
+                   (long long)eng->spec.hidden_size,
+                   (long long)eng->spec.num_hidden_layers,
+                   (long long)eng->spec.num_experts,
+                   (long long)eng->spec.num_experts_per_token,
+                   (long long)eng->capacity,
+                   cwick_gib(wemm_cache_bytes(&eng->wemm->m)));
+        *out = eng;
+        return CWICK_OK;
+    }
+
     /* ---- Inkling-2-Mini: fully resident. The checkpoint is dequantized to a
      * BF16 arena at load and mlock'd, so there is no stream, no expert cache
      * and no spine: the only sizing decision is the KV window, which is 8 KiB
@@ -3423,6 +3472,7 @@ int64_t cwick_engine_pos(const cwick_engine *eng) {
     if (eng->ds) return eng->ds->pos;
     if (eng->mm) return eng->mm->pos;
     if (eng->q35) return eng->q35->pos;
+    if (eng->wemm) return eng->wemm->pos;
     if (eng->ik) return eng->ik->pos;
     return eng->pos;
 }
@@ -3449,6 +3499,11 @@ cwick_status cwick_engine_reset(cwick_engine *eng, cwick_error *err) {
     }
     if (eng->q35) {
         q35_engine_reset(eng->q35);
+        eng->pos = 0;
+        return CWICK_OK;
+    }
+    if (eng->wemm) {
+        wemm_engine_reset(eng->wemm);
         eng->pos = 0;
         return CWICK_OK;
     }
@@ -3523,6 +3578,15 @@ void cwick_engine_free(cwick_engine *eng) {
         q35_engine_close(eng->q35);
         free(eng->q35);
         eng->q35 = NULL;
+        cwick_model_spec_free(&eng->spec);
+        free(eng->model_root);
+        free(eng);
+        return;
+    }
+    if (eng->wemm) {
+        wemm_engine_close(eng->wemm);
+        free(eng->wemm);
+        eng->wemm = NULL;
         cwick_model_spec_free(&eng->spec);
         free(eng->model_root);
         free(eng);
@@ -4198,6 +4262,19 @@ static cwick_status prefill_logits_at_impl(cwick_engine *eng,
         memcpy(logits_out, eng->q35->logits,
                (size_t)eng->spec.vocab_size * sizeof(float));
         free(ids);
+    } else if (eng->wemm) {
+        int32_t *ids = cwick_xmalloc((size_t)prompt_len * sizeof(int32_t));
+        for (int64_t i = 0; i < prompt_len; i++) ids[i] = (int32_t)prompt[i];
+        if (wemm_model_forward(&eng->wemm->m, ids, (int)prompt_len,
+                               eng->wemm->pos, eng->wemm->logits, err) != 0) {
+            free(ids);
+            st = CWICK_ERR_STATE;
+            goto done;
+        }
+        eng->wemm->pos += prompt_len;
+        memcpy(logits_out, eng->wemm->logits,
+               (size_t)eng->spec.vocab_size * sizeof(float));
+        free(ids);
     } else if (eng->ik) {
         int32_t *ids = cwick_xmalloc((size_t)prompt_len * sizeof(int32_t));
         for (int64_t i = 0; i < prompt_len; i++) ids[i] = (int32_t)prompt[i];
@@ -4808,6 +4885,9 @@ cwick_status cwick_engine_generate(cwick_engine *eng, const uint32_t *prompt,
     if (eng && eng->q35)
         return q35_engine_generate(eng->q35, prompt, prompt_len, max_new,
                                    keep_prompt, NULL, NULL, result, err);
+    if (eng && eng->wemm)
+        return wemm_engine_generate(eng->wemm, prompt, prompt_len, max_new,
+                                    keep_prompt, NULL, NULL, result, err);
     if (eng && eng->ik)
         return ik_engine_generate(eng->ik, prompt, prompt_len, max_new,
                                   keep_prompt, NULL, NULL, result, err);
@@ -5058,11 +5138,85 @@ cwick_status cwick_engine_generate_stream(cwick_engine *eng, const uint32_t *pro
     if (eng && eng->q35)
         return q35_engine_generate(eng->q35, prompt, prompt_len, max_new, false,
                                    sink, user, result, err);
+    if (eng && eng->wemm)
+        return wemm_engine_generate(eng->wemm, prompt, prompt_len, max_new, false,
+                                    sink, user, result, err);
     if (eng && eng->ik)
         return ik_engine_generate(eng->ik, prompt, prompt_len, max_new, false,
                                   sink, user, result, err);
     return generate_impl(eng, prompt, prompt_len, max_new, false,
                          sink, user, result, err);
+}
+
+cwick_status cwick_engine_wemm_process_media(
+    cwick_engine *eng, const cwick_tokenizer *tok,
+    wemm_media_batch *batch, cwick_error *err) {
+    if (!eng || !eng->wemm || !tok || !batch) {
+        cwick_error_set(err, CWICK_ERR_ARGUMENT, "WeMM media processing requires a WeMM engine");
+        return CWICK_ERR_ARGUMENT;
+    }
+    return wemm_media_process(&eng->wemm->m, tok, batch, err) == 0
+               ? CWICK_OK : CWICK_ERR_STATE;
+}
+
+cwick_status cwick_engine_generate_stream_wemm(
+    cwick_engine *eng, const uint32_t *prompt, int64_t prompt_len,
+    int64_t max_new, const int64_t *rope_t, const int64_t *rope_h,
+    const int64_t *rope_w, const wemm_media_batch *batch,
+    cwick_token_sink sink, void *user, cwick_gen_result *result,
+    cwick_error *err) {
+    if (!eng || !eng->wemm || !batch || (prompt_len && !prompt)) {
+        cwick_error_set(err, CWICK_ERR_ARGUMENT, "WeMM media generation requires a WeMM engine");
+        return CWICK_ERR_ARGUMENT;
+    }
+    int32_t *ids = cwick_xmalloc((size_t)(prompt_len > 0 ? prompt_len : 1) * sizeof(int32_t));
+    for (int64_t i = 0; i < prompt_len; i++) ids[i] = (int32_t)prompt[i];
+    wemm_embedding_span spans[WEMM_MAX_EMBEDDING_SPANS];
+    int n_spans = 0;
+    if (wemm_media_locate_spans(ids, (size_t)prompt_len, batch, spans,
+                                &n_spans, err) != 0) {
+        free(ids);
+        return CWICK_ERR_ARGUMENT;
+    }
+    if (getenv("CWICK_WEMM_DEBUG")) {
+        CWICK_INFO("wemmdbg", "media prompt=%lld attachments=%d spans=%d",
+                   (long long)prompt_len, batch->count, n_spans);
+        for (int i = 0; i < n_spans && i < 8; i++)
+            CWICK_INFO("wemmdbg", "span %d start=%d count=%d", i,
+                       spans[i].token_start, spans[i].token_count);
+    }
+    wemm_position_grid grid = {rope_t, rope_h, rope_w};
+    cwick_status st = wemm_engine_generate_media(eng->wemm, prompt, prompt_len,
+                                                 max_new, false, &grid, spans,
+                                                 n_spans, sink, user, result, err);
+    free(ids);
+    return st;
+}
+
+cwick_status cwick_engine_prefill_logits_wemm(
+    cwick_engine *eng, const uint32_t *prompt, int64_t prompt_len,
+    const int64_t *rope_t, const int64_t *rope_h, const int64_t *rope_w,
+    const wemm_media_batch *batch, float *logits_out, cwick_error *err) {
+    if (!eng || !eng->wemm || !batch || !logits_out ||
+        (prompt_len && !prompt)) {
+        cwick_error_set(err, CWICK_ERR_ARGUMENT, "WeMM media prefill requires a WeMM engine");
+        return CWICK_ERR_ARGUMENT;
+    }
+    int32_t *ids = cwick_xmalloc((size_t)(prompt_len > 0 ? prompt_len : 1) * sizeof(int32_t));
+    for (int64_t i = 0; i < prompt_len; i++) ids[i] = (int32_t)prompt[i];
+    wemm_embedding_span spans[WEMM_MAX_EMBEDDING_SPANS];
+    int n_spans = 0;
+    if (wemm_media_locate_spans(ids, (size_t)prompt_len, batch, spans,
+                                &n_spans, err) != 0) {
+        free(ids);
+        return CWICK_ERR_ARGUMENT;
+    }
+    wemm_position_grid grid = {rope_t, rope_h, rope_w};
+    int rc = wemm_engine_prefill_logits_media(eng->wemm, ids, (int)prompt_len,
+                                              &grid, spans, n_spans,
+                                              logits_out, err);
+    free(ids);
+    return rc == 0 ? CWICK_OK : CWICK_ERR_STATE;
 }
 
 void cwick_gen_result_free(cwick_gen_result *result) {

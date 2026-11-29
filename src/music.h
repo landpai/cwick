@@ -79,9 +79,11 @@ typedef struct {
     int seconds;
     uint64_t seed;
     int steps;
-    float cfg_scale;
+    float cfg_scale;            /* Flow transformer guidance. */
+    float ar_cfg;                /* Semantic/depth autoregressive guidance. */
     float temperature;
     int top_k;
+    int ar_top_k;                /* Conditional candidate mask for semantic AR. */
     float audio_weight;
     music_progress_fn progress;
     void *progress_ctx;
@@ -99,6 +101,10 @@ const char *music_model_dir(const music_model *m);
 bool music_generate(music_model *m, const music_request *req,
                     unsigned char **out_wav, size_t *out_len,
                     music_timing *tim, cwick_error *err);
+bool music_lm_probe(music_model *m, const uint32_t *ids, int64_t n,
+                    float **hidden, float **logits, int *logit_rows);
+bool music_depth_probe(music_model *m, const float *hidden, uint32_t semantic,
+                       float **out_hidden, float **logits);
 
 void music_wav_free(unsigned char *p);
 bool music_conv_selftest(void);
@@ -110,6 +116,7 @@ bool music_ar_stop_selftest(void);
 bool music_short_window_selftest(void);
 bool music_audio_head_selftest(void);
 bool music_qkv_group_selftest(void);
+bool music_depth_layout_selftest(void);
 bool music_lyric_stats_selftest(void);
 /* Lyric tags are reduced to the checkpoint's documented section set; see the
  * comment on music_canonical_tag in music.c. */

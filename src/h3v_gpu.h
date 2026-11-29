@@ -29,6 +29,8 @@ int h3v_gpu_on(void);
  * registered mapping reuse its no-copy buffer instead of building a new view
  * (and faulting its pages) per projection. */
 void h3v_gpu_adopt(const void *base, size_t len);
+/* Release no-copy views before their backing mappings are unmapped. */
+void h3v_gpu_views_release(void);
 
 /* c[r][cols] = a[r][k] @ w[cols][k]^T with row strides lda / ldc.
  * `w` is BF16 for the DiT (gemm_bf16) and F32 for the VAE (gemm_f32).

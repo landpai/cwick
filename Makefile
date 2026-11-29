@@ -15,7 +15,7 @@ CFLAGS   = -O2 -Wall -Wextra -fobjc-arc -I src -DACCELERATE_NEW_LAPACK -DACCELER
 LDFLAGS  = -framework Accelerate -lpthread -framework Metal -framework Foundation \
            -framework CoreImage -framework ImageIO -framework CoreGraphics \
            -framework VideoToolbox -framework CoreMedia -framework CoreVideo \
-           -framework AudioToolbox \
+           -framework AudioToolbox -framework AVFoundation \
            -lsqlite3 -lcurl
 
 SRCS = src/util.c src/json.c src/mem.c src/log.c src/logcap.c src/auth.c src/model.c \
@@ -26,6 +26,8 @@ SRCS = src/util.c src/json.c src/mem.c src/log.c src/logcap.c src/auth.c src/mod
        src/h3.c src/h3_gpu.c src/h3_gpu.m \
        src/h3v.c src/h3v_gpu.c src/h3v_gpu.m src/h3v_vae.c src/h3v_audio.c src/h3v_mp4.m \
        src/ik.c src/ik_vision.c src/ik_engine.c src/ik_prompt.c \
+       src/wemm_prompt.c src/wemm_media.c src/wemm_model.c src/wemm_engine.c \
+       src/wemm_vision.c src/wemm_audio.c src/wemm_decode.m \
        src/spine.c src/tensor.c src/pool.c \
        src/attention.c src/moe.c src/engine.c src/sample.c src/tokenizer.c src/tools.c \
        src/setup.c src/stream.c src/prof.c src/metrics.c src/pfx.c src/metal.c \
@@ -39,7 +41,8 @@ HDRS = src/cwick.h src/util.h src/json.h src/log.h src/logcap.h src/auth.h src/m
        src/ds.h src/ds_ops.h src/ds_model.h src/ds_engine.h src/ds_prompt.h src/sample.h \
        src/mm.h src/mm_engine.h src/mm_prompt.h \
        src/q35.h src/q35_engine.h src/q35_prompt.h src/q35_gpu.h src/h3.h src/h3_gpu.h \
-       src/ik.h src/ik_engine.h src/ik_prompt.h \
+       src/ik.h src/ik_engine.h src/ik_prompt.h src/wemm_media.h src/wemm_prompt.h \
+       src/wemm.h src/wemm_engine.h src/wemm_vision.h src/wemm_audio.h src/wemm_decode.h \
        src/h3v.h src/h3v_gpu.h src/h3v_internal.h \
        src/rt_torch.h src/rt_thinker.h src/rt_audio.h src/rt_dsp.h src/rt_hift.h src/rt_flow.h \
        src/rt_talker.h src/rt_vad.h src/rt_realtime.h src/ws.h
@@ -69,6 +72,8 @@ TEST_SRCS = src/util.c src/json.c src/mem.c src/log.c src/logcap.c src/auth.c sr
             src/h3.c src/h3_gpu.c src/h3_gpu.m \
             src/h3v.c src/h3v_gpu.c src/h3v_gpu.m src/h3v_vae.c src/h3v_audio.c src/h3v_mp4.m \
             src/ik.c src/ik_vision.c src/ik_engine.c src/ik_prompt.c \
+       src/wemm_prompt.c src/wemm_media.c src/wemm_model.c src/wemm_engine.c \
+       src/wemm_vision.c src/wemm_audio.c src/wemm_decode.m \
             src/spine.c src/tensor.c src/pool.c \
             src/attention.c src/moe.c src/engine.c src/sample.c src/tokenizer.c src/tools.c \
             src/setup.c src/stream.c src/prof.c src/metrics.c src/pfx.c src/metal.c \
@@ -168,6 +173,16 @@ h3vgpuprobe: tools/h3vgpuprobe.c $(filter-out src/main.c,$(SRCS)) $(HDRS)
 	$(CC) $(CFLAGS) -o tools/h3vgpuprobe tools/h3vgpuprobe.c \
 		$(filter-out src/main.c,$(SRCS)) $(LDFLAGS)
 
+# Native WeMM-Video media-tower probe.
+tools/wemmmediaprobe: tools/wemmmediaprobe.c $(filter-out src/main.c,$(SRCS)) $(HDRS)
+	$(CC) $(CFLAGS) -o tools/wemmmediaprobe tools/wemmmediaprobe.c $(filter-out src/main.c,$(SRCS)) $(LDFLAGS)
+wemmmediaprobe: tools/wemmmediaprobe
+
+# Native WeMM-Video text prefill/logit probe.
+tools/wemmprobe: tools/wemmprobe.c $(filter-out src/main.c,$(SRCS)) $(HDRS)
+	$(CC) $(CFLAGS) -o tools/wemmprobe tools/wemmprobe.c $(filter-out src/main.c,$(SRCS)) $(LDFLAGS)
+wemmprobe: tools/wemmprobe
+
 # Native Music3 checkpoint/open/generation probe.
 musicprobe: tools/musicprobe.c $(filter-out src/main.c,$(SRCS)) $(HDRS)
 	$(CC) $(CFLAGS) -o tools/musicprobe tools/musicprobe.c \
@@ -218,9 +233,10 @@ clean:
 	rm -f cwick tests/test_cwick $(EMBED) tools/pf8probe tools/ds_gemvbench
 	rm -f tools/ds_run tools/ds_layertest tools/mm_decodeprobe tools/jevprobe
 	rm -f tools/h3vprobe tools/h3vencprobe tools/h3vmuxprobe tools/h3vgpuprobe
+	rm -f tools/wemmprobe tools/wemmmediaprobe
 	rm -rf /tmp/cwick-test-*
 
-.PHONY: test clean probe h3vprobe h3vencprobe h3vmuxprobe h3vgpuprobe musicprobe bench layercheck mmdecodeprobe jevprobe
+.PHONY: test clean probe h3vprobe h3vencprobe h3vmuxprobe h3vgpuprobe wemmprobe wemmmediaprobe musicprobe bench layercheck mmdecodeprobe jevprobe
 
 # Drive the MiniMax-M3.1-Flash port on its own (see the header in the source).
 # bf16/fp16 dot-product throughput, one thread. Needs -march because bf16 is an

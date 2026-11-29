@@ -41,9 +41,13 @@ h1 span { color: var(--accent-2); font-size: .38em; letter-spacing: .18em; verti
 .field > span { font-size: 13px; color: #c7d0df; }
 .field b { color: var(--accent-2); font-weight: 600; }
 .field small { color: var(--muted); font-size: 11px; line-height: 1.5; }
-textarea, input[type="text"], input[type="number"] { width: 100%; border: 1px solid var(--line); background: #0b0f16; color: var(--text); border-radius: 11px; padding: 11px 12px; outline: none; }
+textarea, input[type="text"], input[type="number"], input[type="file"], select { width: 100%; border: 1px solid var(--line); background: #0b0f16; color: var(--text); border-radius: 11px; padding: 11px 12px; outline: none; }
+input[type="file"] { font-size: 12px; cursor: pointer; }
+input[type="file"]::file-selector-button { border: 1px solid var(--line); background: var(--panel-2); color: var(--text); border-radius: 8px; padding: 7px 10px; margin-right: 10px; cursor: pointer; }
+input[type="file"]:disabled { opacity: .5; cursor: not-allowed; }
+input[type="file"]:disabled::file-selector-button { cursor: not-allowed; }
 textarea { resize: vertical; line-height: 1.55; }
-textarea:focus, input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px #8b7cff20; }
+textarea:focus, input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px #8b7cff20; }
 .field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .field-row.three { grid-template-columns: repeat(3, 1fr); }
 .check { display: flex; align-items: center; align-content: center; gap: 9px; border: 1px solid var(--line); border-radius: 11px; padding: 10px 12px; background: #0b0f16; }
@@ -55,6 +59,13 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
 .btn.idea { width: 100%; margin: 0 0 4px; color: var(--accent-2); border-color: #285c51; background: #10251f; }
 .hint { color: var(--muted); font-size: 11px; line-height: 1.55; margin: 8px 0 4px; }
 .file-info { color: var(--accent-2); font-size: 12px; margin: 8px 0 15px; }
+.source-audio { border: 1px solid var(--line); border-radius: 12px; background: #0b0f16; padding: 12px; margin: -4px 0 12px; }
+.source-audio audio { display: block; margin-bottom: 10px; }
+.source-audio-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; color: var(--muted); font-size: 11px; }
+.source-audio-meta strong { color: var(--text); font-size: 12px; max-width: 100%; overflow-wrap: anywhere; }
+.source-audio-actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 6px; }
+.source-audio-actions .hint { margin: 0; color: #ffd479; }
+.source-audio-actions .link { flex: 0 0 auto; }
 .field-row .field { margin-bottom: 15px; }
 .submit { width: 100%; padding: 13px; margin-top: 4px; }
 .notice { min-height: 18px; color: var(--danger); font-size: 12px; line-height: 1.5; margin: 10px 0 0; }
@@ -75,6 +86,14 @@ audio { width: 100%; }
 .disc::after { content: ""; position: absolute; width: 12px; height: 12px; border-radius: 50%; background: var(--accent-2); inset: 0; margin: auto; }
 .download { width: 100%; margin-top: 10px; color: var(--accent-2); }
 .section { border-top: 1px solid var(--line); margin-top: 18px; padding-top: 16px; }
+.quality-score { display: flex; align-items: baseline; gap: 7px; margin: 12px 0 8px; color: var(--muted); font-size: 12px; }
+.quality-score strong { color: var(--accent-2); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 32px; line-height: 1; }
+.quality-summary, .quality-block p { margin: 0; color: #c7d0df; font-size: 12px; line-height: 1.6; }
+.quality-block { margin-top: 14px; }
+.quality-block h4 { margin: 0 0 7px; color: var(--muted); font-size: 11px; font-weight: 600; }
+.quality-issues { margin: 0; padding-left: 18px; color: #c7d0df; font-size: 12px; line-height: 1.6; }
+.quality-error { color: var(--danger); font-size: 12px; line-height: 1.5; margin: 12px 0; }
+.quality > .btn { width: 100%; margin-top: 14px; }
 .stages, .history { list-style: none; margin: 0; padding: 0; display: grid; gap: 7px; max-height: 210px; overflow: auto; }
 .stages li, .history li { display: flex; justify-content: space-between; gap: 10px; border: 1px solid #222b3b; background: #0c1119; border-radius: 9px; padding: 8px 10px; font-size: 12px; }
 .stages li.done { border-color: #245247; }

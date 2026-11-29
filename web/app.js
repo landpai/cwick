@@ -1,12 +1,13 @@
 /* cwick web console.
  *
  * Five views over the same server:
- *   chat     — OpenAI-compatible /v1/chat/completions or /v1/responses, or
- *              Anthropic's /v1/messages (the composer picks one), streamed
- *              over SSE, with the checkpoint's reasoning shown separately.
- *              All three reach the same engine; the page translates each
- *              envelope into the chat shape so every widget below it has one
- *              input.
+ *   chat     — OpenAI-compatible /v1/chat/completions, /v1/responses,
+ *              Anthropic's /v1/messages, or /v1/systemone (the composer picks
+ *              one), streamed over SSE, with the checkpoint's reasoning shown
+ *              separately. All four reach the same engine; the page translates
+ *              each envelope into the chat shape so every widget below it has
+ *              one input. Local image, audio, and video attachments stay on disk
+ *              in IndexedDB until a request serializes them as data URLs.
  *   apps     — a manifest-driven H5 marketplace. apps/manifest.json lists
  *              the bundles compiled into the binary; opening one points a
  *              same-origin iframe at /apps/<id>/, so the app owns its own
@@ -33,11 +34,15 @@
   var $ = function (id) { return document.getElementById(id); };
   var LS_SESSIONS = 'cwick.sessions.v1';
   var LS_PREFS = 'cwick.prefs.v1';
-  var IMAGE_DB = 'cwick.images.v1';
+  var IMAGE_DB = 'cwick.images.v1';       /* shared by legacy image and typed media records */
   var IMAGE_STORE = 'images';
   var MAX_IMAGE_SIDE = 1024;
-  var MAX_DRAFT_IMAGES = 8;
-  var MAX_IMAGE_BYTES = 64 * 1024 * 1024;
+  var MAX_DRAFT_MEDIA = 8;
+  var MAX_IMAGE_INPUT_BYTES = 20 * 1024 * 1024;
+  var MAX_IMAGE_BYTES = 8 * 1024 * 1024; /* after local resize/JPEG encoding */
+  var MAX_AUDIO_BYTES = 16 * 1024 * 1024;
+  var MAX_VIDEO_BYTES = 32 * 1024 * 1024;
+  var MAX_MEDIA_BYTES = 64 * 1024 * 1024; /* raw blobs across sessions and the draft */
   var MAX_ROUNDS = 4;                 /* tool-call round trips per turn */
   var EMPTY_HTML = '';                /* captured from the served document */
 
@@ -47,8 +52,8 @@
     currentId: null,
     busy: false,
     sending: false,
-    imageBusy: false,
-    draftImages: [],
+    mediaBusy: false,
+    draftMedia: [],
     abort: null,
     prefs: { api: 'chat', effort: 'extreme', maxTokens: 2048, stream: true, tools: false, lang: 'zh' },
     lastTokS: 0,
@@ -90,69 +95,115 @@
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
 
   /* ------------------------------------------------------------------ */
-  /* local images: blobs in IndexedDB, references in session JSON         */
+  /* local media: blobs in IndexedDB, ordered references in session JSON  */
+  /* Legacy image records share the same database and default to images.  */
   /* ------------------------------------------------------------------ */
-  var imageDbPromise = null;
-  var imageCache = new Map();
-  var imageLoads = new Map();
+  var mediaDbPromise = null;
+  var mediaCache = new Map();
+  var mediaLoads = new Map();
+  var MEDIA_EXT_MIME = {
+    png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', jpe: 'image/jpeg',
+    gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp', svg: 'image/svg+xml',
+    avif: 'image/avif', heic: 'image/heic', heif: 'image/heif',
+    wav: 'audio/wav', mp3: 'audio/mpeg', ogg: 'audio/ogg', oga: 'audio/ogg',
+    flac: 'audio/flac', aac: 'audio/aac', m4a: 'audio/mp4', opus: 'audio/opus',
+    mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime',
+    ogv: 'video/ogg', avi: 'video/x-msvideo', mkv: 'video/x-matroska'
+  };
 
-  function imageRef(image) {
-    if (!image || typeof image.id !== 'string' || !image.id) return null;
+  function mediaKind(file) {
+    var mime = String(file && file.type || '').split(';')[0].trim().toLowerCase();
+    if (/^image\//.test(mime)) return 'image';
+    if (/^audio\//.test(mime)) return 'audio';
+    if (/^video\//.test(mime)) return 'video';
+    var ext = String(file && file.name || '').split('.').pop().toLowerCase();
+    var guessed = MEDIA_EXT_MIME[ext] || '';
+    if (guessed.indexOf('image/') === 0) return 'image';
+    if (guessed.indexOf('audio/') === 0) return 'audio';
+    if (guessed.indexOf('video/') === 0) return 'video';
+    return '';
+  }
+  function mediaMime(file, kind) {
+    var mime = String(file && file.type || '').split(';')[0].trim().toLowerCase();
+    if (mime.indexOf(kind + '/') === 0) return mime;
+    var ext = String(file && file.name || '').split('.').pop().toLowerCase();
+    var guessed = MEDIA_EXT_MIME[ext] || '';
+    if (guessed.indexOf(kind + '/') === 0) return guessed;
+    return kind === 'image' ? 'image/jpeg' : kind === 'audio' ? 'audio/wav' : 'video/mp4';
+  }
+  function audioFormat(mime, name) {
+    mime = String(mime || '').toLowerCase();
+    if (mime === 'audio/mpeg' || mime === 'audio/mp3') return 'mp3';
+    if (mime === 'audio/wav' || mime === 'audio/wave' || mime === 'audio/x-wav') return 'wav';
+    var ext = String(name || '').split('.').pop().toLowerCase();
+    if (ext === 'mp3' || ext === 'wav' || ext === 'ogg' || ext === 'oga' ||
+        ext === 'flac' || ext === 'aac' || ext === 'm4a' || ext === 'opus' || ext === 'webm')
+      return ext === 'oga' ? 'ogg' : ext;
+    if (mime.indexOf('audio/mp4') === 0) return 'm4a';
+    var subtype = mime.slice(6);
+    return /^[a-z0-9]{1,12}$/.test(subtype) ? subtype : '';
+  }
+  function mediaRef(media) {
+    if (!media || typeof media.id !== 'string' || !media.id) return null;
+    var kind = media.kind === 'audio' || media.kind === 'video' ? media.kind : 'image';
+    var mime = String(media.mime || (kind === 'image' ? 'image/jpeg' :
+                                    kind === 'audio' ? 'audio/wav' : 'video/mp4'));
     return {
-      id: image.id,
-      name: String(image.name || 'image'),
-      mime: String(image.mime || 'image/jpeg'),
-      width: Number(image.width) || 0,
-      height: Number(image.height) || 0,
-      size: Number(image.size) || 0,
-      createdAt: Number(image.createdAt) || 0
+      id: media.id, kind: kind, name: String(media.name || kind),
+      mime: mime, width: Number(media.width) || 0, height: Number(media.height) || 0,
+      size: Number(media.size) || 0, createdAt: Number(media.createdAt) || 0,
+      format: kind === 'audio' ? String(media.format || audioFormat(mime, media.name) || 'wav') : ''
     };
+  }
+  function messageMedia(m) {
+    if (Array.isArray(m && m.media)) return m.media;
+    return Array.isArray(m && m.images) ? m.images : [];
   }
   function storedSession(s) {
     var out = {};
     Object.keys(s).forEach(function (k) { if (k !== 'messages') out[k] = s[k]; });
     out.messages = (s.messages || []).map(function (m) {
       var copy = {};
-      Object.keys(m).forEach(function (k) { if (k !== 'images') copy[k] = m[k]; });
-      if (Array.isArray(m.images)) {
-        copy.images = m.images.map(imageRef).filter(Boolean);
-        if (!copy.images.length) delete copy.images;
-      }
+      Object.keys(m).forEach(function (k) {
+        if (k !== 'media' && k !== 'images') copy[k] = m[k];
+      });
+      var refs = messageMedia(m).map(mediaRef).filter(Boolean);
+      if (refs.length) copy.media = refs;
       return copy;
     });
     return out;
   }
-  function sessionImages(s) {
+  function sessionMedia(s) {
     var refs = [];
     (s.messages || []).forEach(function (m) {
-      (m.images || []).forEach(function (image) {
-        var ref = imageRef(image);
+      messageMedia(m).forEach(function (media) {
+        var ref = mediaRef(media);
         if (ref) refs.push(ref);
       });
     });
     return refs;
   }
-  function referencedImageIds(extra) {
+  function referencedMediaIds(extra) {
     var ids = new Set();
     state.sessions.forEach(function (s) {
-      sessionImages(s).forEach(function (image) { ids.add(image.id); });
+      sessionMedia(s).forEach(function (media) { ids.add(media.id); });
     });
-    (extra || []).forEach(function (image) {
-      var ref = imageRef(image);
+    (extra || []).forEach(function (media) {
+      var ref = mediaRef(media);
       if (ref) ids.add(ref.id);
     });
     return ids;
   }
-  function releaseImage(id) {
-    var cached = imageCache.get(id);
+  function releaseMedia(id) {
+    var cached = mediaCache.get(id);
     if (cached && cached.url && cached.url !== cached.dataUrl) URL.revokeObjectURL(cached.url);
-    imageCache.delete(id);
-    imageLoads.delete(id);
+    mediaCache.delete(id);
+    mediaLoads.delete(id);
   }
-  function openImageDb() {
-    if (!window.indexedDB) return Promise.reject(new Error(t('chat.imageFailed') + 'IndexedDB'));
-    if (!imageDbPromise) {
-      imageDbPromise = new Promise(function (resolve, reject) {
+  function openMediaDb() {
+    if (!window.indexedDB) return Promise.reject(new Error(t('chat.mediaFailed') + 'IndexedDB'));
+    if (!mediaDbPromise) {
+      mediaDbPromise = new Promise(function (resolve, reject) {
         var req = window.indexedDB.open(IMAGE_DB, 1);
         req.onupgradeneeded = function () {
           req.result.createObjectStore(IMAGE_STORE, { keyPath: 'id' });
@@ -161,10 +212,10 @@
         req.onerror = function () { reject(req.error || new Error('IndexedDB open failed')); };
       });
     }
-    return imageDbPromise;
+    return mediaDbPromise;
   }
-  function imageDbGet(id) {
-    return openImageDb().then(function (db) {
+  function mediaDbGet(id) {
+    return openMediaDb().then(function (db) {
       return new Promise(function (resolve, reject) {
         var req = db.transaction(IMAGE_STORE, 'readonly').objectStore(IMAGE_STORE).get(id);
         req.onsuccess = function () { resolve(req.result); };
@@ -172,8 +223,8 @@
       });
     });
   }
-  function imageDbAll() {
-    return openImageDb().then(function (db) {
+  function mediaDbAll() {
+    return openMediaDb().then(function (db) {
       return new Promise(function (resolve, reject) {
         var req = db.transaction(IMAGE_STORE, 'readonly').objectStore(IMAGE_STORE).getAll();
         req.onsuccess = function () { resolve(req.result || []); };
@@ -181,8 +232,8 @@
       });
     });
   }
-  function imageDbWrite(fn) {
-    return openImageDb().then(function (db) {
+  function mediaDbWrite(fn) {
+    return openMediaDb().then(function (db) {
       return new Promise(function (resolve, reject) {
         var tx = db.transaction(IMAGE_STORE, 'readwrite');
         tx.oncomplete = function () { resolve(); };
@@ -192,53 +243,53 @@
       });
     });
   }
-  function discardImages(images) {
+  function discardMedia(media) {
     var candidates = new Set();
-    (images || []).forEach(function (image) {
-      var ref = imageRef(image);
+    (media || []).forEach(function (item) {
+      var ref = mediaRef(item);
       if (ref) candidates.add(ref.id);
     });
     if (!candidates.size) return Promise.resolve();
-    var keep = referencedImageIds(state.draftImages);
+    var keep = referencedMediaIds(state.draftMedia);
     var ids = [];
     candidates.forEach(function (id) { if (!keep.has(id)) ids.push(id); });
     if (!ids.length) return Promise.resolve();
-    return imageDbWrite(function (store) {
+    return mediaDbWrite(function (store) {
       ids.forEach(function (id) { store.delete(id); });
     }).then(function () {
-      ids.forEach(releaseImage);
+      ids.forEach(releaseMedia);
     }).catch(function () { /* localStorage deletion must still succeed */ });
   }
-  function pruneOrphanImages() {
-    return imageDbAll().then(function (records) {
-      var keep = referencedImageIds(state.draftImages), orphans = [];
+  function pruneOrphanMedia() {
+    return mediaDbAll().then(function (records) {
+      var keep = referencedMediaIds(state.draftMedia), orphans = [];
       records.forEach(function (record) { if (!keep.has(record.id)) orphans.push(record); });
-      return discardImages(orphans);
+      return discardMedia(orphans);
     }).catch(function () { /* storage can be unavailable in private browsing */ });
   }
-  function ensureImageCapacity(bytes) {
-    return imageDbAll().then(function (records) {
-      var keep = referencedImageIds(state.draftImages), orphans = [], used = 0;
+  function ensureMediaCapacity(bytes) {
+    return mediaDbAll().then(function (records) {
+      var keep = referencedMediaIds(state.draftMedia), orphans = [], used = 0;
       records.forEach(function (record) {
         if (!keep.has(record.id)) orphans.push(record);
         else used += Number(record.size) || (record.blob && record.blob.size) || 0;
       });
-      if (used + bytes > MAX_IMAGE_BYTES) {
-        var err = new Error(t('chat.imageFull'));
-        err.code = 'image-full';
+      if (used + bytes > MAX_MEDIA_BYTES) {
+        var err = new Error(t('chat.mediaFull'));
+        err.code = 'media-full';
         throw err;
       }
       if (!orphans.length) return;
-      return imageDbWrite(function (store) {
+      return mediaDbWrite(function (store) {
         orphans.forEach(function (record) { store.delete(record.id); });
-      }).then(function () { orphans.forEach(function (record) { releaseImage(record.id); }); });
+      }).then(function () { orphans.forEach(function (record) { releaseMedia(record.id); }); });
     });
   }
   function fileDataUrl(file) {
     return new Promise(function (resolve, reject) {
       var reader = new FileReader();
       reader.onload = function () { resolve(reader.result); };
-      reader.onerror = function () { reject(new Error(t('chat.imageFailed') + file.name)); };
+      reader.onerror = function () { reject(new Error(t('chat.mediaFailed') + file.name)); };
       reader.readAsDataURL(file);
     });
   }
@@ -250,8 +301,8 @@
       reader.readAsDataURL(blob);
     });
   }
-  /* Match the image studio's reference-image path: decode locally, fit within
-     1024px, and encode JPEG so the shared 8 MiB request ceiling stays useful. */
+  /* Keep the existing image path: decode locally, fit within 1024px, and
+     encode JPEG. Audio and video stay byte-for-byte local Blobs. */
   function shrinkImageFile(file) {
     return fileDataUrl(file).then(function (dataUrl) {
       return new Promise(function (resolve, reject) {
@@ -269,194 +320,230 @@
             ctx.drawImage(img, 0, 0, cw, ch);
             canvas.toBlob(function (blob) {
               if (blob) resolve({ blob: blob, width: cw, height: ch });
-              else reject(new Error(t('chat.imageFailed') + file.name));
+              else reject(new Error(t('chat.mediaFailed') + file.name));
             }, 'image/jpeg', 0.82);
           } catch (e) { reject(e); }
         };
-        img.onerror = function () { reject(new Error(t('chat.imageFailed') + file.name)); };
+        img.onerror = function () { reject(new Error(t('chat.mediaFailed') + file.name)); };
         img.src = dataUrl;
       });
     });
   }
-  function cacheImage(record) {
+  function cacheMedia(record) {
     return blobDataUrl(record.blob).then(function (dataUrl) {
       var url = URL.createObjectURL ? URL.createObjectURL(record.blob) : dataUrl;
-      imageCache.set(record.id, {
+      mediaCache.set(record.id, {
         blob: record.blob, dataUrl: dataUrl, url: url,
         name: record.name, mime: record.mime, size: record.size
       });
-      return imageCache.get(record.id);
+      return mediaCache.get(record.id);
     });
   }
-  function getImage(ref) {
-    var cached = imageCache.get(ref.id);
+  function getMedia(ref) {
+    var cached = mediaCache.get(ref.id);
     if (cached) return Promise.resolve(cached);
-    if (imageLoads.has(ref.id)) return imageLoads.get(ref.id);
-    var load = imageDbGet(ref.id).then(function (record) {
-      if (!record || !record.blob) throw new Error(t('chat.imageMissing'));
-      return cacheImage(record);
+    if (mediaLoads.has(ref.id)) return mediaLoads.get(ref.id);
+    var load = mediaDbGet(ref.id).then(function (record) {
+      if (!record || !record.blob) throw new Error(t('chat.mediaMissing'));
+      return cacheMedia(record);
     });
-    imageLoads.set(ref.id, load);
-    load.then(function () { imageLoads.delete(ref.id); },
-              function () { imageLoads.delete(ref.id); });
+    mediaLoads.set(ref.id, load);
+    load.then(function () { mediaLoads.delete(ref.id); },
+              function () { mediaLoads.delete(ref.id); });
     return load;
   }
-  function hydrateImages(images) {
+  function hydrateMedia(media) {
     var unique = new Map();
-    (images || []).forEach(function (image) {
-      var ref = imageRef(image);
+    (media || []).forEach(function (item) {
+      var ref = mediaRef(item);
       if (ref) unique.set(ref.id, ref);
     });
-    return Promise.all(Array.from(unique.values()).map(getImage));
+    return Promise.all(Array.from(unique.values()).map(getMedia));
   }
-  function hydrateSessionImages(session) {
-    return hydrateImages(sessionImages(session));
+  function hydrateSessionMedia(session) {
+    return hydrateMedia(sessionMedia(session));
   }
-  function imagePayload(ref) {
-    var cached = imageCache.get(ref.id);
-    if (!cached || !cached.dataUrl) throw new Error(t('chat.imageMissing'));
+  function mediaPayload(ref) {
+    var cached = mediaCache.get(ref.id);
+    if (!cached || !cached.dataUrl) throw new Error(t('chat.mediaMissing'));
     return {
       url: cached.dataUrl,
       base64: String(cached.dataUrl).split(',')[1] || '',
-      mime: ref.mime || cached.mime || 'image/jpeg'
+      mime: ref.mime || cached.mime || 'image/jpeg',
+      format: ref.format || audioFormat(ref.mime, ref.name) || 'wav'
     };
   }
-  function imageFigureHtml(image, draft) {
-    var ref = imageRef(image);
-    var meta = ref.width && ref.height ? ref.width + '×' + ref.height : fmtBytes(ref.size);
-    return '<figure class="msg-image loading" data-image-id="' + esc(ref.id) + '">' +
-      '<img hidden alt="' + esc(ref.name) + '">' +
-      (draft ? '<button type="button" class="image-remove" data-remove-image="' + esc(ref.id) +
-              '" aria-label="' + esc(t('chat.removeImage')) + '" title="' +
-              esc(t('chat.removeImage')) + '">×</button>' :
-       '<button type="button" class="image-remove" data-remove-history-image="' + esc(ref.id) +
-              '" aria-label="' + esc(t('chat.removeImage')) + '" title="' +
-              esc(t('chat.removeImage')) + '">×</button>') +
-      '<figcaption>' + esc(ref.name) + ' · ' + esc(meta) + '</figcaption></figure>';
+  function mediaFigureHtml(media, draft) {
+    var ref = mediaRef(media);
+    if (!ref) return '';
+    var meta = ref.kind === 'image' && ref.width && ref.height
+      ? ref.width + '×' + ref.height : fmtBytes(ref.size);
+    if (ref.kind === 'audio' && ref.format) meta += ' · ' + ref.format.toUpperCase();
+    var preview = ref.kind === 'image' ? '<img class="media-preview" hidden alt="' + esc(ref.name) + '">' :
+      ref.kind === 'audio' ? '<audio class="media-preview" controls preload="metadata" aria-label="' + esc(ref.name) + '" hidden></audio>' :
+      '<video class="media-preview" controls preload="metadata" playsinline aria-label="' + esc(ref.name) + '" hidden></video>';
+    var removeLabel = t('chat.removeMedia') + ': ' + ref.name;
+    var remove = draft
+      ? '<button type="button" class="media-remove" data-remove-media="' + esc(ref.id) +
+        '" aria-label="' + esc(removeLabel) + '" title="' + esc(removeLabel) + '">×</button>'
+      : '<button type="button" class="media-remove" data-remove-history-media="' + esc(ref.id) +
+        '" aria-label="' + esc(removeLabel) + '" title="' + esc(removeLabel) + '">×</button>';
+    return '<figure class="msg-media media-' + ref.kind + ' loading" data-media-id="' + esc(ref.id) +
+      '" data-media-kind="' + ref.kind + '">' + preview + remove +
+      '<figcaption>' + esc(ref.name) + ' · ' + esc(t('chat.media.' + ref.kind)) +
+      ' · ' + esc(meta) + '</figcaption></figure>';
   }
-  function paintImageFigures(root, images) {
+  function paintMediaFigures(root, media) {
     if (!root) return;
-    root.querySelectorAll('.msg-image[data-image-id]').forEach(function (figure) {
-      var ref = imageRef(images.filter(function (image) {
-        return image && image.id === figure.getAttribute('data-image-id');
+    root.querySelectorAll('.msg-media[data-media-id]').forEach(function (figure) {
+      var ref = mediaRef(media.filter(function (item) {
+        return item && item.id === figure.getAttribute('data-media-id');
       })[0]);
       if (!ref) return;
-      getImage(ref).then(function (cached) {
-        var img = figure.querySelector('img');
-        img.src = cached.url;
-        img.hidden = false;
+      getMedia(ref).then(function (cached) {
+        var preview = figure.querySelector('.media-preview');
+        preview.src = cached.url;
+        preview.hidden = false;
         figure.classList.remove('loading');
       }).catch(function () {
         figure.classList.remove('loading');
         var caption = figure.querySelector('figcaption');
-        if (caption) caption.textContent = t('chat.imageMissing');
+        if (caption) caption.textContent = t('chat.mediaMissing');
       });
     });
   }
-  function renderDraftImages() {
-    var box = $('draftImages');
+  function renderDraftMedia() {
+    var box = $('draftMedia');
     if (!box) return;
-    box.hidden = !state.draftImages.length;
-    box.innerHTML = state.draftImages.map(function (image) { return imageFigureHtml(image, true); }).join('');
-    box.querySelectorAll('.image-remove').forEach(function (button) {
-      button.disabled = state.busy || state.sending || state.imageBusy;
+    box.hidden = !state.draftMedia.length;
+    box.innerHTML = state.draftMedia.map(function (media) { return mediaFigureHtml(media, true); }).join('');
+    box.querySelectorAll('.media-remove').forEach(function (button) {
+      button.disabled = state.busy || state.sending || state.mediaBusy;
     });
-    paintImageFigures(box, state.draftImages);
+    paintMediaFigures(box, state.draftMedia);
   }
-  function removeDraftImage(id) {
-    var removed = state.draftImages.filter(function (image) { return image.id === id; });
-    state.draftImages = state.draftImages.filter(function (image) { return image.id !== id; });
-    renderDraftImages();
-    discardImages(removed);
+  function removeDraftMedia(id) {
+    var removed = state.draftMedia.filter(function (media) { return media.id === id; });
+    state.draftMedia = state.draftMedia.filter(function (media) { return media.id !== id; });
+    renderDraftMedia();
+    discardMedia(removed);
   }
-  function setHistoryImageControls() {
+  function setHistoryMediaControls() {
     var box = $('messages');
     if (!box) return;
-    box.querySelectorAll('[data-remove-history-image]').forEach(function (button) {
+    box.querySelectorAll('[data-remove-history-media]').forEach(function (button) {
       button.disabled = state.busy || state.sending;
     });
   }
-  function removeHistoryImage(id) {
+  function removeHistoryMedia(id) {
     if (state.busy || state.sending) return;
     var s = current();
     if (!s) return;
     for (var i = 0; i < s.messages.length; i++) {
-      var m = s.messages[i];
-      if (!Array.isArray(m.images)) continue;
-      var removed = m.images.filter(function (image) { return image.id === id; });
+      var m = s.messages[i], media = messageMedia(m);
+      var removed = media.filter(function (item) { return item.id === id; });
       if (!removed.length) continue;
-      m.images = m.images.filter(function (image) { return image.id !== id; });
-      if (!m.images.length) delete m.images;
+      var kept = media.filter(function (item) { return item.id !== id; });
+      if (kept.length) m.media = kept;
+      else delete m.media;
+      delete m.images;
       saveSessions();
       renderMessages();
-      discardImages(removed);
+      discardMedia(removed);
       return;
     }
   }
-  function clearDraftImages() {
-    var removed = state.draftImages;
-    state.draftImages = [];
-    renderDraftImages();
-    discardImages(removed);
+  function clearDraftMedia() {
+    var removed = state.draftMedia;
+    state.draftMedia = [];
+    renderDraftMedia();
+    discardMedia(removed);
   }
-  function restoreDraftImages(images, text) {
+  function restoreDraftMedia(media, text) {
     var seen = new Set(), merged = [];
-    (images || []).concat(state.draftImages).forEach(function (image) {
-      var ref = imageRef(image);
+    (media || []).concat(state.draftMedia).forEach(function (item) {
+      var ref = mediaRef(item);
       if (ref && !seen.has(ref.id)) { seen.add(ref.id); merged.push(ref); }
     });
-    var dropped = merged.slice(MAX_DRAFT_IMAGES);
-    state.draftImages = merged.slice(0, MAX_DRAFT_IMAGES);
+    var dropped = merged.slice(MAX_DRAFT_MEDIA);
+    state.draftMedia = merged.slice(0, MAX_DRAFT_MEDIA);
     if (text && !$('input').value) $('input').value = text;
     autoGrow();
-    renderDraftImages();
-    discardImages(dropped);
+    renderDraftMedia();
+    discardMedia(dropped);
   }
-  async function addImageFiles(files) {
-    if (state.busy || state.sending || state.imageBusy) return;
-    var list = Array.prototype.slice.call(files || []);
-    list = list.filter(function (file) {
-      return (file.type && file.type.indexOf('image/') === 0) || /\.(png|jpe?g|webp|gif|bmp|svg)$/i.test(file.name || '');
+  async function addMediaFiles(files) {
+    if (state.busy || state.sending || state.mediaBusy) return;
+    var selected = Array.prototype.slice.call(files || []), list = [], skipped = 0;
+    selected.forEach(function (file) {
+      var kind = mediaKind(file);
+      if (kind) list.push({ file: file, kind: kind });
+      else skipped++;
     });
-    if (!list.length) { setStatus(t('chat.imageType')); return; }
-    var room = MAX_DRAFT_IMAGES - state.draftImages.length;
-    if (list.length > room) setStatus(t('chat.imageLimit'));
+    if (!list.length) { setStatus(t('chat.mediaType')); return; }
+    var room = MAX_DRAFT_MEDIA - state.draftMedia.length;
+    var limited = list.length > room;
+    if (limited) setStatus(t('chat.mediaLimit'));
     list = list.slice(0, Math.max(0, room));
-    state.imageBusy = true;
-    renderDraftImages();
+    state.mediaBusy = true;
+    renderDraftMedia();
     setBusy(state.busy);
-    var added = 0, pendingId = null;
-    try {
-      for (var i = 0; i < list.length; i++) {
-        var small = await shrinkImageFile(list[i]);
-        var ref = imageRef({
-          id: uid(), name: list[i].name || 'image', mime: 'image/jpeg',
-          width: small.width, height: small.height, size: small.blob.size, createdAt: Date.now()
+    var added = 0, errors = [];
+    for (var i = 0; i < list.length; i++) {
+      var item = list[i], file = item.file, pendingId = null, ref = null;
+      try {
+        if (!file.size) throw new Error(t('chat.mediaEmpty') + file.name);
+        var inputLimit = item.kind === 'image' ? MAX_IMAGE_INPUT_BYTES :
+                         item.kind === 'audio' ? MAX_AUDIO_BYTES : MAX_VIDEO_BYTES;
+        if (file.size > inputLimit)
+          throw new Error(t('chat.mediaTooLarge') + file.name + ' (' +
+                          t('chat.media.' + item.kind) + ' ≤ ' + fmtBytes(inputLimit) + ')');
+        var prepared;
+        if (item.kind === 'image') {
+          prepared = await shrinkImageFile(file);
+        } else {
+          var mime = mediaMime(file, item.kind);
+          var fileMime = String(file.type || '').split(';')[0].trim().toLowerCase();
+          var blob = fileMime === mime ? file : new Blob([file], { type: mime });
+          prepared = { blob: blob, mime: mime, width: 0, height: 0,
+                       format: audioFormat(mime, file.name) };
+        }
+        if (item.kind === 'image' && prepared.blob.size > MAX_IMAGE_BYTES)
+          throw new Error(t('chat.mediaTooLarge') + file.name + ' (' +
+                          t('chat.media.image') + ' ≤ ' + fmtBytes(MAX_IMAGE_BYTES) + ')');
+        if (item.kind === 'audio' && !prepared.format)
+          throw new Error(t('chat.mediaAudioFormat') + file.name);
+        ref = mediaRef({
+          id: uid(), kind: item.kind, name: file.name || item.kind,
+          mime: prepared.mime, width: prepared.width, height: prepared.height,
+          size: prepared.blob.size, createdAt: Date.now(), format: prepared.format || ''
         });
         pendingId = ref.id;
-        await ensureImageCapacity(small.blob.size);
-        await imageDbWrite(function (store) {
-          store.put({ id: ref.id, name: ref.name, mime: ref.mime, width: ref.width,
-                      height: ref.height, size: ref.size, createdAt: ref.createdAt,
-                      blob: small.blob });
-        });
-        await cacheImage({ id: ref.id, name: ref.name, mime: ref.mime,
-                           size: ref.size, blob: small.blob });
-        state.draftImages.push(ref);
+        await ensureMediaCapacity(ref.size);
+        var record = { id: ref.id, kind: ref.kind, name: ref.name, mime: ref.mime,
+                       width: ref.width, height: ref.height, size: ref.size,
+                       createdAt: ref.createdAt, format: ref.format, blob: prepared.blob };
+        await mediaDbWrite(function (store) { store.put(record); });
+        await cacheMedia(record);
+        state.draftMedia.push(ref);
         pendingId = null;
         added++;
-        renderDraftImages();
+        renderDraftMedia();
+      } catch (e) {
+        if (pendingId) discardMedia([{ id: pendingId }]);
+        errors.push(String(e && e.message ? e.message : e));
       }
-      if (added) setStatus(t('chat.imageAdded') + ' × ' + added);
-    } catch (e) {
-      if (pendingId) discardImages([{ id: pendingId }]);
-      setStatus(t(e && e.code === 'image-full' ? 'chat.imageFull' : 'chat.imageFailed') +
-                (e && e.code === 'image-full' ? '' : String(e && e.message ? e.message : e)));
-    } finally {
-      state.imageBusy = false;
-      renderDraftImages();
-      setBusy(state.busy);
     }
+    var notes = [];
+    if (added) notes.push(t('chat.mediaAdded') + ' × ' + added);
+    if (skipped) notes.push(t('chat.mediaSkipped') + ' × ' + skipped);
+    if (limited) notes.push(t('chat.mediaLimit'));
+    if (errors.length) notes.push(errors.slice(0, 2).join('; ') +
+                                  (errors.length > 2 ? '…' : ''));
+    if (notes.length) setStatus(notes.join(' · '));
+    state.mediaBusy = false;
+    renderDraftMedia();
+    setBusy(state.busy);
   }
 
   /* ------------------------------------------------------------------ */
@@ -495,14 +582,21 @@
       'chat.emptyBody4': '（下方"接口"可选）。模型全程本地运行，权重走 SSD 流式，对话不出机器。',
       'chat.ex1': '解释 MoE 与低内存', 'chat.ex2': '写一段 C 代码', 'chat.ex3': '做一份计划',
       'chat.placeholder': '给 cwick 发消息…  Enter 发送 · Shift+Enter 换行',
-      'chat.attach': '添加本地图片（可多选，也可粘贴或拖入）',
-      'chat.removeImage': '移除图片', 'chat.imageLoading': '正在读取图片…',
-      'chat.imageMissing': '图片数据已不存在，请移除后重新添加',
-      'chat.imageAdded': '已添加图片', 'chat.imageFailed': '图片处理失败：',
-      'chat.imageType': '只支持图片文件', 'chat.imageLimit': '每轮最多添加 8 张图片',
-      'chat.imageFull': '本地图片存储已满（上限 64 MiB），请删除旧会话',
+      'chat.attach': '添加本地图片、音频或视频（可多选，也可粘贴或拖入）',
+      'chat.mediaHint': '每轮最多 8 个附件：图片 ≤20 MiB（压缩后 ≤8 MiB）、音频 ≤16 MiB、视频 ≤32 MiB；本地总计 ≤64 MiB。',
+      'chat.removeMedia': '移除附件',
+      'chat.media.image': '图片', 'chat.media.audio': '音频', 'chat.media.video': '视频',
+      'chat.mediaLoading': '正在读取附件…',
+      'chat.mediaMissing': '附件数据已不存在，请移除后重新添加',
+      'chat.mediaAdded': '已添加附件', 'chat.mediaFailed': '附件处理失败：',
+      'chat.mediaType': '只支持图片、音频或视频文件',
+      'chat.mediaSkipped': '已跳过不支持的文件',
+      'chat.mediaLimit': '每轮最多添加 8 个附件',
+      'chat.mediaFull': '本地附件存储已满（上限 64 MiB），请删除旧会话或附件',
+      'chat.mediaTooLarge': '附件超过大小上限：', 'chat.mediaEmpty': '空文件：',
+      'chat.mediaAudioFormat': '无法识别音频格式：',
       'chat.busyDelete': '当前会话正在生成，暂时不能删除',
-      'chat.imageTitle': '图片对话',
+      'chat.mediaTitle': '附件对话',
       'chat.api': '接口', 'chat.apiTip': '这一轮对话调用的接口：都走同一个引擎，只是请求/响应的信封不同',
       'chat.systemQuestion': '决策问题', 'chat.systemOptions': '选项（逗号分隔）',
       'chat.effort': '思考强度', 'chat.maxOutput': '最大输出', 'chat.stream': '流式',
@@ -564,14 +658,21 @@
       'chat.emptyBody4': '(pick the API below). The model runs entirely on this machine, weights stream from SSD, and the conversation never leaves it.',
       'chat.ex1': 'Explain MoE and low memory', 'chat.ex2': 'Write a C function', 'chat.ex3': 'Make a plan',
       'chat.placeholder': 'Message cwick…  Enter to send · Shift+Enter for a new line',
-      'chat.attach': 'Add local images (multiple, paste, or drag and drop)',
-      'chat.removeImage': 'Remove image', 'chat.imageLoading': 'Loading image…',
-      'chat.imageMissing': 'Image data is gone; remove it and add it again',
-      'chat.imageAdded': 'Image added', 'chat.imageFailed': 'Image processing failed: ',
-      'chat.imageType': 'Only image files are supported', 'chat.imageLimit': 'Up to 8 images per turn',
-      'chat.imageFull': 'Local image storage is full (64 MiB limit); delete older chats',
+      'chat.attach': 'Add local images, audio, or video (multiple, paste, or drag and drop)',
+      'chat.mediaHint': 'Up to 8 attachments per turn: image ≤20 MiB (≤8 MiB after resize), audio ≤16 MiB, video ≤32 MiB; 64 MiB local total.',
+      'chat.removeMedia': 'Remove attachment',
+      'chat.media.image': 'Image', 'chat.media.audio': 'Audio', 'chat.media.video': 'Video',
+      'chat.mediaLoading': 'Loading attachment…',
+      'chat.mediaMissing': 'Attachment data is gone; remove it and add it again',
+      'chat.mediaAdded': 'Attachment added', 'chat.mediaFailed': 'Attachment processing failed: ',
+      'chat.mediaType': 'Only image, audio, or video files are supported',
+      'chat.mediaSkipped': 'unsupported file(s) skipped',
+      'chat.mediaLimit': 'Up to 8 attachments per turn',
+      'chat.mediaFull': 'Local attachment storage is full (64 MiB limit); delete older chats or attachments',
+      'chat.mediaTooLarge': 'Attachment exceeds its size limit: ', 'chat.mediaEmpty': 'Empty file: ',
+      'chat.mediaAudioFormat': 'Cannot determine audio format: ',
       'chat.busyDelete': 'The current chat is generating and cannot be deleted yet',
-      'chat.imageTitle': 'Image chat',
+      'chat.mediaTitle': 'Attachment chat',
       'chat.api': 'API', 'chat.apiTip': 'The endpoint this turn uses: all reach the same engine, only the request/response envelope differs',
       'chat.systemQuestion': 'Decision question', 'chat.systemOptions': 'Options (comma separated)',
       'chat.effort': 'Reasoning', 'chat.maxOutput': 'Max output', 'chat.stream': 'Stream',
@@ -625,6 +726,8 @@
     var ti = document.querySelectorAll('[data-i18n-title]');
     for (var k = 0; k < ti.length; k++)
       ti[k].setAttribute('title', t(ti[k].getAttribute('data-i18n-title')));
+    var attach = $('attachBtn');
+    if (attach) attach.setAttribute('aria-label', t('chat.attach'));
     var btns = document.querySelectorAll('#langSwitch .lang-btn');
     for (var m = 0; m < btns.length; m++) {
       var on = btns[m].getAttribute('data-lang') === lang;
@@ -643,7 +746,7 @@
      * switching language cannot leave stale text in an active conversation. */
     if ($('emptyState')) EMPTY_HTML = $('emptyState').outerHTML;
     renderMessages();
-    renderDraftImages();
+    renderDraftMedia();
     renderModelInfoStrings();
     /* Content fade-in: re-trigger the animation on the main panel so the
      * change reads as a transition, not a jump. */
@@ -850,14 +953,14 @@
     }).map(storedSession);
   }
   function saveSessions() {
-    /* Only image references reach localStorage; the blobs live in IndexedDB.
-       30 sessions plus a 64 MiB image-store ceiling keeps both stores bounded. */
+    /* Only media references reach localStorage; the blobs live in IndexedDB.
+       30 sessions plus a 64 MiB media-store ceiling keeps both stores bounded. */
     var dropped = [];
     while (state.sessions.length > 30) dropped.push(state.sessions.pop());
     if (dropped.length) {
       if (state.currentId && !state.sessions.some(function (s) { return s.id === state.currentId; }))
         state.currentId = state.sessions[0] ? state.sessions[0].id : null;
-      discardImages(dropped.reduce(function (all, s) { return all.concat(sessionImages(s)); }, []));
+      discardMedia(dropped.reduce(function (all, s) { return all.concat(sessionMedia(s)); }, []));
     }
     try {
       localStorage.setItem(LS_SESSIONS, JSON.stringify(state.sessions.map(storedSession)));
@@ -868,7 +971,7 @@
       state.sessions = state.sessions.slice(0, keep);
       if (state.currentId && !state.sessions.some(function (s) { return s.id === state.currentId; }))
         state.currentId = state.sessions[0] ? state.sessions[0].id : null;
-      discardImages(dropped.reduce(function (all, s) { return all.concat(sessionImages(s)); }, []));
+      discardMedia(dropped.reduce(function (all, s) { return all.concat(sessionMedia(s)); }, []));
       try { localStorage.setItem(LS_SESSIONS, JSON.stringify(state.sessions.map(storedSession))); } catch (e2) {}
     }
   }
@@ -880,7 +983,7 @@
     return null;
   }
   function newSession() {
-    clearDraftImages();
+    clearDraftMedia();
     var s = { id: uid(), title: '新会话', messages: [], createdAt: Date.now() };
     state.sessions.unshift(s);
     state.currentId = s.id;
@@ -1143,15 +1246,15 @@
     wrap.className = 'msg ' + (m.role === 'user' ? 'user' : 'assistant');
 
     if (m.role === 'user') {
-      var images = Array.isArray(m.images) ? m.images : [];
-      wrap.innerHTML = '<div class="body"><div class="bubble-user' + (images.length ? ' has-images' : '') + '">' +
-        (images.length ? '<div class="msg-images">' +
-          images.map(function (image) { return imageFigureHtml(image, false); }).join('') + '</div>' : '') +
+      var media = messageMedia(m);
+      wrap.innerHTML = '<div class="body"><div class="bubble-user' + (media.length ? ' has-media' : '') + '">' +
+        (media.length ? '<div class="msg-media-list">' +
+          media.map(function (item) { return mediaFigureHtml(item, false); }).join('') + '</div>' : '') +
         '<div class="msg-text">' + esc(m.content) + '</div></div></div>';
-      wrap.querySelectorAll('[data-remove-history-image]').forEach(function (button) {
+      wrap.querySelectorAll('[data-remove-history-media]').forEach(function (button) {
         button.disabled = state.busy || state.sending;
       });
-      paintImageFigures(wrap, images);
+      paintMediaFigures(wrap, media);
       return wrap;
     }
 
@@ -1643,6 +1746,18 @@
     }
   }
 
+  /* Chat Completions keeps the familiar image_url shape. Audio uses the
+     input_audio data+format shape; video_url is the analogous local data URL. */
+  function chatMediaPart(media) {
+    var ref = mediaRef(media);
+    var data = mediaPayload(ref);
+    if (ref.kind === 'audio')
+      return { type: 'input_audio', input_audio: { data: data.url, format: data.format } };
+    if (ref.kind === 'video')
+      return { type: 'video_url', video_url: { url: data.url } };
+    return { type: 'image_url', image_url: { url: data.url } };
+  }
+
   /* A Responses request is a flat item list, not role-keyed turns: an
      assistant turn with two calls is one message item plus two
      function_call items, and a tool result names the call it answers. */
@@ -1668,9 +1783,15 @@
       }
       var content = [];
       if (m.content) content.push({ type: 'input_text', text: m.content });
-      (m.images || []).forEach(function (image) {
-        var data = imagePayload(image);
-        content.push({ type: 'input_image', image_url: data.url });
+      messageMedia(m).map(mediaRef).filter(Boolean).forEach(function (media) {
+        var data = mediaPayload(media);
+        if (media.kind === 'audio') {
+          content.push({ type: 'input_audio', input_audio: { data: data.url, format: data.format } });
+        } else if (media.kind === 'video') {
+          content.push({ type: 'input_video', video_url: data.url });
+        } else {
+          content.push({ type: 'input_image', image_url: data.url });
+        }
       });
       input.push({ type: 'message', role: m.role, content: content });
     });
@@ -1761,9 +1882,9 @@
       }
       var blocks = [];
       if (m.content) blocks.push({ type: 'text', text: m.content });
-      (m.images || []).forEach(function (image) {
-        var data = imagePayload(image);
-        blocks.push({ type: 'image', source: {
+      messageMedia(m).map(mediaRef).filter(Boolean).forEach(function (media) {
+        var data = mediaPayload(media);
+        blocks.push({ type: media.kind, source: {
           type: 'base64', media_type: data.mime, data: data.base64
         } });
       });
@@ -1810,12 +1931,11 @@
         out.push(am);
         return;
       }
-      if (Array.isArray(m.images) && m.images.length) {
+      var media = messageMedia(m);
+      if (media.length) {
         var parts = [];
         if (m.content) parts.push({ type: 'text', text: m.content });
-        m.images.forEach(function (image) {
-          parts.push({ type: 'image_url', image_url: { url: imagePayload(image).url } });
-        });
+        media.forEach(function (item) { parts.push(chatMediaPart(item)); });
         out.push({ role: m.role, content: parts });
         return;
       }
@@ -1829,6 +1949,7 @@
     for (var i = session.messages.length - 1; i >= 0; i--) {
       if (session.messages[i].role === 'user') { last = session.messages[i]; break; }
     }
+    var media = last ? messageMedia(last).map(mediaRef).filter(Boolean) : [];
     var options = ($('systemOptions').value || '').split(',').map(function (s) {
       return s.trim();
     }).filter(Boolean);
@@ -1838,7 +1959,7 @@
     options.forEach(function (option) { criteria[option] = option; });
     var payload = {
       model: apiModel(),
-      state: last ? (last.content || (last.images && last.images.length ? 'Image input.' : '')) : '',
+      state: last ? (last.content || (media.length ? 'Media input.' : '')) : '',
       stream: false,
       questions: { decision: {
         type: 'choice',
@@ -1846,8 +1967,14 @@
         criteria: criteria
       } }
     };
-    if (last && last.images && last.images.length)
-      payload.images = last.images.map(function (image) { return imagePayload(image).url; });
+    /* System One has grouped top-level fields rather than content parts. Keep
+       selection order within each type and omit fields with no attachments. */
+    [{ kind: 'image', field: 'images' }, { kind: 'audio', field: 'audio' },
+     { kind: 'video', field: 'videos' }].forEach(function (group) {
+      var urls = media.filter(function (item) { return item.kind === group.kind; })
+        .map(function (item) { return mediaPayload(item).url; });
+      if (urls.length) payload[group.field] = urls;
+    });
     return payload;
   }
 
@@ -1856,8 +1983,8 @@
   /* ------------------------------------------------------------------ */
   async function generate(session, assistantMsg, streamEl) {
     /* History is replayed on every turn. Resolve every referenced blob before
-       building any dialect so an image is never silently omitted. */
-    await hydrateSessionImages(session);
+       building any dialect so an attachment is never silently omitted. */
+    await hydrateSessionMedia(session);
     var maxOut = Math.max(16, Number(state.prefs.maxTokens) || 2048);
     var payload;
     if (apiKind() === 'systemone') {
@@ -2045,18 +2172,18 @@
   /* ------------------------------------------------------------------ */
   /* turn loop (send -> optional tool round trips -> final answer)        */
   /* ------------------------------------------------------------------ */
-  async function send(text, images) {
+  async function send(text, media) {
     if (state.busy || state.sending) return;
-    images = (images || []).map(imageRef).filter(Boolean);
-    if (!text.trim() && !images.length) return;
+    media = (media || []).map(mediaRef).filter(Boolean);
+    if (!text.trim() && !media.length) return;
 
     state.sending = true;
     setBusy(state.busy);
     try {
-      await hydrateImages(images);
+      await hydrateMedia(media);
     } catch (e) {
-      restoreDraftImages(images, text);
-      setStatus(t('chat.imageFailed') + String(e && e.message ? e.message : e));
+      restoreDraftMedia(media, text);
+      setStatus(t('chat.mediaFailed') + String(e && e.message ? e.message : e));
       state.sending = false;
       setBusy(false);
       return;
@@ -2064,10 +2191,10 @@
 
     var s = current() || newSession();
     if (!s.messages.length) {
-      s.title = text.trim().slice(0, 28) || (images[0] && images[0].name) || t('chat.imageTitle');
+      s.title = text.trim().slice(0, 28) || (media[0] && media[0].name) || t('chat.mediaTitle');
       renderSessions();
     }
-    s.messages.push({ role: 'user', content: text, images: images });
+    s.messages.push({ role: 'user', content: text, media: media });
     saveSessions();
 
     var box = $('messages');
@@ -2142,14 +2269,14 @@
 
   function setBusy(b) {
     state.busy = b;
-    var locked = b || state.sending || state.imageBusy;
+    var locked = b || state.sending || state.mediaBusy;
     $('sendBtn').disabled = locked;
     $('sendBtn').hidden = locked;
     $('stopBtn').hidden = !b;
     $('input').disabled = b;
     $('attachBtn').disabled = locked;
-    renderDraftImages();
-    setHistoryImageControls();
+    renderDraftMedia();
+    setHistoryMediaControls();
   }
 
   function stop() {
@@ -3921,15 +4048,15 @@
   }
 
   function submitComposer() {
-    if (state.busy || state.sending || state.imageBusy) return;
+    if (state.busy || state.sending || state.mediaBusy) return;
     var text = $('input').value;
-    var images = state.draftImages.slice();
-    if (!text.trim() && !images.length) return;
+    var media = state.draftMedia.slice();
+    if (!text.trim() && !media.length) return;
     $('input').value = '';
-    state.draftImages = [];
+    state.draftMedia = [];
     autoGrow();
-    renderDraftImages();
-    send(text, images);
+    renderDraftMedia();
+    send(text, media);
   }
 
   function bind() {
@@ -3948,17 +4075,17 @@
       var files = Array.prototype.slice.call((e.clipboardData && e.clipboardData.items) || [])
         .filter(function (item) { return item.kind === 'file'; })
         .map(function (item) { return item.getAsFile(); }).filter(Boolean);
-      if (files.length) { e.preventDefault(); addImageFiles(files); }
+      if (files.length) { e.preventDefault(); addMediaFiles(files); }
     });
 
-    $('attachBtn').addEventListener('click', function () { $('imageInput').click(); });
-    $('imageInput').addEventListener('change', function () {
-      addImageFiles(this.files);
+    $('attachBtn').addEventListener('click', function () { $('mediaInput').click(); });
+    $('mediaInput').addEventListener('change', function () {
+      addMediaFiles(this.files);
       this.value = '';
     });
-    $('draftImages').addEventListener('click', function (e) {
-      var button = e.target.closest('[data-remove-image]');
-      if (button && !button.disabled) removeDraftImage(button.getAttribute('data-remove-image'));
+    $('draftMedia').addEventListener('click', function (e) {
+      var button = e.target.closest('[data-remove-media]');
+      if (button && !button.disabled) removeDraftMedia(button.getAttribute('data-remove-media'));
     });
     $('composer').addEventListener('dragover', function (e) {
       if (e.dataTransfer && Array.prototype.indexOf.call(e.dataTransfer.types || [], 'Files') >= 0)
@@ -3967,7 +4094,7 @@
     $('composer').addEventListener('drop', function (e) {
       if (!e.dataTransfer || !e.dataTransfer.files || !e.dataTransfer.files.length) return;
       e.preventDefault();
-      addImageFiles(e.dataTransfer.files);
+      addMediaFiles(e.dataTransfer.files);
     });
 
     document.addEventListener('keydown', function (e) {
@@ -3992,7 +4119,7 @@
         var removed = state.sessions.filter(function (s) { return s.id === row.dataset.id; });
         state.sessions = state.sessions.filter(function (s) { return s.id !== row.dataset.id; });
         if (state.currentId === row.dataset.id) state.currentId = state.sessions[0] ? state.sessions[0].id : null;
-        discardImages(removed.reduce(function (all, s) { return all.concat(sessionImages(s)); }, []));
+        discardMedia(removed.reduce(function (all, s) { return all.concat(sessionMedia(s)); }, []));
         saveSessions();
         renderSessions();
         renderMessages();
@@ -4004,9 +4131,9 @@
     });
 
     $('messages').addEventListener('click', function (e) {
-      var imageBtn = e.target.closest('[data-remove-history-image]');
-      if (imageBtn) {
-        removeHistoryImage(imageBtn.getAttribute('data-remove-history-image'));
+      var mediaBtn = e.target.closest('[data-remove-history-media]');
+      if (mediaBtn) {
+        removeHistoryMedia(mediaBtn.getAttribute('data-remove-history-media'));
         return;
       }
       var act = e.target.closest('.code-block button[data-act]');
@@ -4212,7 +4339,7 @@
     pmLoad();
     loadLogPrefs();
     loadSessions();
-    pruneOrphanImages();
+    pruneOrphanMedia();
     restoreControls();
     restoreLogControls();
     bind();

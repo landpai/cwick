@@ -51,6 +51,8 @@
 #include "../src/ik_prompt.h"
 #include "../src/ik.h"
 #include "../src/ik_engine.h"
+#include "../src/wemm_media.h"
+#include "../src/wemm_prompt.h"
 
 static int g_fail = 0;
 #define CHECK(cond, msg) do { \
@@ -1490,6 +1492,86 @@ static void test_store_per_app(void) {
           "per-app store: the per-app files survived the other layout");
 }
 
+static void test_wemm_media(void) {
+    unsetenv("CWICK_WEMM_CHUNK");
+    CHECK(wemm_model_chunk(NULL) == 128,
+          "WeMM prefill: correctness-first default chunk is 128");
+    setenv("CWICK_WEMM_CHUNK", "32", 1);
+    CHECK(wemm_model_chunk(NULL) == 32,
+          "WeMM prefill: chunk size supports a smaller A/B arm");
+    setenv("CWICK_WEMM_CHUNK", "999", 1);
+    CHECK(wemm_model_chunk(NULL) == 512,
+          "WeMM prefill: chunk size is capped by scratch capacity");
+    unsetenv("CWICK_WEMM_CHUNK");
+    const char *json =
+        "[{\"role\":\"user\",\"content\":["
+        "{\"type\":\"text\",\"text\":\"describe\"},"
+        "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AQID\"}},"
+        "{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"data:audio/wav;base64,AQID\",\"format\":\"wav\"}},"
+        "{\"type\":\"input_video\",\"video_url\":{\"url\":\"data:video/mp4;base64,AQID\"}},"
+        "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/jpeg\",\"data\":\"AQID\"}}]}]";
+    cwick_error err;
+    cwick_error_clear(&err);
+    json_value *messages = cwick_json_parse(json, strlen(json), &err);
+    CHECK(messages != NULL, "WeMM media: mixed request parses");
+    wemm_media_batch batch;
+    wemm_media_batch_init(&batch);
+    CHECK(messages && wemm_media_batch_parse(messages, &batch, &err) == 0 &&
+              batch.count == 4 && batch.items[0].kind == WEMM_MEDIA_IMAGE &&
+              batch.items[1].kind == WEMM_MEDIA_AUDIO &&
+              batch.items[2].kind == WEMM_MEDIA_VIDEO &&
+              batch.items[3].bytes == 3,
+          "WeMM media: four ordered inline attachments are decoded");
+    wemm_prompt_opts opts;
+    wemm_prompt_opts_default(&opts);
+    char *prompt = messages ? wemm_prompt_encode(messages, NULL, &opts, NULL, &err) : NULL;
+    CHECK(prompt && strstr(prompt, "<|im_start|>system\nYou are a helpful assistant.<|im_end|>") &&
+              strstr(prompt, "<|image_pad|>") &&
+              strstr(prompt, "<|audio_pad|>") &&
+              strstr(prompt, "<|video_pad|>"),
+          "WeMM media: prompt carries the default system and media placeholders");
+    free(prompt);
+    cwick_json_free(messages);
+    wemm_media_batch_free(&batch);
+
+    const char *remote =
+        "[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\","
+        "\"image_url\":{\"url\":\"https://example.invalid/a.png\"}}]}]";
+    messages = cwick_json_parse(remote, strlen(remote), &err);
+    wemm_media_batch_init(&batch);
+    CHECK(messages && wemm_media_batch_parse(messages, &batch, &err) != 0,
+          "WeMM media: remote attachments fail closed");
+    cwick_json_free(messages);
+    wemm_media_batch_free(&batch);
+
+    wemm_media_batch spans_batch;
+    wemm_media_batch_init(&spans_batch);
+    spans_batch.count = 1;
+    wemm_media_item *item = &spans_batch.items[0];
+    int32_t sequence[] = {WEMM_TOK_VISION_START, WEMM_TOK_IMAGE_PAD,
+                          WEMM_TOK_IMAGE_PAD, WEMM_TOK_IMAGE_PAD,
+                          WEMM_TOK_VISION_END};
+    int rows[] = {-1, 0, 1, 2, -1};
+    item->sequence_ids = sequence;
+    item->embedding_rows = rows;
+    item->sequence_count = 5;
+    item->token_count = 3;
+    float embedding[3 * WEMM_VISION_OUTPUT_DIM] = {0};
+    item->embeddings = embedding;
+    int32_t expanded[] = {7, WEMM_TOK_VISION_START, WEMM_TOK_IMAGE_PAD,
+                          WEMM_TOK_IMAGE_PAD, WEMM_TOK_IMAGE_PAD,
+                          WEMM_TOK_VISION_END, 8};
+    wemm_embedding_span spans[4];
+    int n_spans = 0;
+    CHECK(wemm_media_locate_spans(expanded, 7, &spans_batch, spans,
+                                  &n_spans, &err) == 0 &&
+              n_spans == 1 && spans[0].token_start == 2 &&
+              spans[0].token_count == 3 && spans[0].rows == embedding,
+          "WeMM media: marker-wrapped sequences locate one contiguous embedding span");
+    spans_batch.count = 0;
+    wemm_media_batch_free(&spans_batch);
+}
+
 /* ------------------------------------------------------------------ */
 /* 5b. Local model discovery (--models-dir / GET /v1/models)           */
 /* ------------------------------------------------------------------ */
@@ -1498,6 +1580,13 @@ static void test_store_per_app(void) {
  * converted resident/ tree or the released shards; everything else (an empty
  * directory, a random folder of files) is not. */
 static void test_models(void) {
+    char *start_script = NULL;
+    size_t start_script_len = 0;
+    CHECK(cwick_read_file("start.sh", &start_script, &start_script_len) == 0 &&
+              strstr(start_script, "wemm|WeMM-Video-35BA3B") != NULL &&
+              strstr(start_script, "./models/tencent/WeMM-Video-35BA3B") != NULL,
+          "start.sh: WeMM-Video has a dedicated launch classification");
+    free(start_script);
     char parent[160];
     snprintf(parent, sizeof(parent), "/tmp/cwick-test-models-%ld", (long)getpid());
     {
@@ -1538,6 +1627,7 @@ static void test_models(void) {
           cwick_model_type_supported("minimax_m3_vl") &&
           cwick_model_type_supported("qwen3_5") &&
           cwick_model_type_supported("qwen3_5_text") &&
+          cwick_model_type_supported("wemm_qwen3_5_moe") &&
           cwick_model_type_supported("glm_5_3_flash_synthetic") &&
           cwick_model_type_supported("glm-5.3-flash-synthetic-mhc"),
           "compat: every architecture with kernels in this build is accepted");
@@ -1578,15 +1668,50 @@ static void test_models(void) {
         cwick_models_list_free(&fl);
     }
 
+    {
+        char wroot[192], wcfg[320], why[192];
+        snprintf(wroot, sizeof(wroot), "%s/tencent/WeMM-Video-35BA3B", parent);
+        cwick_mkdir_p(wroot);
+        snprintf(wcfg, sizeof(wcfg), "%s/config.json", wroot);
+        const char *wj =
+            "{\"model_type\":\"wemm_qwen3_5_moe\",\"dtype\":\"bfloat16\","
+            "\"tie_word_embeddings\":false,\"text_config\":{"
+            "\"model_type\":\"qwen3_5_moe_text\",\"hidden_size\":2048,"
+            "\"num_hidden_layers\":4,\"vocab_size\":248320,"
+            "\"max_position_embeddings\":262144,\"num_attention_heads\":16,"
+            "\"num_key_value_heads\":2,\"head_dim\":256,"
+            "\"moe_intermediate_size\":512,\"shared_expert_intermediate_size\":512,"
+            "\"num_experts\":256,\"num_experts_per_tok\":8,"
+            "\"layer_types\":[\"linear_attention\",\"linear_attention\","
+            "\"linear_attention\",\"full_attention\"],"
+            "\"rope_parameters\":{\"partial_rotary_factor\":0.25},"
+            "\"eos_token_id\":248044,\"bos_token_id\":248044}}";
+        CHECK(cwick_write_file(wcfg, wj, strlen(wj)) == 0,
+              "WeMM contract: nested multimodal config is written");
+        cwick_model_spec ws;
+        cwick_error_clear(&err);
+        CHECK(cwick_model_spec_load(wcfg, &ws, &err) == CWICK_OK &&
+                  strcmp(ws.model_type, "wemm_qwen3_5_moe") == 0 &&
+                  ws.num_experts == 256 && ws.num_experts_per_token == 8 &&
+                  ws.n_sparse_layers == 4 && ws.qk_rope_head_dim == 64 &&
+                  ws.n_eos == 2,
+              "WeMM contract: outer type, full MoE and stop set are preserved");
+        cwick_model_spec_free(&ws);
+        CHECK(cwick_model_root_supported(wroot, why, sizeof(why)),
+              "WeMM contract: compatibility probe selects the outer type");
+    }
+
     /* Served aliases: release checkpoints advertise their familiar names,
      * everything else keeps what its config.json says. */
     char alias[128];
-    char glmroot[192], dsroot[256], q35root[320];
+    char glmroot[192], dsroot[256], q35root[320], wemmroot[320];
     snprintf(glmroot, sizeof(glmroot), "%s/zai-org/GLM-5.3-Flash", parent);
     snprintf(dsroot, sizeof(dsroot), "%s/deepseek-ai/DeepSeek-V4.1-Flash-1017",
              parent);
     snprintf(q35root, sizeof(q35root),
              "%s/xtools-at/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic", parent);
+    snprintf(wemmroot, sizeof(wemmroot),
+             "%s/tencent/WeMM-Video-35BA3B", parent);
     CHECK(cwick_model_served_alias(glmroot, alias, sizeof(alias)) &&
               strcmp(alias, "glm-5.3-flash") == 0,
           "alias: the GLM release name is derived from the directory");
@@ -1597,6 +1722,9 @@ static void test_models(void) {
               strcmp(alias, "DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic") == 0,
           "alias: the Qwen3.5 hybrid answers to its real release name, not "
           "the inner qwen3_5_text type tag");
+    CHECK(cwick_model_served_alias(wemmroot, alias, sizeof(alias)) &&
+              strcmp(alias, "WeMM-Video-35BA3B") == 0,
+          "alias: WeMM-Video answers to its release name");
     CHECK(!cwick_model_served_alias(m1, alias, sizeof(alias)) && alias[0] == '\0',
           "alias: a fixture keeps its own model_type");
     {
@@ -3178,6 +3306,39 @@ static void test_gemm_matches_gemv(void) {
     free(w); free(x); free(g); free(v);
 }
 
+static void test_grouped_gemv_matches_individual(void) {
+    const int n = 4;
+    const int64_t ks[4] = {16, 32, 8, 24};
+    const int64_t cols[4] = {7, 11, 5, 9};
+    cwick_gemv_bf16_item items[4];
+    float *ref[4];
+    for (int i = 0; i < n; i++) {
+        uint16_t *w = cwick_xmalloc((size_t)(ks[i] * cols[i]) * sizeof(uint16_t));
+        float *x = cwick_xmalloc((size_t)ks[i] * sizeof(float));
+        items[i].out = cwick_xmalloc((size_t)cols[i] * sizeof(float));
+        ref[i] = cwick_xmalloc((size_t)cols[i] * sizeof(float));
+        items[i].k = ks[i]; items[i].cols = cols[i];
+        items[i].in = x; items[i].w_bf16 = w;
+        for (int64_t j = 0; j < ks[i]; j++)
+            x[j] = (float)((j + i * 3) % 13 - 6) * 0.125f;
+        for (int64_t j = 0; j < ks[i] * cols[i]; j++)
+            w[j] = cwick_f32_to_bf16((float)((j * 7 + i * 5) % 29 - 14) * 0.0625f);
+        cwick_gemv_bf16(ref[i], ks[i], cols[i], x, w);
+    }
+    cwick_gemv_bf16_group(items, n);
+    int exact = 1;
+    for (int i = 0; i < n; i++)
+        if (memcmp(items[i].out, ref[i], (size_t)cols[i] * sizeof(float)) != 0)
+            exact = 0;
+    CHECK(exact, "grouped BF16 GEMV is bit-identical to individual projections");
+    for (int i = 0; i < n; i++) {
+        free((void *)items[i].w_bf16);
+        free((void *)items[i].in);
+        free(items[i].out);
+        free(ref[i]);
+    }
+}
+
 /* The chunk path must land on the same continuation as the per-token sweep.
  * It is allowed to differ in the last bits: one GEMM for the whole chunk sums
  * in a different order than one GEMV per token. It is *not* allowed to change
@@ -4666,8 +4827,8 @@ static void test_jev_errors(void) {
                         "\"questions\":{\"a\":{\"type\":\"choice\","
                         "\"instructions\":\"i\",\"criteria\":{\"x\":\"X\",\"y\":\"Y\"}}}}";
         rc = jev_decide(eng, tok, b, strlen(b), &out, &n, err, sizeof(err));
-        CHECK(rc == -1 && strstr(err, "Inkling") && strstr(err, "images"),
-              "jev: non-Inkling residents reject normalized image input");
+        CHECK(rc == -1 && strstr(err, "media") && strstr(err, "WeMM"),
+              "jev: residents without media towers reject normalized image input");
         cwick_tokenizer_free(tok);
         cwick_engine_free(eng);
     }
@@ -5085,20 +5246,20 @@ static void test_webui(void) {
           "webui: the client calls this server's chat endpoint");
     CHECK(js && strstr((const char *)js->data, "reasoning_content") != NULL,
           "webui: the client reads the reasoning stream");
-    CHECK(strstr(doc->data, "id=\"imageInput\"") != NULL &&
-          strstr(doc->data, "id=\"draftImages\"") != NULL &&
-          strstr(doc->data, "accept=\"image/*\" multiple") != NULL,
-          "webui: the composer accepts multiple local images");
-    CHECK(js && strstr((const char *)js->data, "indexedDB.open(IMAGE_DB, 1)") != NULL &&
+    CHECK(doc && strstr((const char *)doc->data, "id=\"mediaInput\"") != NULL &&
+          strstr((const char *)doc->data, "id=\"draftMedia\"") != NULL &&
+          strstr((const char *)doc->data, "accept=\"image/*,audio/*,video/*\" multiple") != NULL,
+          "webui: the composer accepts multiple image, audio and video attachments");
+    CHECK(js && strstr((const char *)js->data, "window.indexedDB.open(IMAGE_DB, 1)") != NULL &&
           strstr((const char *)js->data, "JSON.stringify(state.sessions.map(storedSession))") != NULL &&
-          strstr((const char *)js->data, "MAX_IMAGE_BYTES = 64 * 1024 * 1024") != NULL,
-          "webui: image blobs are bounded in IndexedDB, not localStorage");
+          strstr((const char *)js->data, "MAX_MEDIA_BYTES = 64 * 1024 * 1024") != NULL,
+          "webui: media blobs are bounded in IndexedDB, not localStorage");
     CHECK(js && strstr((const char *)js->data, "type: 'image_url'") != NULL &&
           strstr((const char *)js->data, "type: 'input_image'") != NULL &&
-          strstr((const char *)js->data, "type: 'image', source:") != NULL &&
-          strstr((const char *)js->data, "hydrateSessionImages(session)") != NULL,
-          "webui: all three dialects replay local image history");
-    CHECK(doc->data && strstr(doc->data, "id=\"systemOneFields\"") != NULL &&
+          strstr((const char *)js->data, "type: media.kind, source:") != NULL &&
+          strstr((const char *)js->data, "hydrateSessionMedia(session)") != NULL,
+          "webui: all three dialects replay local media history");
+    CHECK(doc && strstr((const char *)doc->data, "id=\"systemOneFields\"") != NULL &&
           js && strstr((const char *)js->data, "function systemOnePayload") != NULL &&
           strstr((const char *)js->data, "kind === 'systemone' ? '/systemone'") != NULL,
           "webui: System One sends the current text and image state");
@@ -5234,13 +5395,28 @@ static void test_webui(void) {
           strstr((const char *)musicjs->data, "Vocals: None") != NULL &&
           strstr((const char *)musicjs->data, "Instrumental Focus:") != NULL &&
           strstr((const char *)musicjs->data, "The complete instrumental track must fit") != NULL &&
-          strstr((const char *)musicjs->data, "instrumental: true") != NULL &&
-          strstr((const char *)musicjs->data, "lyrics: seconds <= 15") != NULL &&
+          strstr((const char *)musicjs->data, "instrumental: !vocal") != NULL &&
+          strstr((const char *)musicjs->data, "validateVocalLyrics") != NULL &&
+          strstr((const char *)musicjs->data, "captionShape") != NULL &&
           strstr((const char *)musicjs->data, "[Intro]") != NULL &&
           strstr((const char *)musicjs->data, "[Outro]") != NULL &&
-          strstr((const char *)musicjs->data, "纯音乐描述必须明确 Vocals: None") != NULL &&
+          strstr((const char *)musicjs->data, "纯音乐模式必须明确 Vocals: None") != NULL &&
           strstr((const char *)musicjs->data, "编排时间线超过") != NULL &&
           strstr((const char *)musicjs->data, "S.ideaSeconds") != NULL &&
+          strstr((const char *)musicjs->data, "input_audio") != NULL &&
+          strstr((const char *)musicjs->data, "generateAudioCaption") != NULL &&
+          strstr((const char *)musicjs->data, "reviewGeneratedAudio") != NULL &&
+          strstr((const char *)musicjs->data, "QUALITY_TARGET = 90") != NULL &&
+          strstr((const char *)musicjs->data, "wavObjectiveStats") != NULL &&
+          strstr((const char *)musicjs->data, "Do not invent defects") != NULL &&
+          strstr((const char *)musicjs->data, "systemOneQuality") != NULL &&
+          strstr((const char *)musicjs->data, "postJson('/v1/systemone'") != NULL &&
+          strstr((const char *)musicjs->data, "probabilities: quality.probabilities") != NULL &&
+          strstr((const char *)musicjs->data, "], 500, 0.0)") != NULL &&
+          strstr((const char *)musicjs->data, "$('player').autoplay = true") != NULL &&
+          strstr((const char *)musicjs->data, "playbackNote") != NULL &&
+          strstr((const char *)musicjs->data, "correctCaptionFromReview") != NULL &&
+          strstr((const char *)musicjs->data, "MAX_AUDIO_BYTES") != NULL &&
           strstr((const char *)musicjs->data, "$('seed').value.trim()") != NULL &&
           strstr((const char *)musicjs->data, "function buildLyricsRequest") == NULL &&
           strstr((const char *)musicjs->data, "function lyricBudget") == NULL &&
@@ -5259,12 +5435,18 @@ static void test_webui(void) {
           strstr((const char *)musicjs->data, "setTimeout") != NULL,
           "webui: the music app generates instrumental captions and polls /v1/generate");
     CHECK(musichtml && strstr((const char *)musichtml->data, "id=\"player\"") != NULL &&
-          strstr((const char *)musichtml->data, "一键生成纯音乐") != NULL &&
+          strstr((const char *)musichtml->data, "id=\"vocalMode\"") != NULL &&
+          strstr((const char *)musichtml->data, "一键生成音乐") != NULL &&
           strstr((const char *)musichtml->data, "换一首灵感") != NULL &&
           strstr((const char *)musichtml->data, "id=\"analyzeBtn\"") == NULL &&
-          strstr((const char *)musichtml->data, "id=\"audioFile\"") == NULL &&
+          strstr((const char *)musichtml->data, "id=\"audioFile\"") != NULL &&
+          strstr((const char *)musichtml->data, "id=\"analyzeAudio\"") != NULL &&
+          strstr((const char *)musichtml->data, "id=\"qualityPanel\"") != NULL &&
+          strstr((const char *)musichtml->data, "id=\"qualityBtn\"") != NULL &&
+          strstr((const char *)musichtml->data, "目标 90") != NULL &&
+          strstr((const char *)musichtml->data, "id=\"playbackNote\"") != NULL &&
           strstr((const char *)musichtml->data, "id=\"formatLyrics\"") == NULL &&
-          strstr((const char *)musichtml->data, "id=\"lyrics\"") == NULL &&
+          strstr((const char *)musichtml->data, "id=\"lyrics\"") != NULL &&
           strstr((const char *)musichtml->data, "languageButtons") == NULL &&
           strstr((const char *)musichtml->data, "data-language=\"auto\"") == NULL &&
           strstr((const char *)musichtml->data, "data-language=\"en\"") == NULL &&
@@ -6445,6 +6627,7 @@ static void test_music_contract(void) {
     CHECK(music_short_window_selftest(), "music: short tracks select a stable window from a longer render");
     CHECK(music_audio_head_selftest(), "music: compact audio head preserves end and semantic token row order");
     CHECK(music_qkv_group_selftest(), "music: grouped QKV projection matches separate BF16 GEMMs");
+    CHECK(music_depth_layout_selftest(), "music: depth QKV workspace follows the active codebook rows");
     CHECK(music_lyric_stats_selftest(), "music: lyric density counts Chinese characters and English words");
     CHECK(music_lyrics_selftest(),
           "music: lyric tags collapse to the documented section set and annotations are dropped");
@@ -6748,6 +6931,7 @@ int main(void) {
     test_prefix_cache_equiv();
     test_prefix_block_checkpoints();
     test_gemm_matches_gemv();
+    test_grouped_gemv_matches_individual();
     test_chunk_attn_equiv();
     test_max_new_clamped();
     test_gen_window();
@@ -6763,6 +6947,7 @@ int main(void) {
     test_ik_decision_images();
     test_phase_account();
     test_thinking_effort();
+    test_wemm_media();
     test_models();
     test_q35_prefix();
     test_logcap();

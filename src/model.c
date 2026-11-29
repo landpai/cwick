@@ -635,6 +635,196 @@ static cwick_status q35_spec_fill(json_value *root, json_value *cfg,
     return CWICK_OK;
 }
 
+/* WeMM-Video wraps Qwen3.5 MoE text geometry in an outer multimodal config. */
+static cwick_status wemm_spec_fill(json_value *root, json_value *cfg,
+                                   cwick_model_spec *spec, cwick_error *err) {
+    json_value *dv = cwick_json_get(cfg, "dtype");
+    if (!dv) dv = cwick_json_get(root, "dtype");
+    const char *dtype = cwick_json_str(dv);
+    if (!dtype || strcmp(dtype, "bfloat16") != 0) {
+        cwick_error_set(err, CWICK_ERR_CONTRACT,
+                        "wemm_qwen3_5_moe requires the bfloat16 contract, got %s",
+                        dtype ? dtype : "(missing)");
+        return CWICK_ERR_CONTRACT;
+    }
+    snprintf(spec->dtype, sizeof(spec->dtype), "%s", dtype);
+    spec->quant = CWICK_QUANT_BF16;
+
+    json_value *qc = cwick_json_get(root, "quantization_config");
+    if (qc && qc->kind != JSON_NULL &&
+        (qc->kind != JSON_OBJECT || qc->count > 0)) {
+        cwick_error_set(err, CWICK_ERR_UNSUPPORTED,
+                        "wemm_qwen3_5_moe requires unquantized BF16 weights");
+        return CWICK_ERR_UNSUPPORTED;
+    }
+    json_value *sc = cwick_json_get(root, "sparsity_config");
+    if (sc && sc->kind == JSON_OBJECT && sc->count > 0) {
+        cwick_error_set(err, CWICK_ERR_UNSUPPORTED,
+                        "wemm_qwen3_5_moe does not accept sparse checkpoints");
+        return CWICK_ERR_UNSUPPORTED;
+    }
+    json_value *tw = cwick_json_get(cfg, "tie_word_embeddings");
+    if (!tw) tw = cwick_json_get(root, "tie_word_embeddings");
+    if (cwick_json_bool(tw, false)) {
+        cwick_error_set(err, CWICK_ERR_CONTRACT,
+                        "wemm_qwen3_5_moe requires untied embeddings");
+        return CWICK_ERR_CONTRACT;
+    }
+
+#define WREQ(name, field) do { \
+    int64_t v_ = ds_int(cfg, root, name, -1); \
+    if (v_ <= 0) { \
+        cwick_error_set(err, CWICK_ERR_CONTRACT, \
+                        "wemm_qwen3_5_moe config is missing/invalid %s", name); \
+        return CWICK_ERR_CONTRACT; \
+    } \
+    spec->field = v_; \
+} while (0)
+
+    WREQ("hidden_size", hidden_size);
+    WREQ("num_hidden_layers", num_hidden_layers);
+    WREQ("vocab_size", vocab_size);
+    WREQ("max_position_embeddings", max_position_embeddings);
+    WREQ("num_attention_heads", num_attention_heads);
+    WREQ("num_key_value_heads", num_key_value_heads);
+    WREQ("head_dim", head_dim);
+    WREQ("moe_intermediate_size", moe_intermediate_size);
+#undef WREQ
+
+    spec->intermediate_size = ds_int(cfg, root, "shared_expert_intermediate_size",
+                                     spec->moe_intermediate_size);
+    spec->qk_head_dim = spec->head_dim;
+    spec->value_head_dim = spec->head_dim;
+    spec->q_lora_rank = 0;
+    spec->kv_lora_rank = 0;
+    spec->routed_expert_hidden_size = spec->hidden_size;
+    spec->rms_norm_eps_f = (float)ds_num(cfg, root, "rms_norm_eps", 1e-6);
+    spec->rms_norm_eps = (int64_t)spec->rms_norm_eps_f;
+    spec->norm_topk_prob = cwick_json_bool(
+        cwick_json_get(cfg, "norm_topk_prob"), true);
+    spec->moe_renormalize = spec->norm_topk_prob;
+    snprintf(spec->scoring_func, sizeof(spec->scoring_func), "softmax");
+    spec->act_silu = true;
+
+    json_value *rp = cwick_json_get(cfg, "rope_parameters");
+    if (!rp) rp = cwick_json_get(root, "rope_parameters");
+    double partial = rp ? cwick_json_num(
+        cwick_json_get(rp, "partial_rotary_factor"), -1.0) : -1.0;
+    if (partial < 0)
+        partial = ds_num(cfg, root, "partial_rotary_factor", 0.25);
+    int64_t rotary = (int64_t)((double)spec->head_dim * partial);
+    if (rotary <= 0 || rotary > spec->head_dim || rotary % 2) {
+        cwick_error_set(err, CWICK_ERR_CONTRACT,
+                        "wemm_qwen3_5_moe has invalid rotary geometry");
+        return CWICK_ERR_CONTRACT;
+    }
+    spec->qk_rope_head_dim = rotary;
+    spec->qk_nope_head_dim = spec->head_dim - rotary;
+
+    spec->num_experts = ds_int(cfg, root, "num_experts",
+                               ds_int(cfg, root, "n_routed_experts", -1));
+    spec->num_experts_per_token = ds_int(cfg, root, "num_experts_per_tok",
+                                         ds_int(cfg, root,
+                                                "num_experts_per_token", -1));
+    spec->num_shared_experts = ds_int(cfg, root, "num_shared_experts",
+                                     ds_int(cfg, root, "n_shared_experts", 1));
+    if (spec->num_experts != 256 || spec->num_experts_per_token != 8 ||
+        spec->num_shared_experts != 1) {
+        cwick_error_set(err, CWICK_ERR_CONTRACT,
+                        "wemm_qwen3_5_moe requires 256 experts, top-8 and one "
+                        "shared expert (no pruning)");
+        return CWICK_ERR_CONTRACT;
+    }
+
+    json_value *lt = cwick_json_get(cfg, "layer_types");
+    if (!lt) lt = cwick_json_get(root, "layer_types");
+    if (!lt || lt->kind != JSON_ARRAY || lt->count == 0 ||
+        lt->count > (size_t)spec->num_hidden_layers) {
+        cwick_error_set(err, CWICK_ERR_CONTRACT,
+                        "wemm_qwen3_5_moe config is missing/invalid layer_types");
+        return CWICK_ERR_CONTRACT;
+    }
+    if (lt->count != (size_t)spec->num_hidden_layers) {
+        cwick_error_set(err, CWICK_ERR_CONTRACT,
+                        "wemm_qwen3_5_moe layer_types length %zu != "
+                        "num_hidden_layers %lld", lt->count,
+                        (long long)spec->num_hidden_layers);
+        return CWICK_ERR_CONTRACT;
+    }
+    spec->layers = cwick_xmalloc((size_t)spec->num_hidden_layers *
+                                 sizeof(cwick_layer_kind));
+    spec->mlp_dense = cwick_xmalloc((size_t)spec->num_hidden_layers *
+                                    sizeof(bool));
+    for (int64_t i = 0; i < spec->num_hidden_layers; i++) {
+        const char *kind = cwick_json_str(cwick_json_array_at(lt, (size_t)i));
+        if (kind && strcmp(kind, "linear_attention") == 0)
+            spec->layers[i] = CWICK_LAYER_KDA;
+        else if (kind && strcmp(kind, "full_attention") == 0)
+            spec->layers[i] = CWICK_LAYER_GQA;
+        else {
+            cwick_error_set(err, CWICK_ERR_UNSUPPORTED,
+                            "wemm_qwen3_5_moe layer_types contains unknown type");
+            return CWICK_ERR_UNSUPPORTED;
+        }
+        spec->mlp_dense[i] = false;
+    }
+    spec->kda_layers = 0;
+    spec->mla_layers = 0;
+    spec->dsa_layers = 0;
+    for (int64_t i = 0; i < spec->num_hidden_layers; i++) {
+        if (spec->layers[i] == CWICK_LAYER_KDA) spec->kda_layers++;
+        else spec->mla_layers++;
+    }
+    spec->first_k_dense_replace = 0;
+    spec->n_dense_layers = 0;
+    spec->n_sparse_layers = spec->num_hidden_layers;
+
+    json_value *eosv = cwick_json_get(cfg, "eos_token_id");
+    if (!eosv) eosv = cwick_json_get(root, "eos_token_id");
+    if (!eosv || (eosv->kind != JSON_ARRAY && eosv->kind != JSON_NUMBER)) {
+        cwick_error_set(err, CWICK_ERR_CONTRACT,
+                        "wemm_qwen3_5_moe config is missing/invalid eos_token_id");
+        return CWICK_ERR_CONTRACT;
+    }
+    spec->n_eos = 0;
+    if (eosv->kind == JSON_ARRAY) {
+        if (eosv->count == 0 || eosv->count > 8) {
+            cwick_error_set(err, CWICK_ERR_CONTRACT,
+                            "wemm_qwen3_5_moe eos_token_id is empty or too large");
+            return CWICK_ERR_CONTRACT;
+        }
+        for (size_t i = 0; i < eosv->count; i++) {
+            int64_t id = cwick_json_int(cwick_json_array_at(eosv, i), -1);
+            if (id < 0) {
+                cwick_error_set(err, CWICK_ERR_CONTRACT,
+                                "wemm_qwen3_5_moe eos_token_id must contain integers");
+                return CWICK_ERR_CONTRACT;
+            }
+            bool dup = false;
+            for (int k = 0; k < spec->n_eos; k++)
+                if (spec->eos_ids[k] == id) dup = true;
+            if (!dup) spec->eos_ids[spec->n_eos++] = id;
+        }
+    } else {
+        int64_t id = cwick_json_int(eosv, -1);
+        if (id < 0) {
+            cwick_error_set(err, CWICK_ERR_CONTRACT,
+                            "wemm_qwen3_5_moe eos_token_id must be an integer");
+            return CWICK_ERR_CONTRACT;
+        }
+        spec->eos_ids[spec->n_eos++] = id;
+    }
+    bool has_turn_end = false;
+    for (int i = 0; i < spec->n_eos; i++)
+        if (spec->eos_ids[i] == 248046) has_turn_end = true;
+    if (!has_turn_end && spec->n_eos < 8)
+        spec->eos_ids[spec->n_eos++] = 248046;
+    spec->eos_token_id = spec->eos_ids[0];
+    spec->bos_token_id = ds_int(cfg, root, "bos_token_id", spec->eos_token_id);
+    spec->pad_token_id = ds_int(cfg, root, "pad_token_id", spec->eos_token_id);
+    return CWICK_OK;
+}
+
 /* Inkling-2-Mini (inkling2_loop). The generic fields are filled from
  * text_config so the server, the tokenizer and the metrics registry see the
  * geometry they expect; the kernels themselves read their own ik_cfg out of
@@ -718,11 +908,19 @@ cwick_status cwick_model_spec_load(const char *path, cwick_model_spec *spec,
     json_value *tc = cwick_json_get(root, "text_config");
     if (tc && tc->kind == JSON_OBJECT) cfg = tc;
 
-    /* model_type sits beside text_config in some checkpoints (the MiniMax
-     * release puts it there), so fall back to the outer object. */
-    const char *model_type = req_str(cfg, "model_type", err);
-    if (!model_type) model_type = cwick_json_str(cwick_json_get(root, "model_type"));
-    if (!model_type) { cwick_json_free(root); return CWICK_ERR_CONTRACT; }
+    /* WeMM selects its outer multimodal model_type; other nested configs keep
+     * the historical inner-first precedence. */
+    const char *outer_type = cwick_json_str(cwick_json_get(root, "model_type"));
+    const char *model_type = cwick_json_str(cwick_json_get(cfg, "model_type"));
+    if (outer_type && strcmp(outer_type, "wemm_qwen3_5_moe") == 0)
+        model_type = outer_type;
+    if (!model_type) model_type = outer_type;
+    if (!model_type) {
+        cwick_error_set(err, CWICK_ERR_CONTRACT,
+                        "config is missing/invalid model_type");
+        cwick_json_free(root);
+        return CWICK_ERR_CONTRACT;
+    }
     snprintf(spec->model_type, sizeof(spec->model_type), "%s", model_type);
 
     /* The remaining parser is the GLM geometry contract. Without this guard an
@@ -734,8 +932,8 @@ cwick_status cwick_model_spec_load(const char *path, cwick_model_spec *spec,
     if (!cwick_model_type_supported(model_type)) {
         cwick_error_set(err, CWICK_ERR_UNSUPPORTED,
                         "unsupported model_type \"%s\": this build implements the "
-                        "GLM-5.3 / DeepSeek-V4.1 / MiniMax-M3.1 / Qwen3.5 "
-                        "kernels only; "
+                        "GLM-5.3 / DeepSeek-V4.1 / MiniMax-M3.1 / Qwen3.5 / "
+                        "WeMM-Video kernels only; "
                         "downloading a checkpoint does not make it loadable",
                         model_type);
         cwick_json_free(root);
@@ -745,6 +943,11 @@ cwick_status cwick_model_spec_load(const char *path, cwick_model_spec *spec,
     if (strcmp(model_type, "deepseek_v41") == 0 ||
         strcmp(model_type, "deepseek_v41_text") == 0) {
         cwick_status st = ds_spec_fill(root, cfg, spec, err);
+        cwick_json_free(root);
+        return st;
+    }
+    if (strcmp(model_type, "wemm_qwen3_5_moe") == 0) {
+        cwick_status st = wemm_spec_fill(root, cfg, spec, err);
         cwick_json_free(root);
         return st;
     }

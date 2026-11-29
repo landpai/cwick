@@ -1,8 +1,8 @@
 {
   "id": "music",
   "name": "音乐台",
-  "version": "2.1.0",
+  "version": "2.6.0",
   "entry": "index.html",
-  "description": "Text-driven H5 instrumental music studio: the resident text model writes an English Structured Caption with Vocals: None, then /v1/generate renders the whole track with live progress, inline playback and WAV download.",
+  "description": "H5 instrumental music studio with random or source-audio-guided English Structured Captions, /v1/generate with live progress, automatic WAV playback/download, and automatic WeMM quality review.",
   "storage": "localStorage:cwick.music.v2 (recent task metadata and last text model id)"
 }

@@ -11,36 +11,42 @@ Deep documentation lives in `docs/`, where every page has an English `X.md` and 
 
 ## 1. What this is
 
-Run **complete, never-pruned** GLM-5.3-flash (≈306 GiB), DeepSeek-V4.1-Flash-1017
-(≈475 GiB) or MiniMax-M3.1-Flash (≈233 GiB) on a single **Apple Silicon Mac, 128 GiB as
-the design point**: one C binary that reads the checkpoint exactly as published (no
-conversion, no pruning, top-k never reduced), with an OpenAI-compatible server, a
-single-page console, a model library and two H5 apps built in. The weights stay on the SSD and stream in;
-only a few gigabytes per token actually cross the bus — which is what the name means: a
-wick is the narrow thread that lets a large body of wax burn.
+CWICK implements **ten checkpoints** on Apple Silicon Macs: six text/multimodal models
+(GLM-5.3-flash, DeepSeek-V4.1-Flash-1017, MiniMax-M3.1-Flash, Qwen3.5-9B,
+Inkling-2-Mini and WeMM-Video-35BA3B) and four generation/speech pipelines
+(MiniMax-H3-Image, MiniMax-H3, MiniMax-Music3 and Sophon-Realtime-32B-Tag). One C
+binary reads its checkpoints without runtime conversion or pruning, with an
+OpenAI-compatible server, a single-page console, a model library and five H5 apps.
+The large text models keep their weights on the SSD and stream them; the dense and
+smaller multimodal models are resident.
 
-Two things define the product, and both are load-bearing constraints rather than
-aspirations: the checkpoint runs **whole** (no pruning, no reduced top-k, no lowered
-precision) on a 128 GiB machine, and the resident model is reachable **two ways** — an
-OpenAI-compatible server, and `POST /v1/systemone`, which reads a typed decision out of
-one prefill's distribution so the same weights act as a probability-based decision
-service without a retrain or a different call stack.
+**One model is resident at a time across all ten checkpoints.** Text/multimodal
+checkpoints run whole: no pruning, no reduced top-k and no lowered precision. The
+resident model is reachable through the OpenAI-compatible APIs and, with `--jev`,
+`POST /v1/systemone`, which reads a typed decision from one prefill's distribution
+without decoding. Image, video, music and speech pipelines use the same resident slot
+and release the previous model before loading.
 
-Measured decode on this machine is 3.63 / 2.78 / 1.48 tok/s (`--backend metal`, full API
-request). What separates them is bytes per step against the 123.5 GB/s memory read
-ceiling, not a missing optimisation — the numbers and the arithmetic are in `docs/PERF.md`.
+Measured decode for GLM / DeepSeek / MiniMax is 3.63 / 2.78 / 1.48 tok/s
+(`--backend metal`, full API request). WeMM and the other current measurements are
+recorded in `docs/PERF.md`; the WeMM figures are summarized in §3.
 
 ## 2. Hard constraints (read before you touch anything — these are not suggestions)
 
-- **C only.** C11 plus two Objective-C files (`src/metal_objc.m`, the Metal bridge for the
-  expert/backbone GEMVs, and `src/q35_gpu.m`, the encode layer of the Qwen3.5 whole-step
-  forward). They link nothing but macOS system frameworks (Accelerate / Metal / CoreImage /
-  ImageIO / CoreGraphics) and the system `sqlite3` (`Makefile:15-16`). No third-party
-  libraries, no Python, no weight-conversion step. One-off verification tools are plain C too
-  (`tools/*.c`); shell only drives the compiler and the runs.
-- **Five model paths**: each owns its loader, forward pass and prompt template; they share
-  only the process, the sampler and the server. Adding a model is one more entry, not a
-  rewrite of the other four.
+- **C only.** C11 plus seven Objective-C files (`src/metal_objc.m`, `src/q35_gpu.m`,
+  `src/h3_gpu.m`, `src/h3v_gpu.m`, `src/h3v_mp4.m`, `src/wemm_decode.m` and `src/qr.m`)
+  for Metal bridges, native media decode and QR codes. They link only macOS system
+  frameworks (Accelerate / Metal / Foundation / CoreImage / ImageIO / CoreGraphics /
+  CoreVideo / CoreMedia / VideoToolbox / AudioToolbox / AVFoundation) and system
+  `sqlite3` / `libcurl` (`Makefile:15-19`). No third-party libraries, no Python, no
+  runtime weight-conversion step; Music3 uses its prepared checkpoint layout. One-off
+  verification tools are plain C too (`tools/*.c`); shell only drives the compiler and
+  the runs.
+- **Ten checkpoint paths**: six text/multimodal backends and four generation/speech
+  pipelines share the process, sampler and server. Exactly one checkpoint or pipeline
+  is resident; switching releases the old one before loading the new one. Each has its
+  own loader, forward path and prompt or request contract. Adding one is another entry,
+  not a rewrite of the existing paths.
   - GLM-5.3-flash: `spine.c` (resident weights, memory plan), `engine.c` (request →
     prefill/decode), `attention.c` (MLA/GQA/DeltaNet), `moe.c` (routing + expert GEMV/GEMM);
   - DeepSeek-V4.1: `ds_model.c` / `ds_engine.c` / `ds_ops.c` / `ds_quant.c` / `ds_prompt.c`;
@@ -48,7 +54,7 @@ ceiling, not a missing optimisation — the numbers and the arithmetic are in `d
   - Qwen3.5: `q35_model.c` / `q35_engine.c` / `q35_prompt.c` (+ `q35.h`), and the GPU
     decode step in `q35_gpu.c` / `q35_gpu.m` / `q35_shader.c`. Dense BF16 with a
     Gated DeltaNet on 24 of its 32 layers, so it streams nothing and needs no expert cache.
-    It is the only checkpoint small enough to be held whole: `q35_model_open` faults all
+    It is small enough to be held whole: `q35_model_open` faults all
     17.98 GiB in and wires it (plus the KV/DeltaNet state) when the size policy allows, and
     its prefill is parallel over value heads (delta rule) — 58% of prefill on one core
     before it was split. Attention is **two GEMMs** (score and output) through Accelerate,
@@ -96,15 +102,24 @@ ceiling, not a missing optimisation — the numbers and the arithmetic are in `d
     wired; packed NVFP4/MXFP8 experts stay resident, image prefill dequantizes active
     experts into temporary BF16 buffers, and decode uses packed Metal. Chat Completions,
     Responses and Anthropic Messages share the same text/image/tool prompt path.
-  Supporting a new model means a new loader + new dequantisation + a new prompt template
-  + new kernels. **It is not a config change.**
+  - WeMM-Video-35BA3B: `wemm_model.c` / `wemm_engine.c` / `wemm_prompt.c` /
+    `wemm_media.c` / `wemm_vision.c` / `wemm_audio.c` / `wemm_decode.m` (+ `wemm*.h`).
+    Full BF16 ≈67.39 GiB; 40-layer Qwen3.5-MoE (30 Gated DeltaNet + 10 GQA), 256
+    experts top-8, plus ViT and Whisper/Q-Former audio towers with native video decode.
+    Text/image/audio/video share one ordered prompt path through Chat Completions,
+    Responses, Anthropic Messages and System One.
+  - Generation/speech: MiniMax-H3-Image (`h3*.c/.m`, `/v1/images/generations` and
+    `/v1/images/edits`), MiniMax-H3 (`h3v*.c/.m`, `/v1/videos`), MiniMax-Music3
+    (`music.c`, `/v1/generate`) and Sophon-Realtime-32B-Tag (`rt_*.c`,
+    `/v1/realtime`). They occupy the same single resident slot as the six backends.
+  Supporting a new checkpoint means a new loader + any required dequantisation + a
+  new prompt or request contract + new kernels. **It is not a config change.**
 - **Quality rules are non-negotiable**: top-k comes from the checkpoint's own
   `num_experts_per_token`, experts are never pruned, embeddings are never tied, and a
   missing shard fails closed (better it refuses to start than quietly runs a smaller model).
 - **Documentation voice**: comments and docs describe the mechanism and the measured
-  number, and **never name the projects this work learned from**. The "documentation"
-  section of `goal.md` makes this a hard rule, and it covers code comments, `docs/` and
-  the README alike.
+  number, and **never name the projects this work learned from**. This hard rule covers
+  code comments, `docs/`, the README and these handoff files.
 - **Docs are bilingual**: `docs/X.md` (English) + `docs/X.zh-CN.md` (Chinese), with the
   same switcher line on line 3 of both. `README.md` / `README.zh-CN.md` follow the same
   pattern, as do these two files. A new document gets both versions or none.
@@ -113,18 +128,42 @@ ceiling, not a missing optimisation — the numbers and the arithmetic are in `d
 
 ### ✅ Landed
 
-- Three checkpoints end to end: load + `/v1/models` + generate + switch, verified
-  numerically (DeepSeek is bit-exact across the whole chain; GLM gets a structural check
-  from `doctor` — see `docs/PRECISION*.md`).
+- Ten checkpoints are wired end to end: six text/multimodal backends (GLM, DeepSeek,
+  MiniMax-M3.1, Qwen3.5-9B, Inkling-2-Mini and WeMM-Video-35BA3B) plus MiniMax-H3-Image,
+  MiniMax-H3, MiniMax-Music3 and Sophon-Realtime-32B-Tag. All use `/v1/models` and the
+  same validated switch path; only one is resident at a time. DeepSeek is bit-exact
+  across the verified chain; GLM gets a structural check from `doctor` (see
+  `docs/PRECISION*.md`).
 - Inkling-2-Mini on Metal: full loop model + vision tower resident and wired, text and
-  image understanding through all three chat dialects and `/v1/systemone`, streaming and
-  buffered tool calls, tool-result replay, and Web image upload. Correctness anchors and
-  full-chain timings are in `docs/PERF.md`; forward fixes are in §117 and the packed/image
-  policy plus GPU-attention A/B are in §118 of `docs/DECISIONS.md`. GPU attention is
-  opt-in (`CWICK_IK_GPU_ATTN=1`); the default is the correctness-verified CPU path.
-- The bundled Web composer accepts multiple local images, stores bounded blobs in
-  IndexedDB, replays them through Chat Completions, Responses and Anthropic Messages,
-  and can submit image-only System One choices with a question and option list.
+  image understanding through Chat Completions, Responses, Anthropic Messages and
+  `/v1/systemone`, streaming and buffered tool calls, tool-result replay, and Web image
+  upload. Correctness anchors and full-chain timings are in `docs/PERF.md`; forward fixes
+  are in §117 and the packed/image policy plus GPU-attention A/B are in §118 of
+  `docs/DECISIONS.md`. GPU attention is opt-in (`CWICK_IK_GPU_ATTN=1`); the default is the
+  correctness-verified CPU path.
+- WeMM-Video-35BA3B is resident and wired as full BF16 ≈67.39 GiB. Its 40-layer
+  Qwen3.5-MoE backbone (30 DeltaNet + 10 GQA, 256 experts top-8), ViT, Whisper/Q-Former
+  audio tower and native video decoder accept text/image/audio/video through Chat
+  Completions, Responses, Anthropic Messages and System One. `start.sh wemm` selects
+  131072 context; GQA/DeltaNet state is ≈5.06 GiB and measured RSS is ≈73.6 GiB on the
+  128 GiB machine. Attachments are inline base64/data URLs; remote URLs fail closed.
+- WeMM representative full-chain prefill is 27.72–35.25 tok/s and decode is
+  12.02–14.38 tok/s; grouped short decode is 17.30 tok/s. The 80 tok/s prefill and
+  40 tok/s decode targets are not met. A 256-token prefill chunk reached 46.43 tok/s
+  but was rejected for correctness and is not enabled.
+- The bundled Web composer accepts multiple local images, audio and video, stores
+  bounded blobs in IndexedDB, and replays them in order through Chat Completions,
+  Responses and Anthropic Messages. System One accepts ordered media arrays and
+  image-only choices with a question and option list.
+- MiniMax-Music3 and App5 (`apps/music/`) support instrumental and vocal generation.
+  Source audio is captioned by WeMM into duration-aware Structured Captions before the
+  single resident slot switches to Music3. Accepted 10 s artifacts exist for both modes;
+  generated audio is reviewed by a WeMM System One quality gate (clean / coherent /
+  pleasant, target 90), and review suggestions can rewrite the caption without an
+  automatic regeneration. The RVQ depth active-row QKV workspace bug is fixed: the
+  residual stream keeps its eight-codebook stride while packed QKV/MLP workspaces use
+  `B*n`; the old layout read zero V for the first six residual codebooks. Parity is
+  hidden 0.9999915 / logits 0.9999950.
 - Realtime speech (`--rt`, `Sophon-Realtime-32B-Tag`): WebSocket `/v1/realtime`,
   audio frontend + 64-layer thinker + talker/flow/HiFT, streaming PCM16 replies
   and per-turn timing, verified end to end on Metal (53 audio deltas / 10.44 s
@@ -155,7 +194,9 @@ ceiling, not a missing optimisation — the numbers and the arithmetic are in `d
   `[DONE]`. Same adapter rule: `anthropic_parse` rebuilds the chat body and defers to
   `validate_body`; `messages_body` / `msg_stream_*` only write the envelope. Errors use
   `{"type":"error","error":{…}}`. `x-api-key` authenticates the same as `Authorization:
-  Bearer`. Refused by name: `stop_sequences`, image/document blocks, `tool_choice.any`.
+  Bearer`. Inkling accepts base64 `image` blocks; WeMM also accepts base64 `audio` and
+  `video` source blocks. Refused by name: non-empty `stop_sequences`, document blocks,
+  `tool_choice.any`.
 - Decision endpoint (`--jev`): `POST /v1/systemone` (also `/inference/v1/systemone`)
   reads one prefill's distribution over the option letters and generates no tokens;
   `GET` on either path reports the live adapter (family / prompt grammar / readable
@@ -165,13 +206,15 @@ ceiling, not a missing optimisation — the numbers and the arithmetic are in `d
   `make jevprobe` prints the letter table from a tokenizer alone. The wire format
   follows the published decision protocol: `state` is a string or any JSON value,
   `noul`'s `criteria` names its two sides (true first, always), `instructions` is
-  required, `stream`/`reasoning_effort`/`thinking` are refused by name, and Inkling
-  accepts ordered `image`/`images` inputs while text-only models refuse them. The
-  status is 422 for "not a decision request" against 400 for "will not serve it".
+  required, `stream`/`reasoning_effort`/`thinking` are refused by name. Inkling accepts
+  ordered `image`/`images`; WeMM accepts ordered `images`/`audios`/`videos`; text-only
+  models refuse media. The status is 422 for "not a decision request" against 400 for
+  "will not serve it".
   Ten questions and 26 options are the deliberate differences (`docs/DECISIONS.md` §48).
-- Context: `--context` is KV capacity; `serve` defaults to 131072, `start.sh` uses 500000
-  for GLM and DeepSeek and 32768 for MiniMax (its KV is 2.3 KiB per position per layer, so
-  500K would be 64 GiB).
+- Context: `--context` is KV capacity; `serve` defaults to 131072. `start.sh` uses
+  500000 for GLM and DeepSeek, 32768 for MiniMax and Inkling, and 131072 for Qwen3.5
+  and WeMM (MiniMax/Inkling KV is 2.3 KiB per position per layer, so 500K would be
+  64 GiB).
 - Thinking depth: 关/低/中/高/超高/极致 → 0/512/2048/8192/16384/32768, and **the engine
   enforces the ceiling itself** (it writes the closing marker into both the output and the
   context when the budget is spent). **A request with no reasoning field defaults to 关**
@@ -194,8 +237,9 @@ ceiling, not a missing optimisation — the numbers and the arithmetic are in `d
   checkpoint — per-layer is the only useful granularity, otherwise a single-block prompt
   prints nothing for minutes), decode reports `decode(thinking)` / `decode(content)` /
   `decode(tools)` separately on every per-step and periodic line. The phase hint is
-  pushed to all four backends (`engine.c`: DS / MiniMax / Qwen3.5 / GLM), and the
-  transition line also carries the finished phase's rate. Qwen3.5's prompt ends with
+  pushed to all six text/multimodal backends (`engine.c`: DS / MiniMax / Qwen3.5 /
+  GLM / Inkling / WeMM), and the transition line also carries the finished phase's
+  rate. Qwen3.5's prompt ends with
   `<think>\n`, so its open marker is found in a 4-token window (§56).
 - Decision prefill (`jev.c` + `engine.c`, `docs/DECISIONS.md` §44): the questions of one
   request are encoded up front, the longest common *token* prefix is prefilled once and
@@ -220,13 +264,14 @@ ceiling, not a missing optimisation — the numbers and the arithmetic are in `d
   resident-model switching. Every request is
   same-origin; no external OpenAI endpoint is configurable. `--lan` adds a QR
   code per app.
-- App market: tic-tac-toe (human first; the decision asks which cell has the
-  highest win probability, sidebar shows every cell's readout) and 3D kart
-  (Mobius loop; real-time shuffled 12-way decisions aimed at maximum
-  difficulty, sidebar shows obstacle + kart statistics) in `apps/`, each with
-  its own sqlite (`store.c`, `--store DIR`, default `~/.cwick/apps`); both
-  decide through `/v1/systemone`. State lives server-side rather than in
-  localStorage.
+- Five H5 apps live in `apps/`: tic-tac-toe (human first; the decision asks which
+  cell has the highest win probability, sidebar shows every cell's readout), 3D kart
+  (Mobius loop; real-time shuffled 12-way decisions aimed at maximum difficulty,
+  sidebar shows obstacle + kart statistics), imagegen (image generation/editing),
+  teachme (realtime speech) and music (App5: Music3 plus WeMM caption/review).
+  Tic-tac-toe and kart each have their own sqlite (`store.c`, `--store DIR`, default
+  `~/.cwick/apps`) and decide through `/v1/systemone`; their state lives server-side
+  rather than in localStorage.
 - Model library (`hub.c`): `./models/<owner>/<name>/`, resumable `.incomplete` files,
   a background job table, read-only catalog search; five `/v1/hub/*` endpoints are
   answered before the generation slot. `DELETE /v1/hub/models/<name>` removes a
@@ -242,15 +287,15 @@ ceiling, not a missing optimisation — the numbers and the arithmetic are in `d
   queued. `/v1/models` and `/v1/hub/models` report `supported` (cached at
   discovery, so the polled list does no I/O under the generation lock), and
   `cwick:model_loaded` is the live 1/0 gauge.
-- `make test`: **869 assertions, all PASS** (`./tests/test_cwick` prints one `ok:` per check).
+- `make test`: **full suite PASS** (`./tests/test_cwick` prints one `ok:` per check).
 - `cwick doctor` and `download_model.sh` (resume, >100 GiB, one progress line).
 
 ### ⚠️ Known, and still usable
 
-- **Decode is bandwidth-bound on all three**: GLM 3.63 / DeepSeek 2.78 / MiniMax 1.48 tok/s
-  (the last one after the decode work in `docs/DECISIONS.md` §27). What stands in the way is
-  bytes per step against the same-shard read ceiling, not a cache that was not written —
-  read that section and the roofline part of `docs/PERF*.md` before starting.
+- **Decode is bandwidth-bound on GLM, DeepSeek and MiniMax**: 3.63 / 2.78 / 1.48 tok/s
+  respectively (the last one after the decode work in `docs/DECISIONS.md` §27). The
+  measured cost tracks bytes per step against the same-shard read ceiling; the roofline
+  arithmetic is in `docs/PERF*.md`.
 - `cwick doctor`'s tensor checklist is written against the `model.language_model.*`
   naming (all three branches — KDA / DSA / MLA — exist). A checkpoint that uses another
   prefix (MiniMax does) prints a run of `FAIL missing`: that is **the checklist not
@@ -266,16 +311,14 @@ ceiling, not a missing optimisation — the numbers and the arithmetic are in `d
   compressed KV and the partially-filled DSA pools are not addressed by position alone; a
   GLM snapshot round-trip is better but still `|dp| = 0.11`. So `/v1/systemone` reuses the
   shared prefix on MiniMax only and pays one full prefill per question on the other two.
-  Making those two exact is the next engineering item, not a flag.
 
-### ⬜ Not done / deliberately not done
+### Measured limits and rejected changes
 
-- Decode much past the rates measured here on this hardware: the levers that failed are in
-  §7, and what is left is architectural — fewer bytes per step, or more than one token per
-  weight read.
+- The enabled WeMM path remains at the representative rates in §3; the 80/40 tok/s
+  targets are not met, and the faster 256-token chunk failed correctness.
 - Wiring the DeepSeek expert cache: **don't** — measured slower (hit rate unchanged, step
   time longer).
-- MiniMax on the GPU: needs its access pattern reworked first; it is not a backend switch.
+- MiniMax on the GPU: measured slower at these shapes; it is not a backend switch.
 
 ## 4. Layout
 
@@ -290,13 +333,19 @@ src/
   moe.c            routing + expert GEMV/GEMM
   sample.c         sampling (t<=0 argmax; top_k → top_p → draw, HF order)
   pfx.c            prefix-cache snapshots (KV checkpoints on disk)
-  models.c         model discovery + served aliases (glm-5.3-flash /
-                   deepSeek-v4.1-flash-1017 / MiniMax-M3.1-Flash)
+  models.c         model discovery + served aliases for all ten checkpoints
   tokenizer.c      BPE; log.c logging; logcap.c the ring behind /v1/logs
   mem.c / pool.c   memory and the NEON thread pool; prof.c phase timing (CWICK_PROFILE=1)
   metal*.c/.m      Metal kernels and the zero-copy arena
   ds_*.c           DeepSeek backend (FP4 experts, FP8 attention, prompt template)
   mm_*.c           MiniMax backend (NVFP4 experts, bf16 GQA, the <mm:think> markers)
+  q35_*.c/.m       Qwen3.5 dense BF16 backend, GPU decode and shaders
+  ik_*.c           Inkling loop MoE, packed experts, prompt and vision tower
+  wemm_*.c/.h/.m   WeMM Qwen3.5-MoE, prompt/media, ViT, Whisper/Q-Former, native decode
+  h3*.c/.m         MiniMax-H3-Image pipeline
+  h3v*.c/.m        MiniMax-H3 video pipeline and MP4 muxing
+  music.c/.h       MiniMax-Music3 global/depth LM, flow DiT and Flow-VAE
+  rt_*.c/.h        Sophon realtime audio frontend, thinker, talker, flow and HiFT
   jev.c            decision endpoint: per-family prompt grammar, letter readout,
                    in-request shared prefix
   hub.c            model library: resumable downloads (libcurl) + catalog search
@@ -304,14 +353,15 @@ src/
   store.c          one sqlite per app; auth.c API keys/sessions; qr.m QR codes
   webui.c          console backend; webui_embed.c is generated — do not hand-edit
 web/              console source: index.html / app.js / app.css / login.html
-apps/             two H5 apps + manifest.json
+apps/             five H5 apps (tictactoe, kart, imagegen, teachme, music) + manifest.json
 models/           downloaded checkpoints (gitignored, scanned at startup)
 docs/             architecture, storage, performance, decisions, server, precision,
-                  DeepSeek port (each in English and Chinese)
-tests/test_cwick.c 869 assertions
-tools/            standalone C probes: kernel benchmarks, layer tests, model runners
-start.sh          recommended entry point: prefix cache + web + LAN + three model dirs
-                  + password
+                  DeepSeek port, image and realtime (each in English and Chinese)
+tests/test_cwick.c full regression suite
+tools/            standalone C probes: kernel benchmarks, layer tests, model runners;
+                 musicprobe (Music3), wemmprobe and wemmmediaprobe (WeMM)
+start.sh          recommended entry point: prefix cache + web + LAN + six text/model
+                  aliases + four pipeline dirs + password
 ```
 
 ## 5. Conventions an agent must keep
@@ -342,7 +392,7 @@ start.sh          recommended entry point: prefix cache + web + LAN + three mode
 
 ```sh
 git clone <repo> cwick && cd cwick
-make && make test                      # full regression, 869 checks
+make && make test                      # full regression suite
 
 ./download_model.sh deepseek-ai/DeepSeek-V4.1-Flash-1017 \
     -o ./deepseek-ai/DeepSeek-V4.1-Flash-1017 \
@@ -365,7 +415,7 @@ n=8 the projections run as a chunk GEMM and a near-tie in the argmax can flip
 `docs/DECISIONS.md` §28: a block of 8 streams ~2x the expert bytes of one token
 step, so a drafter needs > 2.5 tokens per forward on ordinary text to pay.
 
-**The read path (there is nothing left to win here)**
+**Measured read-path limits**
 
 - The 6.7 GB/s that `dd` reports is the page cache; the stream fd uses `F_NOCACHE`, so
   **3.4–4.0 GB/s is the device limit**.

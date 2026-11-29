@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark">
 <title>音乐台 · cwick app</title>
-<link rel="stylesheet" href="/apps/music/app.css?v=instrumental-10s-v2">
+<link rel="stylesheet" href="/apps/music/app.css?v=audio-review-v8">
 </head>
 <body>
 <div class="app">
@@ -13,7 +13,7 @@
     <a class="back" href="/#apps" target="_top">← cwick</a>
     <div class="title">
       <h1>音乐台 <span>MUSIC3</span></h1>
-      <p>文本模型写纯音乐描述 · 一键生成整曲 · 实时进度 · 在线播放与下载</p>
+      <p>随机灵感或参考音频生成音乐描述 · 一键生成整曲 · WeMM 音质回评</p>
     </div>
     <div class="head-actions">
       <span class="pill" id="textPill">检查文本模型…</span>
@@ -25,16 +25,45 @@
   <main class="layout">
     <section class="panel studio">
       <form id="musicForm">
-        <div class="group-label">第一步 · 让文本模型写纯音乐描述</div>
+        <div class="group-label">第一步 · 让文本模型写音乐描述</div>
+
+        <label class="field">
+          <span>音乐模式</span>
+          <select id="vocalMode">
+            <option value="instrumental">纯音乐</option>
+            <option value="vocal">带人声</option>
+          </select>
+        </label>
 
         <label class="field">
           <span>主题关键词 <em>可留空</em></span>
           <input id="theme" type="text" maxlength="200" placeholder="例如：雨夜咖啡馆、海边公路、太空花园；留空则完全随机">
-          <small>主题只作为灵感提示，纯音乐描述由当前常驻的文本模型现场生成。</small>
+          <small id="themeHint">主题只作为灵感提示，音乐描述由当前常驻的文本模型现场生成。</small>
         </label>
 
-        <button class="btn idea" id="ideaBtn" type="button" disabled>换一首灵感</button>
-        <p class="hint">文本模型生成英文 Structured Caption，明确无主唱、无歌词、无人声采样。生成通常需要几十秒，内容可直接修改。</p>
+        <label class="field" for="audioFile">
+          <span>参考音频 <em>可选，最大 32 MiB</em></span>
+          <input id="audioFile" type="file" accept="audio/*" aria-describedby="audioHint">
+          <small id="audioHint">选择单个音频后，WeMM 会参考其情绪、音色和节奏，创作全新的音乐描述。</small>
+        </label>
+        <div class="source-audio" id="sourceAudioBox" hidden>
+          <audio id="audioPreview" controls preload="metadata" hidden></audio>
+          <div class="source-audio-meta">
+            <strong id="audioName"></strong>
+            <span id="audioSize"></span>
+            <span id="audioDuration"></span>
+          </div>
+          <div class="source-audio-actions">
+            <span id="audioClampNote" class="hint" hidden></span>
+            <button class="link" id="removeAudio" type="button">移除音频</button>
+          </div>
+        </div>
+        <button class="btn idea" id="analyzeAudio" type="button" disabled>分析音频并生成描述</button>
+        <p class="hint">分析使用当前常驻的文本/多模态模型，返回 JSON 标题与完整英文 Structured Caption；不会自动提交音乐生成。</p>
+        <div class="file-info" id="analysisMeta" hidden></div>
+
+        <button class="btn idea" id="ideaBtn" type="button" disabled>换一首随机灵感</button>
+        <p class="hint" id="ideaHint">文本模型生成英文 Structured Caption；纯音乐模式明确无人声，带人声模式同时生成歌词。</p>
         <div class="file-info" id="ideaMeta" hidden></div>
 
         <label class="field">
@@ -45,10 +74,16 @@
         <label class="field">
           <span>音乐描述（Structured Caption）</span>
           <textarea id="prompt" rows="9" maxlength="4000" placeholder="点击「换一首灵感」自动生成英文结构化描述"></textarea>
-          <small>英文三段式描述：Global Metadata / Vocal Details / Arrangement。Vocal Details 必须明确 Vocals: None，禁止主唱、歌词和人声采样。</small>
+          <small id="captionHint">英文三段式描述：Global Metadata / Vocal Details / Arrangement。纯音乐模式必须明确 Vocals: None。</small>
         </label>
 
-        <div class="group-label">第二步 · 交给音乐模型生成纯音乐</div>
+        <label class="field" id="lyricsField" hidden>
+          <span>歌词 <em>带人声模式</em></span>
+          <textarea id="lyrics" rows="5" maxlength="2000" placeholder="生成后自动填写，可修改；短曲建议 1–2 句"></textarea>
+          <small>歌词密度会随时长自适应；10 秒短曲只写少量可唱清的文字。</small>
+        </label>
+
+        <div class="group-label">第二步 · 交给音乐模型生成音乐</div>
         <div class="field-row three">
           <label class="field">
             <span>时长（秒）</span>
@@ -64,7 +99,7 @@
           </label>
         </div>
 
-        <button class="btn primary submit" id="submit" type="submit" disabled>一键生成纯音乐</button>
+        <button class="btn primary submit" id="submit" type="submit" disabled>一键生成音乐</button>
         <p class="notice" id="notice"></p>
       </form>
     </section>
@@ -89,6 +124,27 @@
         </div>
       </div>
       <a class="btn download" id="download" hidden download>下载 WAV</a>
+      <p class="hint" id="playbackNote" hidden>浏览器阻止了有声自动播放，请点击上方播放器。</p>
+
+      <section class="section quality" id="qualityPanel" hidden aria-live="polite">
+        <div class="section-head">
+          <h3>WeMM 音质回评</h3>
+          <span class="pill" id="qualityStatus">等待回评</span>
+        </div>
+        <div class="quality-score"><strong id="qualityScore">—</strong><span>/ 100 · 目标 90</span></div>
+        <p class="quality-summary" id="qualitySummary">音乐生成完成后自动回评。</p>
+        <div class="quality-block">
+          <h4>发现的问题</h4>
+          <ul class="quality-issues" id="qualityIssues"><li class="muted">暂无</li></ul>
+        </div>
+        <div class="quality-block">
+          <h4>改进建议</h4>
+          <p id="qualitySuggestion">暂无</p>
+        </div>
+        <p class="quality-error" id="qualityError" role="alert" hidden></p>
+        <button class="btn" id="qualityBtn" type="button" disabled>按回评生成新描述</button>
+        <p class="hint">分数来自 WeMM System One 的干净、连贯、舒适三项概率；低于 90 分时继续迭代，达到后停止。</p>
+      </section>
 
       <div class="section">
         <h3>阶段</h3>
@@ -107,6 +163,6 @@
     </section>
   </main>
 </div>
-<script src="/apps/music/app.js?v=instrumental-10s-v2"></script>
+<script src="/apps/music/app.js?v=audio-review-v8"></script>
 </body>
 </html>

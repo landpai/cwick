@@ -1,32 +1,36 @@
-# Architecture — one C process, three checkpoints, one Mac
+# Architecture — one C process, six text/multimodal checkpoints, one Mac
 
 <p align="center"><a href="ARCHITECTURE.md">English</a> · <a href="ARCHITECTURE.zh-CN.md">简体中文</a></p>
 
 CWICK runs complete, never-pruned checkpoints on a single Apple Silicon Mac: GLM-5.3-flash
-(≈306 GiB), DeepSeek-V4.1-Flash-1017 (≈475 GiB) and MiniMax-M3.1-Flash (≈233 GiB) — one
-binary, no helper processes, no conversion step. This document maps each C component to
-the part of the model it implements, and says which parts are shared and which belong to
-one backend.
+(≈306 GiB), DeepSeek-V4.1-Flash-1017 (≈475 GiB), MiniMax-M3.1-Flash (≈233 GiB),
+Qwen3.5-9B (≈18 GiB), Inkling-2-Mini (≈18.18 GiB) and WeMM-Video-35BA3B
+(≈67.39 GiB, full BF16) — one binary, no helper processes, no runtime conversion step. The image,
+video, music and realtime pipelines share the same process and resident slot. This document
+maps each C component to the part of the model it implements, and says which parts are
+shared and which belong to one backend.
 
 ## One-process design
 
-`main.c` owns the CLI, `server.c` owns the HTTP surface, `engine.c` owns the request path
-(render → prefill → decode → stream), `hub.c` owns the model library and `webui.c` serves
-the console. There are no internal HTTP calls and no helper process per token: a request
-entering `/v1/chat/completions` reaches the weights without leaving the address space.
+`main.c` owns the CLI, `server.c` owns the HTTP surface, `engine.c` owns the shared
+request path and GLM forward path (render → prefill → decode → stream), `hub.c` owns the
+model library and `webui.c` serves the console. Family-specific engines implement the same
+prefill/decode contract. There are no internal HTTP calls and no helper process per token:
+a request entering `/v1/chat/completions` reaches the weights without leaving the address
+space.
 
 ## Model contract
 
 `model.c` reads inert JSON, validates every performance-critical dimension, and fails
-closed before opening any weight payload. The quality guards hold for all three
-checkpoints:
+closed before opening any weight payload. The quality guards hold for all six
+text/multimodal checkpoints:
 
 - `tie_word_embeddings` must be false;
 - `num_experts_per_token` is used exactly as the model defines it (top-k is never
   reduced) and every expert must be present in the corpus;
 - a missing shard is a refusal to start, not a smaller model;
-- dtype and block sizes are validated per backend rather than assumed: the three
-  checkpoints do not share a quantization scheme
+- dtype and block sizes are validated per backend rather than assumed: the six
+  checkpoints do not share a quantization scheme.
 
 ## Backends
 
@@ -38,12 +42,50 @@ same two entry points (`prefill`, `decode`) on whichever backend is resident.
 | GLM-5.3-flash | `spine.c` `attention.c` `moe.c` | FP8-E4M3 + per-128×128 F32 `weight_scale_inv` | MLA + DeltaNet (KDA), DSA pools |
 | DeepSeek-V4.1 | `ds_model.c` `ds_quant.c` `ds_ops.c` `ds_engine.c` `ds_prompt.c` | FP4-E2M1 experts + E8M0, FP8 attention + block scale | compressed MLA with an indexer |
 | MiniMax-M3.1 | `mm_model.c` `mm_engine.c` `mm_prompt.c` (+ `mm.h`) | NVFP4 experts, FP8 dense | bf16 GQA, 4 KV heads |
+| Qwen3.5-9B | `q35_model.c` `q35_engine.c` `q35_prompt.c` `q35_gpu.c` `q35_gpu.m` `q35_shader.c` | dense BF16 | 24 Gated DeltaNet + 8 GQA |
+| Inkling-2-Mini | `ik.c` `ik_engine.c` `ik_prompt.c` `ik_vision.c` (+ `ik.h`) | packed NVFP4/MXFP8 experts + vision tower | looped attention + vision |
+| WeMM-Video-35BA3B | `wemm_model.c` `wemm_engine.c` `wemm_prompt.c` `wemm_media.c` `wemm_vision.c` `wemm_audio.c` `wemm_decode.m` (+ `wemm*.h`) | full BF16, ≈67.39 GiB | 30 Gated DeltaNet + 10 GQA; 256 experts, top-8 |
 
 `pfx.c`, `stream.c`, `sample.c`, `tokenizer.c`, `tools.c` and the server are shared by all
-three; only the loader, the dequantizer, the prompt template and the kernels differ.
+six; the loader, precision handling, prompt template and kernels are family-specific.
+Exactly one checkpoint or generation/speech pipeline is resident at a time; a validated
+switch releases the previous engine and its state before loading the replacement.
 
-Adding a fourth checkpoint means a new loader, a new dequantizer, a new prompt template
-and new kernels. It is not a config change — which is why the list stays at three.
+## WeMM-Video-35BA3B
+
+The WeMM backend wraps a Qwen3.5-MoE text backbone and two media towers in one resident
+engine. The published checkpoint is ≈67.39 GiB across 17 safetensors shards, with BF16
+matrices and no quantization or expert pruning. Its text backbone has 40 layers: 30 Gated
+DeltaNet layers and 10 full GQA layers, with 256 routed experts and top-8 routing. The
+vision tower is a 27-layer non-causal ViT with a four-patch merger. The audio tower is a
+32-layer Whisper encoder followed by a two-layer Q-Former.
+
+`wemm_model.c` validates the outer `wemm_qwen3_5_moe` / inner Qwen3.5-MoE configuration,
+maps every shard, binds text/media tensors and implements BF16 projections, DeltaNet, GQA
+and sparse MoE. `wemm_engine.c` owns prefill/decode state and the media-prefill entry
+points. The default memory ceiling is 80% of RAM with no-swap active: the complete
+checkpoint, recurrent/KV state, scratch and host reserve are budgeted together. When they
+fit, all text and media weights are faulted in and wired; otherwise the full checkpoint
+stays mapped for SSD demand paging rather than dropping experts. `start.sh wemm` selects
+a 131072-token context and the Metal backend.
+
+`wemm_prompt.c` renders the checkpoint's chat/tool template. In content order, each image,
+audio or video part becomes `<|image_pad|>`, `<|audio_pad|>` or `<|video_pad|>`.
+`wemm_media.c` parses the matching attachments, decodes and preprocesses them, runs the
+ViT or Whisper/Q-Former tower, and replaces each placeholder with its expanded token
+sequence and embeddings. Video is sampled into 4–128 frames; when an audio track is
+present, its embeddings are interleaved with the visual embeddings by timestamp. Text uses
+ordinary sequential positions; image/video tokens receive temporal, height and width MRoPE
+positions, while audio uses sequential positions. The expanded embeddings are located by
+exact token spans and substituted inside `wemm_model_forward_media`, so text and media
+reach the same 40-layer forward pass in request order.
+
+`wemm_decode.m` uses native ImageIO for images, AVFoundation's AVAssetImageGenerator with
+VideoToolbox for bounded video-frame extraction, and AVFoundation's AVAssetReader with
+AudioToolbox conversion to mono 16 kHz float PCM for the audio tower. Decode budgets bound input bytes, frames, pixels and
+audio duration. Remote media URLs are never fetched; all API attachments are inline
+base64 or base64 data URLs. Chat Completions, Responses, Messages and System One all feed
+this same ordered media path; their wire shapes are documented in [SERVER.md](SERVER.md).
 
 ## Weight spine (the GLM path)
 
@@ -63,8 +105,9 @@ norms, `g_proj`, `o_proj`), then the dense MLP (layer 0) or the MoE spine (gate 
 correction bias + routed down/up/norm + shared gate/up/down). The expert corpus is
 checked for completeness at open — a missing expert fails closed (never-pruned rule).
 
-The other two backends map the published safetensors shards directly and keep the same
-split: everything read on every token stays resident, routed experts stream.
+The other five backends map the published safetensors shards directly and keep the same
+split where experts exist: everything read on every token stays resident, routed experts
+stream or remain demand-paged under the backend's memory policy.
 
 ## Compute
 
@@ -93,10 +136,13 @@ Per backend, on top of that:
   with per-row per-32 `U8(e8m0)` scales; everything runs a chunk at a time, never one
   token at a time — a 302-token prompt as 34,428 single-row GEMVs measured 67 GMAC/s
   against 228 GMAC/s for the chunked form.
+- **WeMM**: BF16 projection batches use the Metal BF16 path when available, with Accelerate
+  BF16 GEMM/GEMV as the CPU path; selected experts are grouped by token count for prefill
+  and projected together for decode. The ViT, Whisper and Q-Former run on the CPU.
 
 ## Attention
 
-`attention.c` implements the GLM kernels; the other two backends have their own files
+`attention.c` implements the GLM kernels; the other five backends have their own files
 with the same interface.
 
 - **MLA**: latent query (`q_a` + norm + `q_b`), latent KV (`kv_a_with_mqa` + norm +
@@ -113,6 +159,9 @@ with the same interface.
 - **MiniMax**: bf16 GQA with 4 KV heads, RoPE applied only to the first 64 dimensions of
   each head, and `(1 + w)` norm weights (gemma-style) — a detail that silently yields the
   wrong scale if borrowed from another backend.
+- **WeMM**: Gated DeltaNet on 30 layers and full GQA on 10. GQA uses interleaved
+  multimodal RoPE (MRoPE) with temporal/height/width positions for image and video tokens;
+  ordinary text and audio positions advance sequentially.
 
 Prefill attention is the same math over a block of positions; the NEON inner loop is
 what turned 398 ms/token into 30 ms/token on MiniMax, and it is the reason a long prompt
@@ -120,7 +169,7 @@ is bandwidth-bound rather than compute-bound.
 
 ## MoE
 
-`moe.c` implements the exact router and expert math:
+`moe.c` implements the GLM router and expert math:
 
 ```
 logits = gate(hidden)                    # [E]
@@ -139,10 +188,17 @@ experts of a whole block are batched into one GEMM per expert; on a decode step 
 one GEMV each. That difference — block GEMM versus per-token GEMV — is worth up to 5×
 and is the first thing to check when a prefill looks slow.
 
+WeMM has its own sparse MoE in `wemm_model.c`: a softmax router selects and renormalizes
+the checkpoint's top-8 of 256 experts, then adds the sigmoid-gated shared expert. Prefill
+groups each active expert's selected tokens into one set of BF16 projections; decode runs
+the selected expert projections for one position. No expert is omitted and top-8 is never
+reduced to fit memory.
+
 ## Layer tape and decode
 
 `engine.c` implements the per-token forward tape for the GLM path; `ds_engine.c` and
 `mm_engine.c` are the same tape with their own norms, attention and quantized MLPs.
+Qwen3.5, Inkling and WeMM have their own forward tapes and state.
 
 ```
 # per layer
@@ -170,15 +226,17 @@ tail block costs what a full one does.
 
 ## Server
 
-`server.c` implements the OpenAI surface and its two siblings: `/v1/models`,
+`server.c` implements the OpenAI surface and its Anthropic sibling: `/v1/models`,
 `/v1/models/switch`, `/v1/completions`, `/v1/chat/completions`, `/v1/responses`,
 `/v1/messages` (+ `/models` aliases), SSE streaming (begin chunk → content deltas →
 tool-call deltas → finish frame → optional usage frame → `data: [DONE]` for chat;
 named events with no sentinel for the other two), and fail-closed 400s for anything not
-honored exactly. Both extra endpoints are adapters, not a second pipeline: Responses
+honored exactly. Responses and Messages are adapters, not second pipelines: Responses
 `input` items and Anthropic content blocks are translated into the same conversation the
 chat validator produces, and only the envelope (`responses_body` / `resp_stream_*`,
-`messages_body` / `msg_stream_*`) differs. One generation at
+`messages_body` / `msg_stream_*`) differs. WeMM preserves text/media content-part order
+through all three adapters. System One is a separate readout path over the resident engine.
+One generation at
 a time, in arrival order: the slot is single because two answers would halve each other's
 bandwidth. Everything else — `/v1/metrics`, `/v1/models`, `/v1/config`, the log stream,
 `/v1/hub/*`, the console — is answered while the slot is busy, which is what makes a
@@ -206,19 +264,25 @@ Observability and lifecycle are part of the contract, not an afterthought:
 renders a decision prompt, prefills it, and reads the distribution at the answer
 position over the option letters. No token is generated, so the whole latency is prefill.
 
-Three parts, and each is per family rather than global:
+Four parts, and each is per family rather than global:
 
 - **grammar** — GLM and DeepSeek get the turn with the thinking block already closed
-  (`glm-chat-closed`, `deepseek-chat-closed`), MiniMax gets its plain chat turn;
-- **readout** — the letters are resolved against the resident tokenizer (26/26, space-led
-  on all three shipped checkpoints), which is why switching models also switches the
+  (`glm-chat-closed`, `deepseek-chat-closed`), MiniMax its plain chat turn, Qwen3.5 its
+  non-thinking turn, Inkling its image-aware turn, and WeMM its `wemm-chat-closed` turn;
+- **readout** — the letters are resolved against the resident tokenizer (26/26 on the
+  original three shipped checkpoints), which is why switching models also switches the
   interface;
 - **resume** — all questions of a request share the `system` + `<state>` turn, so the
-  endpoint prefills the longest common *token* prefix once and resumes each question
+  endpoint can prefill the longest common *token* prefix once and resume each question
   from there through `cwick_engine_prefill_logits_at()`. That resume is exact only where
   the cross-token state is addressed by position: MiniMax yes, GLM and DeepSeek no
   (`|dp|` 0.41 / 0.56, answers change), so those two pay one full prefill per question.
-  The measurements are in [DECISIONS.md](DECISIONS.md) §44.
+  Media-bearing requests also pay one full prefill per question;
+- **media** — Inkling accepts ordered `images`; WeMM accepts ordered top-level `images`,
+  `audios` and `videos`. WeMM decodes and embeds the attachments once per request, expands
+  each question's prompt with the resulting sequences and MRoPE positions, resets engine
+  state, and performs one full media-aware prefill per question. No token is decoded.
+  The measurements for text prefix reuse are in [DECISIONS.md](DECISIONS.md) §44.
 
 ## Console and model library
 
@@ -227,28 +291,40 @@ from `web/` by `tools/embed_web`, never hand-edited), so `--web` needs no assets
 and no second process. Five tabs: chat over `/v1/chat/completions`, the app market, the
 model library, the process's own stdout/stderr, and settings — which carries the live
 metrics, the trend charts, a Prometheus series browser, the resident-model switch and
-read-only config. Every request is same-origin; there is no outbound endpoint to point
-the console at.
+read-only config. The chat composer speaks Chat Completions, Responses, Messages and
+System One. It accepts multiple local image, audio and video attachments, shows previews,
+allows removal before sending, and replays ordered attachments from history. Every request
+is same-origin; there is no outbound endpoint to point the console at.
 
 `hub.c` backs the library: `./models/<owner>/<name>/`, a server-side job table with
 pause/resume/retry/cancel, `.incomplete` files resumed with a `Range` request, 64-bit
 sizes throughout, and a read-only catalog search. Its five endpoints answer before the
 generation slot, so a 400 GiB download never blocks a chat request.
 
+App5 (`apps/music/`) is an H5 client over two resident paths. WeMM expands a topic or
+analyzes uploaded reference audio into a duration-aware Structured Caption and, in vocal
+mode, original lyrics. MiniMax-Music3 then generates the track through `/v1/generate`.
+Because the resident slot is single, the app switches models explicitly between captioning,
+generation and review. After generation it switches back to WeMM: System One reads clean,
+coherent and pleasant probabilities from the generated audio, and a chat request supplies
+a written quality summary and correction suggestion. Review failure leaves the generated
+artifact available; applying a suggestion updates the caption but requires a manual new
+submission.
+
 ## Tools (checkpoint protocol, not an invented one)
 
 `tools.c` renders OpenAI tool declarations into the block GLM-5.3 itself was trained
 with — copied verbatim from `zai-org/GLM-5.3-Flash/chat_template.jinja` (`<tools>` + one
 JSON line per function, plus the `<tool_call><arg_key>/<arg_value>` instruction) — and
-parses the model's answer back out. DeepSeek and MiniMax have their own renderers in
-`ds_prompt.c` / `mm_prompt.c`. Decoding is never constrained, so malformed output is
-refused rather than forwarded.
+parses the model's answer back out. DeepSeek, MiniMax and WeMM have their own renderers in
+`ds_prompt.c` / `mm_prompt.c` / `wemm_prompt.c`. Decoding is never constrained, so malformed
+output is refused rather than forwarded.
 
 ## What is intentionally not in this framework
 
-- **No batched GPU prefill.** Prefill runs as chunked GEMMs on the CPU pool (or the
-  Metal arena for the parts it wins); batching several requests into one forward is not
-  implemented, and would trade latency for throughput on a machine serving one user.
+- **No multi-request batched prefill.** A single request uses chunked CPU GEMMs and, on
+  backends where it wins, Metal projection batches. Separate requests are never combined
+  into one forward pass.
 - **No parallel tokenization.** One tokenizer, one request at a time.
 - **No draft-model speculation on the default path.** Block verification exists
   (`MM_SPEC`) and is exact with respect to its own block arithmetic, but at n=8 a chunk

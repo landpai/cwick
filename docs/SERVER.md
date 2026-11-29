@@ -70,6 +70,10 @@ OpenAI API.
   `CWICK_H3V_REF_PRESENT=0` restores the bare prompt and
   `CWICK_H3V_REF_EDGE=N` encodes the image at its own short edge rather than the
   generated canvas. See `docs/DECISIONS.md` §94, §97, §101–§103.
+- `POST|GET /v1/generate` (and `/generate`), `GET /v1/generate/{id}`,
+  `GET /v1/generate/{id}/content`, `GET /v1/generate/record-generation?id=…`,
+  `POST /v1/generate/upload-cover` — MiniMax-Music3 generation and cover jobs;
+  requires `--music DIR` or `CWICK_MUSIC_MODEL`. See **Music3 generation** below.
 - `GET /v1/realtime?model=Sophon-Realtime-32B-Tag` — WebSocket upgrade for
   full-duplex speech; requires `--rt DIR` and an active switch to that id.
   Audio goes in as base64 PCM16 `input_audio_buffer.append` events and comes
@@ -157,19 +161,43 @@ anything is generating.
 - Harmless defaults (`store: false`, `response_format: {"type":"text"}`,
   empty `stop`) are accepted because they change nothing.
 
+## Multimodal input
+
+WeMM-Video-35BA3B accepts text, image, audio and video through all four interfaces. The
+three chat dialects preserve the order of content parts/blocks, so text and multiple
+attachments can be interleaved. The accepted WeMM shapes are:
+
+| interface | media shape |
+|---|---|
+| Chat Completions | `messages[].content[]`: `{"type":"image_url","image_url":{"url":PAYLOAD}}`, `{"type":"input_audio","input_audio":{"data":PAYLOAD,"format":"wav"}}`, `{"type":"input_video","video_url":PAYLOAD}` (an object with `.url` is also accepted) |
+| Responses | `input[].content[]`: `{"type":"input_image","image_url":PAYLOAD}`, `{"type":"input_audio","input_audio":{"data":PAYLOAD,"format":"wav"}}`, `{"type":"input_video","video_url":PAYLOAD}` |
+| Messages | `messages[].content[]`: `{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":PAYLOAD}}`; `audio` and `video` use the same `source` block with their matching MIME type |
+| System One | top-level `images`, `audios` and `videos` arrays of inline payload strings |
+
+`PAYLOAD` is bare base64 or a base64 data URL. Remote HTTP(S) URLs, non-base64 data URLs
+and file input are rejected; the server never fetches media. Media in `system`/`developer`
+turns is refused. Text-only models reject media, and audio/video require WeMM. Images are
+also accepted by Inkling-2-Mini. The bundled Web composer supports multiple local image,
+audio and video uploads with preview and removal before sending, and replays them in order
+from history. System One groups attachments by type, preserving selection order within
+each array; media is decoded and embedded once per request, then each question receives
+one full media-aware prefill and no decode.
+
 ## What gets refused (fail-closed)
 
 These OpenAI features are not implemented and return an OpenAI-shaped HTTP 400
 before the model is entered: non-default `stop`, logit bias,
-logprobs, seeds, suffix/echo, structured `response_format`, multimodal content,
-tools on `/v1/completions`, `tool_choice` without `tools`, `tool_choice:
+logprobs, seeds, suffix/echo, structured `response_format`, unsupported media shapes or
+remote media URLs, tools on `/v1/completions`, `tool_choice` without `tools`, `tool_choice:
 "required"` (nothing forces the model to call a function), a `tool_choice`
 naming an undeclared function, non-`function` tool types, and any unknown
 field.
 
 The decision endpoint refuses the same way: `stream`, `reasoning_effort` other
-than `"none"`, a `thinking` block that is not off, and `images` are 400s that
-name the field, because a decision is one JSON object produced with no decode.
+than `"none"`, and a `thinking` block that is not off are 400s that name the field,
+because a decision is one JSON object produced with no decode. `images` are accepted for
+Inkling and WeMM; WeMM also accepts `audios` and `videos`. Other resident families reject
+media by name.
 A body over the request cap is a 413 on every endpoint, and a body that is not
 the document an endpoint serves (malformed JSON, a missing required field, an
 invalid question) is a 422 rather than a 400 — see **Decisions** below.
@@ -185,16 +213,15 @@ with a backlog it will never serve.
 A prompt longer than the KV window is refused rather than silently truncated:
 the engine returns the capacity it was given and the request fails with a 400
 that names both numbers. Size the window at startup with `--context N`
+(default 131072 for `serve`, i.e. >100K; `run` defaults to 4096, or the DSA
+indexer's top-k on an FP8 checkpoint). The window is fixed at load time — the
+KV cache is allocated once — so it cannot be changed per request.
+
 `--password P`/`CWICK_PASSWORD` enables the single-user login; `--lan` always
 enables it (generating and printing a password if none was given). Sessions are
 in-memory, 12 h TTL, `HttpOnly; SameSite=Strict`; API clients use the Bearer
 token returned by the login endpoint. There is no user database or multi-tenant
 model. HTTP has no TLS.
-
-(default 131072 for `serve`, i.e. >100K; `run` defaults to 4096, or the DSA
-indexer's top-k on an FP8 checkpoint). The window is
-fixed at load time — the KV cache is allocated once — so it cannot be changed
-per request.
 
 ## Response shapes
 
@@ -230,7 +257,7 @@ thinking budget behave exactly as they do for `/v1/chat/completions`.
 
 | field | behaviour |
 |---|---|
-| `input` | a string, or an array of items: `message` (roles `user`/`assistant`/`system`/`developer`, content string or text parts), `function_call`, `function_call_output`, `reasoning` (dropped — hidden chain is not replayable input) |
+| `input` | a string, or an array of items: `message` (roles `user`/`assistant`/`system`/`developer`, content string or ordered text/media parts), `function_call`, `function_call_output`, `reasoning` (dropped — hidden chain is not replayable input) |
 | `instructions` | prepended as the system turn, ahead of `input` |
 | `tools` | flat Responses declarations (`{type:"function",name,description,parameters}`); translated to the nested chat form. Only `function` tools exist here |
 | `tool_choice` | `auto`, `none`, or `{"type":"function","name":…}`; `required` needs constrained decoding and is refused |
@@ -241,8 +268,9 @@ thinking budget behave exactly as they do for `/v1/chat/completions`.
 Accepted but inert: `metadata`, `user`, `include`, `service_tier`,
 `prompt_cache_key`, `safety_identifier`. Refused by name: `previous_response_id` /
 `conversation` (no durable response store — replay the full `input` items), `store:true`,
-`background:true`, `truncation:"auto"`, `top_logprobs`, `max_tool_calls`, and image/file
-content. `parallel_tool_calls` and `text` are echoed into the response object; the first is
+`background:true`, `truncation:"auto"`, `top_logprobs`, `max_tool_calls`, and file
+content. Inline `input_image`, `input_audio` and `input_video` parts follow **Multimodal
+input** above. `parallel_tool_calls` and `text` are echoed into the response object; the first is
 not enforced, the second is text-only.
 
 **Response** (buffered):
@@ -313,7 +341,8 @@ it, and one delta is the honest shape.
 **Where this deviates from the reference.** The durable parts of the API are absent, and
 requests that need them are refused rather than half-served: `previous_response_id`,
 `conversation`, `store:true`, `background:true`, `truncation:"auto"`, `top_logprobs`,
-`max_tool_calls`, non-`function` tools and image/file input. `parallel_tool_calls`
+`max_tool_calls`, non-`function` tools and file input. Inline image/audio/video input is
+available on the media-capable models described above. `parallel_tool_calls`
 is echoed but not enforced (the checkpoint decides how many calls it emits), `text.format`
 is text-only, and `instructions` must be a string (the schema also allows an item array).
 `metadata`, `user`, `include`, `service_tier`, `prompt_cache_key` and `safety_identifier`
@@ -331,7 +360,7 @@ single-slot queue, the prefix cache and the thinking budget are the same code.
 
 | field | behaviour |
 |---|---|
-| `messages` | `{role: user\|assistant, content}`; content is a string or an array of blocks: `text`, `thinking` / `redacted_thinking` (dropped — a hidden chain is not replayable), `tool_use` (assistant), `tool_result` (user) |
+| `messages` | `{role: user\|assistant, content}`; content is a string or an ordered array of blocks: `text`, `image`/`audio`/`video` (WeMM; images also Inkling), `thinking` / `redacted_thinking` (dropped — a hidden chain is not replayable), `tool_use` (assistant), `tool_result` (user) |
 | `system` | a string or `text` blocks; it becomes the system turn and precedes `messages` |
 | `max_tokens` | **required**; there is no default here |
 | `tools` | flat client tools: `{name, description, input_schema}`. `type` may be absent or `"custom"`; server tools (`web_search`, …) are refused by name |
@@ -341,16 +370,17 @@ single-slot queue, the prefix cache and the thinking budget are the same code.
 | `thinking` | `.type: "disabled"` answers without thinking; `"enabled"` maps `.budget_tokens` onto the five 思考强度 levels (≤512 低, ≤2048 中, ≤8192 高, ≤16384 超高, above 极致); `"adaptive"` maps to 高 |
 
 Accepted but inert: `metadata`, `service_tier`. Refused by name: non-default
-`stop_sequences` (the engine stops on its own delimiters), `image` / `document`
-/ `audio` / `video` blocks (text-only server), and a `tool_result` in an
-assistant turn or a `tool_use` in a user turn (the pairing is wrong, and
-guessing would send the wrong prompt).
+`stop_sequences` (the engine stops on its own delimiters), `document` blocks, media on a
+text-only model, and a `tool_result` in an assistant turn or a `tool_use` in a user turn
+(the pairing is wrong, and guessing would send the wrong prompt).
 
 **Content mapping.** An assistant turn becomes one chat message with `content`
 plus `tool_calls` (the `tool_use` `input` object, re-serialised as the
 arguments string the chat layer expects). A user turn's `tool_result` blocks
 become `tool` messages — several results in one turn stay in order — and the
-remaining text becomes the user message after them.
+remaining text and media become the user message after them. A media block uses
+`source:{"type":"base64","media_type":"…","data":"…"}`; text and media blocks retain their
+original order for WeMM.
 
 **Response** (buffered):
 
@@ -391,7 +421,7 @@ buffered failure returns.
 **Where this deviates from the reference.** There is no
 `POST /v1/messages/count_tokens` (the engine has no token-count entry point that
 does not also render a prompt). Refused by name, never silently downgraded:
-non-empty `stop_sequences`, `image` / `document` / `audio` / `video` blocks, and
+non-empty `stop_sequences`, `document` blocks, media on models that do not accept it, and
 `{"type":"any"}`. `thinking.budget_tokens` is accepted below the documented 1024
 minimum (it maps to 低) and `enabled` without a budget maps to 中; `ping` events
 are not sent; `thinking.signature` is empty because nothing is signed or
@@ -402,6 +432,67 @@ verified. `metadata` and `service_tier` are accepted and ignored, and
 `Authorization: Bearer`; this server accepts either (the header parse already
 did, for every endpoint). `anthropic-version` is read and ignored: there is one
 implementation and it is not versioned by the protocol.
+
+## Music3 generation
+
+`POST /v1/generate` (also `/generate`) accepts a MiniMax-Music3 job and returns immediately.
+The model must be configured with `--music DIR` or `CWICK_MUSIC_MODEL`; the first valid
+request releases the previous resident pipeline and loads Music3. A second concurrent
+submission is refused rather than loading another model. The job id is available as both
+`data.taskId` and `data.id`; the same response also carries the local job fields.
+
+| field | behaviour / default |
+|---|---|
+| `model` | optional; if present, `MiniMax-Music3` |
+| `prompt` / `gpt_description_prompt` | music description; aliases must agree; `prompt` or `style` is required |
+| `style` | English Structured Caption, at most 4000 bytes. With `customMode:true`, it takes precedence over `prompt` |
+| `lyrics` | sung text with section tags. Vocal generation requires actual sung text; instrumental generation accepts section tags only |
+| `customMode` | boolean, default `false` |
+| `instrumental` | boolean, default `false`; `true` forbids sung text. If omitted, an `[Instrumental]`-only lyric infers it |
+| `title` | optional, at most 80 bytes |
+| `task` | `generate` (default) or `cover` |
+| `duration` / `seconds` | integer 1–360, default 15; aliases must agree |
+| `steps` | integer 1–100, default 30 |
+| `seed` | integer 0–9007199254740991, default 0 |
+| `cfg_scale` | flow-transformer guidance, >0 and ≤10, default 1.7 |
+| `ar_cfg` | semantic/depth autoregressive guidance, >0 and ≤10, default **1.5** |
+| `temperature` | 0–5, default 1.0 |
+| `top_k` | integer 0–10000, default 50 |
+| `ar_top_k` | semantic autoregressive candidate mask, integer 0–50, default **50** |
+| `audioWeight` / `audio_weight` | cover reference-latent blend, 0–1, default 0.85; aliases must agree |
+
+Cover mode accepts inline base64/data-URL WAV through `audio`, `reference_audio`,
+`audio_url` or the compatibility name `uploadUrl`, or reuses a completed local output with
+`taskId` + `audioId` (both the local job id). Those two reference forms are mutually
+exclusive. `POST /v1/generate/upload-cover` is an alias that forces `task:"cover"`. Remote
+`uploadUrl` values, callbacks and the listed Suno-only controls are rejected. Music3 is not
+a source separator: cover mode encodes the reference with the Flow-VAE encoder, generates
+a new latent and blends the reference latent according to `audioWeight`.
+
+`GET /v1/generate/{id}` returns the detailed local job (`status`, `phase`, `progress`,
+request fields, `stage_history`, `timing`, output metadata and `content_url`).
+`GET /v1/generate/record-generation?id=…` wraps the same object in the Suno-style envelope.
+`GET /v1/generate/{id}/content` returns the finished 32 kHz, 16-bit stereo WAV, or 409 while
+it is not ready. stdout logs load, tokenize, reference encode, global LM, depth, condition,
+flow, vocoder and WAV phases.
+
+### App5 / music behavior
+
+The bundled App5 has separate **vocal** and **instrumental** modes. A topic can be expanded
+into a duration-aware English Structured Caption; vocal mode also writes and validates
+lyrics, while instrumental mode requires `Vocals: None` and submits section-only lyrics.
+An uploaded source audio is analyzed by WeMM into a new caption (and original vocal lyrics
+when selected), preserving mood/timbre/rhythm rather than claiming to transcribe or separate
+the source. This analysis step does not submit a music job; the user confirms and starts
+generation manually.
+
+After generation, App5 switches back to the text/multimodal model and automatically reviews
+the audio. System One receives the generated WAV in `audios` and returns three `noul`
+probabilities — clean, coherent and pleasant — whose mean is shown as a 0–100 score against
+a 90-point target. A separate WeMM chat request supplies issues, summary and an actionable
+suggestion. The artifact remains playable/downloadable if review fails. When source audio
+exists and the score is below target, the correction action rewrites the caption using the
+review suggestion; it does not automatically submit another generation.
 
 ## Tool calling
 
@@ -587,10 +678,9 @@ in this build can become resident. The verdict comes from `config.json`'s
 reads it) and is computed once when the directory is discovered — a polled
 model list therefore never parses config files while holding the generation
 lock. The Web console disables the switch button for an unsupported entry.
-This build implements the GLM-5.3, DeepSeek-V4.1 and MiniMax-M3.1 kernels plus
-the small `cwick setup` checkpoints; registering a further architecture means
-adding its kernels and one line to the type table, not a claim that the list
-is closed forever.
+This build implements the GLM-5.3, DeepSeek-V4.1, MiniMax-M3.1, Qwen3.5, Inkling-2-Mini
+and WeMM-Video-35BA3B kernels plus the small `cwick setup` checkpoints. WeMM's outer
+`model_type` is `wemm_qwen3_5_moe`; its served alias is **`WeMM-Video-35BA3B`**.
 
 Release checkpoints additionally advertise a *served name* derived from their
 directory basename, because `model_type` is a training-run artifact no client
@@ -601,6 +691,26 @@ completions echo back in `model`, and what `/v1/models/switch` accepts — the
 checkpoint's own `model_type` keeps working everywhere too, so nothing that
 learned the old spelling breaks. Other checkpoints are unaffected and keep
 their config.json name.
+
+WeMM uses the same validated switch path and single resident slot as every other model:
+
+```bash
+curl -s localhost:8000/v1/models/switch \
+  -H 'Content-Type: application/json' -d '{"model":"WeMM-Video-35BA3B"}'
+```
+
+For a fresh process, `sh ./start.sh wemm` selects
+`./models/tencent/WeMM-Video-35BA3B`, `--context 131072` and `--backend metal`, with Web,
+System One and the other pipeline directories configured. The equivalent direct command is:
+
+```bash
+./cwick serve --root ./models/tencent/WeMM-Video-35BA3B \
+  --backend metal --context 131072 --port 8001 --web --jev
+```
+
+`start.sh` tees stdout/stderr to `${CWICK_LOG:-./logs/cwick-serve.log}`; set `CWICK_LOG`
+to choose another file. The same lines remain available through `GET /v1/logs` and
+`GET /v1/logs/stream` while the server is running.
 
 ```bash
 curl -s localhost:8000/v1/models/switch \
@@ -712,17 +822,20 @@ short forms, and all three answer `GET` and `POST` alike.
   holds). The two sides have a fixed order internally, so a request that writes
   `false` before `true` still reports P(true); the default is yes/no.
 - Up to ten questions per request and 26 options per question; each question is
-  one prefill, and every option of a question is read from that same pass.
+  one prefill, and every option of a question is read from that same pass. No token is
+  decoded. For WeMM, media is decoded and embedded once per request, then each question
+  gets its own full media-aware prefill.
 - `model` is optional; when present it must name the resident checkpoint (served
   alias or `model_type`, case-insensitive) — anything else is a 400 naming the
   resident model, because a decision returned under a stale id is
   indistinguishable from a correct one.
 - `temperature` (default 1.0) only rescales the readout distribution; nothing is
   sampled, so the same request on the same checkpoint is deterministic.
-- `stream`, `reasoning_effort` other than `"none"`, a `thinking` block that is
-  not off, and `images` are refused by name: a decision is one JSON object
-  produced with no decode and no reasoning pass, so accepting any of them would
-  answer a question the caller did not ask.
+- `stream`, `reasoning_effort` other than `"none"`, and a `thinking` block that is
+  not off are refused by name: a decision is one JSON object produced with no decode
+  and no reasoning pass. WeMM accepts ordered top-level `images`, `audios` and `videos`
+  arrays of inline base64/data-URL strings; Inkling accepts `images`/`image`; other
+  families refuse media.
 
 Response:
 
@@ -760,8 +873,9 @@ rather than infer it.
 limits (`questions_max`, `options_max`, `state_max_bytes`,
 `instructions_max_bytes`, `levels_min`, `levels_max`). The adapter is
 resolved from the resident checkpoint: GLM and DeepSeek use the chat turn with
-the thinking block already closed, MiniMax its plain chat turn, and the option
-letters are probed against the loaded tokenizer. It is re-resolved after every
+the thinking block already closed, MiniMax its plain chat turn, Qwen3.5 a non-thinking
+turn, Inkling its image-aware turn, and WeMM `wemm-chat-closed`. Option letters are probed
+against the loaded tokenizer. It is re-resolved after every
 `POST /v1/models/switch`, so a switch changes the interface as well as the
 weights. `make jevprobe` prints the letter table for a tokenizer without
 loading any weights.
@@ -779,7 +893,7 @@ are the deliberate differences, so a client is not left to discover them.
 
 | Reference | Here |
 |---|---|
-| up to 256 questions per request | 10 (`goal`: one state, a handful of questions) |
+| up to 256 questions per request | 10 (one state, a handful of questions) |
 | up to 208 options per `choice` | 26 — the readout is one letter token per option |
 | `model` is a path like `accounts/x/models/y` | the resident model's served alias or `model_type` |
 | no `temperature` | `temperature` rescales the readout (extension) |
@@ -820,7 +934,9 @@ uninterrupted readout bit for bit — measured `|dp| = 0.0` and identical choice
 on a three-question request. DeepSeek (compressed KV + indexer pool) and GLM
 (DeltaNet/DSA pools) accumulate state that a rewrite at an arbitrary position
 does not undo: the same request changed answers there (`|dp|` 0.56 and 0.41),
-so both keep the N-full-prefills path. `CWICK_JEV_NO_PREFIX_REUSE=1` forces it
+so both keep the N-full-prefills path. WeMM and other media-bearing requests also reset
+state and pay one full prefill per question; WeMM reuses only the already-computed media
+embeddings, not a partially prefilled text state. `CWICK_JEV_NO_PREFIX_REUSE=1` forces it
 for any backend, `CWICK_JEV_REUSE_ALL=1` enables it on the others for
 measurement. The rationale and every measurement are in
 `docs/DECISIONS.md` §44.

@@ -240,6 +240,7 @@ typedef enum {
     CWICK_ST_U8 = 3,
     CWICK_ST_I8 = 4,       /* packed FP4 rows (the DeepSeek expert format) */
     CWICK_ST_F8_E8M0 = 5,  /* power-of-two scale bytes */
+    CWICK_ST_I64 = 6,
 } cwick_st_dtype;
 
 typedef struct cwick_st_tensor {
@@ -797,6 +798,14 @@ void cwick_gemm_fp8(float *out, int64_t rows, int64_t k, int64_t cols,
  * memory budget. */
 void cwick_gemv_bf16(float *out, int64_t k, int64_t cols, const float *in,
                     const void *w_bf16);
+typedef struct {
+    float *out;
+    int64_t k, cols;
+    const float *in;
+    const void *w_bf16;
+} cwick_gemv_bf16_item;
+/* Independent single-row BF16 projections in one pool dispatch. */
+void cwick_gemv_bf16_group(const cwick_gemv_bf16_item *items, int n);
 void cwick_gemv_fp8_rows(float *out, int64_t rows, int64_t k, int64_t cols,
                         const float *in, const void *w_fp8,
                         const float *scale_inv, int64_t ncb);
@@ -1005,6 +1014,7 @@ typedef struct cwick_kv_cache {
 } cwick_kv_cache;
 
 typedef struct cwick_engine cwick_engine;
+typedef struct wemm_media_batch wemm_media_batch;
 
 typedef struct cwick_gen_result {
     uint32_t *tokens;
@@ -1296,6 +1306,20 @@ cwick_status cwick_engine_prefill_logits_at(cwick_engine *eng,
 cwick_status cwick_engine_prefill_logits_with_images(
     cwick_engine *eng, const uint32_t *prompt, int64_t prompt_len,
     const cwick_image_batch *batch, float *logits_out, cwick_error *err);
+
+cwick_status cwick_engine_wemm_process_media(
+    cwick_engine *eng, const cwick_tokenizer *tok,
+    wemm_media_batch *batch, cwick_error *err);
+cwick_status cwick_engine_generate_stream_wemm(
+    cwick_engine *eng, const uint32_t *prompt, int64_t prompt_len,
+    int64_t max_new, const int64_t *rope_t, const int64_t *rope_h,
+    const int64_t *rope_w, const wemm_media_batch *batch,
+    cwick_token_sink sink, void *user, cwick_gen_result *result,
+    cwick_error *err);
+cwick_status cwick_engine_prefill_logits_wemm(
+    cwick_engine *eng, const uint32_t *prompt, int64_t prompt_len,
+    const int64_t *rope_t, const int64_t *rope_h, const int64_t *rope_w,
+    const wemm_media_batch *batch, float *logits_out, cwick_error *err);
 
 /* ------------------------------------------------------------------ */
 /* Tokenizer (BPE over vocab.json + merges.txt, byte fallback)         */

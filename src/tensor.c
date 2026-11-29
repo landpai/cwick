@@ -140,38 +140,38 @@ typedef struct {
     int64_t k, cols;
 } gemv_i8_arg;
 
+static void gemv_bf16_one(const uint16_t *w, const float *in, float *out,
+                          int64_t c, int64_t k) {
+    const uint16_t *row = w + (size_t)c * (size_t)k;
+#if defined(CWICK_BF16_VEC)
+    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+    float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+    int64_t j = 0;
+    for (; j + 16 <= k; j += 16) {
+        uint16x8_t h0 = vld1q_u16(row + j);
+        uint16x8_t h1 = vld1q_u16(row + j + 8);
+        a0 = vfmaq_f32(a0, bf16_lo(h0), vld1q_f32(in + j + 0));
+        a1 = vfmaq_f32(a1, bf16_hi(h0), vld1q_f32(in + j + 4));
+        a2 = vfmaq_f32(a2, bf16_lo(h1), vld1q_f32(in + j + 8));
+        a3 = vfmaq_f32(a3, bf16_hi(h1), vld1q_f32(in + j + 12));
+    }
+    float32x4_t s = vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3));
+    float acc = vgetq_lane_f32(s, 0) + vgetq_lane_f32(s, 1) +
+                vgetq_lane_f32(s, 2) + vgetq_lane_f32(s, 3);
+    for (; j < k; j++) acc += cwick_bf16_to_f32(row[j]) * in[j];
+    out[c] = acc;
+#else
+    double acc = 0.0;
+    for (int64_t j = 0; j < k; j++)
+        acc += (double)cwick_bf16_to_f32(row[j]) * (double)in[j];
+    out[c] = (float)acc;
+#endif
+}
+
 static void gemv_bf16_range(void *argp, int64_t c0, int64_t c1) {
     gemv_arg *a = (gemv_arg *)argp;
-    const uint16_t *w = (const uint16_t *)a->w;
-    const float *in = a->in;
-    float *out = a->out;
-    const int64_t k = a->k;
-    for (int64_t c = c0; c < c1; c++) {
-        const uint16_t *row = w + (size_t)c * (size_t)k;
-#if defined(CWICK_BF16_VEC)
-        float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
-        float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
-        int64_t j = 0;
-        for (; j + 16 <= k; j += 16) {
-            uint16x8_t h0 = vld1q_u16(row + j);
-            uint16x8_t h1 = vld1q_u16(row + j + 8);
-            a0 = vfmaq_f32(a0, bf16_lo(h0), vld1q_f32(in + j + 0));
-            a1 = vfmaq_f32(a1, bf16_hi(h0), vld1q_f32(in + j + 4));
-            a2 = vfmaq_f32(a2, bf16_lo(h1), vld1q_f32(in + j + 8));
-            a3 = vfmaq_f32(a3, bf16_hi(h1), vld1q_f32(in + j + 12));
-        }
-        float32x4_t s = vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3));
-        float acc = vgetq_lane_f32(s, 0) + vgetq_lane_f32(s, 1) +
-                    vgetq_lane_f32(s, 2) + vgetq_lane_f32(s, 3);
-        for (; j < k; j++) acc += cwick_bf16_to_f32(row[j]) * in[j];
-        out[c] = acc;
-#else
-        double acc = 0.0;
-        for (int64_t j = 0; j < k; j++)
-            acc += (double)cwick_bf16_to_f32(row[j]) * (double)in[j];
-        out[c] = (float)acc;
-#endif
-    }
+    for (int64_t c = c0; c < c1; c++)
+        gemv_bf16_one((const uint16_t *)a->w, a->in, a->out, c, a->k);
 }
 
 /* out[c] = sum_j x[j] * W[c][j]; W is [cols, k] row-major BF16.
@@ -183,6 +183,55 @@ void cwick_gemv_bf16(float *out, int64_t k, int64_t cols, const float *in,
     a.w = w_bf16; a.in = in; a.out = out; a.k = k; a.cols = cols;
     cwick_pool_init();
     cwick_pool_for(cols, &a, gemv_bf16_range);
+}
+
+typedef struct {
+    const cwick_gemv_bf16_item *items;
+    int n;
+    int64_t *prefix;
+} gemv_bf16_group_arg;
+
+static void gemv_bf16_group_range(void *argp, int64_t c0, int64_t c1) {
+    gemv_bf16_group_arg *a = (gemv_bf16_group_arg *)argp;
+    int lo = 0, hi = a->n - 1;
+    while (lo < hi) {
+        int mid = lo + (hi - lo + 1) / 2;
+        if (a->prefix[mid] <= c0) lo = mid;
+        else hi = mid - 1;
+    }
+    for (int64_t c = c0; c < c1;) {
+        const cwick_gemv_bf16_item *it = &a->items[lo];
+        int64_t end = a->prefix[lo + 1];
+        if (end > c1) end = c1;
+        int64_t local = c - a->prefix[lo];
+        for (; c < end; c++, local++)
+            gemv_bf16_one((const uint16_t *)it->w_bf16, it->in, it->out,
+                          local, it->k);
+        if (c < c1) lo++;
+    }
+}
+
+void cwick_gemv_bf16_group(const cwick_gemv_bf16_item *items, int n) {
+    if (!items || n <= 0) return;
+    int64_t local_prefix[64];
+    int64_t *prefix = n <= 64 ? local_prefix :
+                       cwick_xmalloc(((size_t)n + 1) * sizeof(int64_t));
+    prefix[0] = 0;
+    int64_t total = 0;
+    for (int i = 0; i < n; i++) {
+        if (items[i].k <= 0 || items[i].cols <= 0 ||
+            !items[i].in || !items[i].w_bf16 || !items[i].out ||
+            items[i].cols > INT64_MAX - total) {
+            if (prefix != local_prefix) free(prefix);
+            return;
+        }
+        total += items[i].cols;
+        prefix[i + 1] = total;
+    }
+    gemv_bf16_group_arg a = {items, n, prefix};
+    cwick_pool_init();
+    cwick_pool_for(total, &a, gemv_bf16_group_range);
+    if (prefix != local_prefix) free(prefix);
 }
 
 static void gemv_i8_range(void *argp, int64_t c0, int64_t c1) {

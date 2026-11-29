@@ -17,6 +17,7 @@
 int h3vm_init(void);
 void h3vm_shutdown(void);
 void h3vm_adopt(const void *base, size_t len);
+void h3vm_views_release(void);
 int h3vm_gemm_bf16(const float *a, const void *w, float *c,
                    int rows, int k, int cols, int lda, int ldc);
 int h3vm_gemm_bf16_batch(const h3v_gpu_bf16_item *items, int n);
@@ -80,6 +81,10 @@ int h3v_gpu_on(void) {
 void h3v_gpu_adopt(const void *base, size_t len) {
     if (!base || !len || !h3v_gpu_ready()) return;
     h3vm_adopt(base, len);
+}
+
+void h3v_gpu_views_release(void) {
+    if (g_state == 1) h3vm_views_release();
 }
 
 /* The tile loaders take a 16-wide K block, so an inner dimension that is not

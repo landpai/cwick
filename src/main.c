@@ -856,6 +856,7 @@ static int run_doctor(const char *root, bool verbose, bool deep,
                (double)cwick_safetensors_total_bytes(&saf) / (1024.0 * 1024.0 * 1024.0));
 
         int ok = 1;
+        const bool we_mm = strcmp(spec.model_type, "wemm_qwen3_5_moe") == 0;
         /* every name below is built for this checkpoint's own tensor layout */
         const char *lp = "model.language_model.layers.%lld.%s";
         /* global tensors */
@@ -864,6 +865,18 @@ static int run_doctor(const char *root, bool verbose, bool deep,
         ok &= doctor_require(&saf, "model.language_model.norm.weight",
                              "final norm");
         ok &= doctor_require(&saf, "lm_head.weight", "lm_head");
+        if (we_mm) {
+            ok &= doctor_require(&saf, "model.visual.patch_embed.proj.weight",
+                                 "vision patch embedding");
+            ok &= doctor_require(&saf, "model.visual.merger.linear_fc2.weight",
+                                 "vision merger");
+            ok &= doctor_require(&saf, "model.audio.conv1.weight",
+                                 "audio convolution");
+            ok &= doctor_require(&saf, "model.audio.qformer.bert.encoder.layer.0.attention.self.query.weight",
+                                 "audio Q-Former");
+            ok &= doctor_require(&saf, "model.audio.audio_proj.weight",
+                                 "audio projector");
+        }
 
         /* per-layer required tensors */
         for (int64_t l = 0; l < spec.num_hidden_layers && !g_stop; l++) {
@@ -873,6 +886,39 @@ static int run_doctor(const char *root, bool verbose, bool deep,
             snprintf(n, sizeof(n), lp, (long long)l,
                      "post_attention_layernorm.weight");
             ok &= doctor_require(&saf, n, "post-attention norm");
+            if (we_mm) {
+                if (spec.layers[l] == CWICK_LAYER_KDA) {
+                    const char *need[] = {"in_proj_qkv.weight", "in_proj_z.weight",
+                        "in_proj_a.weight", "in_proj_b.weight", "out_proj.weight",
+                        "conv1d.weight", "A_log", "dt_bias", "norm.weight"};
+                    for (size_t i = 0; i < sizeof(need) / sizeof(need[0]); i++) {
+                        snprintf(n, sizeof(n),
+                                 "model.language_model.layers.%lld.linear_attn.%s",
+                                 l, need[i]);
+                        ok &= doctor_require(&saf, n, "WeMM linear attention weight");
+                    }
+                } else {
+                    const char *need[] = {"q_proj.weight", "k_proj.weight",
+                        "v_proj.weight", "o_proj.weight", "q_norm.weight",
+                        "k_norm.weight"};
+                    for (size_t i = 0; i < sizeof(need) / sizeof(need[0]); i++) {
+                        snprintf(n, sizeof(n),
+                                 "model.language_model.layers.%lld.self_attn.%s",
+                                 l, need[i]);
+                        ok &= doctor_require(&saf, n, "WeMM full attention weight");
+                    }
+                }
+                const char *need[] = {"mlp.gate.weight",
+                    "mlp.shared_expert.gate_proj.weight",
+                    "mlp.shared_expert.up_proj.weight",
+                    "mlp.shared_expert.down_proj.weight",
+                    "mlp.shared_expert_gate.weight"};
+                for (size_t i = 0; i < sizeof(need) / sizeof(need[0]); i++) {
+                    snprintf(n, sizeof(n), lp, (long long)l, need[i]);
+                    ok &= doctor_require(&saf, n, "WeMM MoE weight");
+                }
+                continue;
+            }
             if (spec.layers[l] == CWICK_LAYER_KDA) {
                 const char *need[] = { "A_log", "dt_bias", "q_conv1d.weight",
                     "k_conv1d.weight", "v_conv1d.weight", "o_norm.weight",
@@ -1125,7 +1171,7 @@ static int run_doctor(const char *root, bool verbose, bool deep,
         }
         printf("cwick doctor: ok — the full %s checkpoint is loadable by this "
                "runtime\n",
-               "zai-org/GLM-5.3-Flash");
+               spec.model_type);
         cwick_model_spec_free(&spec);
         (void)verbose;
         return 0;

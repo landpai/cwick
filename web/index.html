@@ -102,18 +102,19 @@
         </div>
         <div class="composer" id="composer">
           <div class="composer-input">
-            <div id="draftImages" class="draft-images" hidden></div>
+            <div id="draftMedia" class="draft-media" hidden></div>
             <textarea id="input" rows="1" data-i18n-ph="chat.placeholder" placeholder="给 cwick 发消息…  Enter 发送 · Shift+Enter 换行"></textarea>
           </div>
           <div class="composer-side">
-            <input id="imageInput" type="file" accept="image/*" multiple hidden>
-            <button id="attachBtn" class="attach" type="button" data-i18n-title="chat.attach" title="添加图片" aria-label="添加图片">＋</button>
+            <input id="mediaInput" type="file" accept="image/*,audio/*,video/*" multiple hidden>
+            <button id="attachBtn" class="attach" type="button" data-i18n-title="chat.attach" title="添加图片、音频或视频（可多选）" aria-label="添加图片、音频或视频">＋</button>
             <button id="sendBtn" class="send" title="发送 (Enter)">
               <span aria-hidden="true">↑</span>
             </button>
             <button id="stopBtn" class="stop" hidden title="停止生成 (Esc)">■</button>
           </div>
         </div>
+        <p class="media-hint" data-i18n="chat.mediaHint">每轮最多 8 个附件：图片 ≤20 MiB（压缩后 ≤8 MiB）、音频 ≤16 MiB、视频 ≤32 MiB；本地总计 ≤64 MiB。</p>
         <div class="controls">
           <label class="field" data-i18n-title="chat.apiTip" title="这一轮对话调用的接口：两者都走同一个引擎，只是请求/响应的信封不同">
             <span data-i18n="chat.api">接口</span>
@@ -142,7 +143,7 @@
           <label class="switch"><input id="streamToggle" type="checkbox" checked><span data-i18n="chat.stream">流式</span></label>
           <label class="switch" data-i18n-title="chat.toolsTip" title="声明 get_current_time / add_numbers / system_info，模型调用时由页面在本地执行"><input id="toolToggle" type="checkbox"><span data-i18n="chat.tools">示例工具</span></label>
           <div id="systemOneFields" class="systemone-fields" hidden>
-            <label class="field"><span data-i18n="chat.systemQuestion">决策问题</span><input id="systemQuestion" type="text" value="What is shown in the image?"></label>
+            <label class="field"><span data-i18n="chat.systemQuestion">决策问题</span><input id="systemQuestion" type="text" value="What is in the attached media?"></label>
             <label class="field"><span data-i18n="chat.systemOptions">选项（逗号分隔）</span><input id="systemOptions" type="text" value="carrot,corn,other"></label>
           </div>
           <span class="spacer"></span>

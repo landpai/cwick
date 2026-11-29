@@ -1451,3 +1451,31 @@ window (0.01489). The first window has no overlap in either case, so the earlier
 30-step job was 328 s (global 71.8, depth 37.9, flow 199.3, vocoder 14.4);
 the 6 s / 8-step job took 185 s (flow 57.1). Step count is the controllable
 cost/quality knob; caption detail is the dominant quality knob. See §128.
+
+## WeMM-Video-35BA3B full-chain measurements (2026-11-29)
+
+Measured on an **M3 Max, 128 GiB, `--backend metal`**. These are individual
+full-chain requests, including media processing where applicable, not averages
+or kernel-only estimates. Prefill and decode columns are engine timings in
+seconds except where a rate is stated.
+
+| case | input | full request | prefill | decode | result |
+|---|---|---:|---:|---:|---|
+| image Chat | image; prompt 1054 | **54.70 s** | 35.25 s | 12.02 s | `/v1/chat/completions` |
+| image Responses | image | **56.33 s** | 33.01 s | 12.71 s | `/v1/responses` |
+| image System One | image | — | **21.30 tok/s** including media | none | `person` p=0.999733 |
+| audio Messages | audio; prompt 4024 | **198.38 s** | 27.72 s | 14.38 s | `/v1/messages` |
+| video Chat | video; prompt 3276 | **168.85 s** | 29.32 s | 12.36 s | `/v1/chat/completions` |
+| mixed Chat | image+audio+video; 3 attachments / 8270 media tokens | **374.27 s** | 34.43 s | 13.45 s | ordered multimodal turn |
+| grouped decode | short probe, 200 steps | — | — | **17.30 tok/s** | prior 15.33 tok/s; token-identical |
+
+The **80 tok/s prefill and 40 tok/s decode targets remain unmet**. A 256-token
+prefill chunk reached **46.43 tok/s** but was **rejected for correctness** and is
+not the enabled path.
+
+The long-context prefill bottleneck was a serial head-by-head sweep in the
+full-attention layers. Independent query heads now run in parallel while each
+head retains the exact dot-product accumulation order; the accepted path keeps
+the correctness-checked chunk size. Grouped decode likewise preserves the
+single-token output tokens while improving the short 200-step probe from 15.33
+to 17.30 tok/s.

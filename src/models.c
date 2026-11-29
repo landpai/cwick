@@ -85,6 +85,7 @@ bool cwick_model_served_alias(const char *root, char *out, size_t cap) {
         {"MiniMax-Music3", "MiniMax-Music3"},
         {"Sophon-Realtime-32B-Tag", "Sophon-Realtime-32B-Tag"},
         {"Inkling-2-Mini", "Inkling-2-Mini"},
+        {"WeMM-Video-35BA3B", "WeMM-Video-35BA3B"},
         /* The Qwen3.5 hybrid's config.json carries a training-run artifact as
          * its inner model_type ("qwen3_5_text") — that string is the kernel
          * selector, not a name any client should have to guess. Its release
@@ -326,6 +327,7 @@ bool cwick_model_type_supported(const char *mt) {
     if (TYPE_HAS_PREFIX(mt, "minimax_m3")) return true;
     /* Qwen3.5 hybrid: Gated DeltaNet + GQA layers, dense BF16. */
     if (TYPE_HAS_PREFIX(mt, "qwen3_5")) return true;
+    if (strcmp(mt, "wemm_qwen3_5_moe") == 0) return true;
     /* Inkling-2: banked attention residual, a re-run core, NVFP4 experts,
      * plus the vision tower that feeds the three chat endpoints. */
     if (TYPE_HAS_PREFIX(mt, "inkling2")) return true;
@@ -370,16 +372,16 @@ bool cwick_model_root_supported(const char *root, char *why, size_t whycap) {
     json_value *tc = cwick_json_get(j, "text_config");
     if (tc && tc->kind == JSON_OBJECT)
         inner = cwick_json_str(cwick_json_get(tc, "model_type"));
-    /* The loader unwraps `text_config` first and only then falls back to the
-     * outer object; the compatibility answer must use the same precedence or
-     * a nested config would be advertised as supported and then refused. */
-    const char *mt = inner ? inner : outer;
+    /* WeMM is selected by the outer multimodal type; other configs retain the
+     * loader's inner-first precedence. */
+    const char *mt = outer && strcmp(outer, "wemm_qwen3_5_moe") == 0
+                         ? outer : (inner ? inner : outer);
     bool ok = cwick_model_type_supported(mt);
     if (!ok && why && whycap)
         snprintf(why, whycap,
                  "unsupported model_type \"%s\": this build implements the "
-                 "GLM-5.3 / DeepSeek-V4.1 / MiniMax-M3.1 / Qwen3.5 / Inkling-2 "
-                 "kernels and the Sophon-Realtime speech pipeline only",
+                 "GLM-5.3 / DeepSeek-V4.1 / MiniMax-M3.1 / Qwen3.5 / WeMM-Video "
+                 "/ Inkling-2 kernels and the Sophon-Realtime speech pipeline only",
                  mt ? mt : "(missing)");
     cwick_json_free(j);
     return ok;

@@ -959,6 +959,16 @@ static id<MTLBuffer> h3vm_wrap(const void *p, size_t len, NSUInteger *off, int k
     return b;
 }
 
+void h3vm_views_release(void) {
+    for (int i = 0; i < g_spans; i++) {
+        g_span[i].buf = nil;
+        g_span[i].base = NULL;
+        g_span[i].len = 0;
+    }
+    g_spans = 0;
+    [g_keep removeAllObjects];
+}
+
 void h3vm_adopt(const void *base, size_t len) {
     if (!g_dev || g_spans >= H3VM_SPANS || !base || !len) return;
     for (int i = 0; i < g_spans; i++)

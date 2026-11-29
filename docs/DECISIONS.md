@@ -6586,3 +6586,77 @@ three-section caption; a short English summary or any Chinese caption produces
 a quiet or instrumental result. This is a model input-domain limit, not a
 renderer defect, and is the remaining risk when the text model ignores the
 length/shape instruction.
+
+## §129 (2026-11-29) WeMM-Video-35BA3B adaptation and media/API support — accepted
+
+The complete **WeMM-Video-35BA3B** checkpoint is adapted as a resident BF16
+text/image/audio/video model, without pruning or precision reduction. Image,
+audio, video and ordered mixed attachments are decoded, encoded into media
+spans and inserted into the model prompt before language prefill. Chat
+Completions, Responses, Anthropic Messages and System One use the same engine;
+the Web composer supports media upload and model hot switching uses the existing
+single-model slot. Functional validation passed the regression suite plus
+real-weight media/API checks. The measured scope and rates are recorded in
+`docs/PERF.md`.
+
+## §130 (2026-11-29) WeMM prefill attention and grouped decode — accepted; larger chunk rejected
+
+Long-context prefill was dominated by full-attention layers sweeping heads
+serially. Independent query heads now run in parallel, with each head retaining
+the exact dot-product accumulation order. The correctness-checked chunk size
+remains enabled. A **256-token chunk reached 46.43 tok/s but was rejected for
+correctness**.
+
+Grouped decode is accepted: on the same short 200-step probe it measured
+**17.30 tok/s versus 15.33 tok/s**, with token-identical output. Full-chain image,
+audio, video and mixed requests measured 12.02–14.38 tok/s decode. The **80 tok/s
+prefill and 40 tok/s decode targets remain unmet**.
+
+## §131 (2026-11-29) Music3 RVQ depth active-row workspace — fixed and parity verified
+
+The RVQ depth decoder's grouped QKV projection writes compact planes containing
+only the active rows, but its K/V pointers used the residual stream's eight-row
+codebook stride. V was therefore zero for the first six residual codebooks. The
+workspace layout now follows `B*n` active rows for packed QKV and MLP buffers
+while the residual stream keeps its eight-codebook stride;
+`music_depth_layout_selftest` covers both batch sizes and active depths.
+
+Against the released reference computation on the same 491-token prompt:
+
+| stage | before | after fix |
+|---|---|---|
+| depth hidden correlation | −0.020710 | **0.999992** |
+| depth logits correlation | −0.338753 | **0.999995** |
+| maximum hidden / logits absolute error | — | 0.06620 / 0.01765 |
+
+The language-model hidden/logit correlations were 0.999901/0.999954 with
+identical top-10 tokens. The same direct 10 s artifact's end-to-end System One
+score moved from **50.44 to 99.74**, repeated at **99.74** after the fix.
+
+## §132 (2026-11-29) Music3 quality experiments and accepted 10 s artifacts
+
+**Rejected:** lowering flow CFG to 1, greedy autoregressive decoding, AR CFG 1 or
+0.5, added padding, loudness normalization and post-processing. These did not fix
+the depth-decoder defect and are not production remedies. In particular, greedy
+AR scored only 0.366/0.691/0.684 on WeMM System One clean/coherent/pleasant;
+AR CFG 1 scored 0.151/0.123/0.207, and AR CFG 0.5 scored 0.283/0.525/0.276.
+Quality came from the workspace fix and duration-aware input density, not from
+retries or output masking.
+
+**Accepted artifacts**, all using fixed `input/sample.mp3`, seed 20261129,
+10 s and 30 steps:
+
+- direct generation: `output/app5-sample-wemm-10s-r12-depthfix.wav`, System One
+  quality **99.7** on two evaluations (99.74 in the parity run);
+- default full-chain instrumental generation:
+  `output/app5-sample-wemm-10s-r13-depthfix-full.wav`, exactly **10.000 s**,
+  System One quality **99.7**;
+- final H5 instrumental acceptance:
+  `output/app5-sample-wemm-10s-final-acceptance.wav`, **250/250 frames**, one
+  pass, System One score **100**.
+
+**Vocal mode** is retained alongside instrumental mode. The first 10 s vocal H5
+artifact, `output/app5-sample-wemm-10s-vocal-r1.wav`, completed one pass with
+**250/250 frames** and scored **100**. Review still noted mild high-frequency
+aliasing, sibilance and harshness on sustained vowels; the aggregate score does
+not erase those listening caveats.

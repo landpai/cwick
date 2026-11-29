@@ -2,8 +2,8 @@
 # Serve a checkpoint on 0.0.0.0:8001 with the prefix cache on.
 #
 # Usage: ./start.sh [glm-5.3-flash | deepSeek-v4.1-flash-1017 | MiniMax-M3.1-Flash
-#                    | qwen3.5-9b]
-# (bare "glm" / "deepseek" / "minimax" / "qwen" work too; default is
+#                    | qwen3.5-9b | WeMM-Video-35BA3B]
+# (bare "glm" / "deepseek" / "minimax" / "qwen" / "wemm" work too; default is
 # deepSeek-v4.1-flash-1017 — switching models later needs no restart:
 # POST /v1/models/switch.)
 #
@@ -74,11 +74,17 @@ case "$1" in
         # of the expert cache, which is what the token rate actually runs on.
         ROOT=./models/thinkingmachines/Inkling-2-Mini
         CTX=32768 ;;
+    wemm|WeMM-Video-35BA3B)
+        # Full BF16 omni model: 67.4 GiB of weights plus a small GQA/DeltaNet
+        # state. 128K positions leave room for media prompts while staying
+        # below the 80% memory ceiling on the 128 GiB target machine.
+        ROOT=./models/tencent/WeMM-Video-35BA3B
+        CTX=131072 ;;
     ""|ds|deepseek|deepSeek-v4.1-flash-1017)
         ROOT=./models/deepseek-ai/DeepSeek-V4.1-Flash-1017
         CTX=500000 ;;
     *)
-        echo "unknown model '$1' (want glm-5.3-flash, deepSeek-v4.1-flash-1017, MiniMax-M3.1-Flash or qwen3.5-9b)" >&2
+        echo "unknown model '$1' (want glm-5.3-flash, deepSeek-v4.1-flash-1017, MiniMax-M3.1-Flash, qwen3.5-9b or WeMM-Video-35BA3B)" >&2
         exit 2 ;;
 esac
 

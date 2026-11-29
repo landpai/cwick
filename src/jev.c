@@ -31,6 +31,8 @@
 #include "mm_prompt.h"
 #include "q35_prompt.h"
 #include "ik_prompt.h"
+#include "wemm_media.h"
+#include "wemm_prompt.h"
 #include "models.h"
 #include "tools.h"
 #include "util.h"
@@ -119,6 +121,10 @@ typedef struct {
     size_t nq;
     char **images;
     size_t n_images;
+    char **audios;
+    size_t n_audios;
+    char **videos;
+    size_t n_videos;
 } jev_req;
 
 static void jev_q_free(jev_q *q) {
@@ -138,6 +144,8 @@ static void jev_req_free(jev_req *r) {
     for (size_t i = 0; i < r->nq; i++) jev_q_free(&r->q[i]);
     free(r->q);
     ik_prompt_free_images(r->images, r->n_images);
+    ik_prompt_free_images(r->audios, r->n_audios);
+    ik_prompt_free_images(r->videos, r->n_videos);
     memset(r, 0, sizeof(*r));
 }
 
@@ -284,6 +292,33 @@ static int parse_options(json_value *crit, jev_q *q, const char *qname,
     return 0;
 }
 
+static int normalize_media_urls(json_value *root, const char *singular,
+                                const char *plural, char ***out, size_t *n_out,
+                                char *err, size_t cap) {
+    *out = NULL;
+    *n_out = 0;
+    json_value *v = cwick_json_get(root, plural);
+    if (!v) v = cwick_json_get(root, singular);
+    if (!v || v->kind == JSON_NULL) return 0;
+    if (v->kind == JSON_STRING) {
+        *out = jev_calloc(1, sizeof(char *));
+        (*out)[0] = dup_str(v->string);
+        *n_out = 1;
+        return 0;
+    }
+    if (v->kind != JSON_ARRAY)
+        return fail(err, cap, "body.%s must be a string or an array of strings",
+                    plural);
+    *out = jev_calloc(v->count, sizeof(char *));
+    for (size_t i = 0; i < v->count; i++) {
+        json_value *item = cwick_json_array_at(v, i);
+        if (!item || item->kind != JSON_STRING)
+            return fail(err, cap, "body.%s entries must be strings", plural);
+        (*out)[(*n_out)++] = dup_str(item->string);
+    }
+    return 0;
+}
+
 static int parse_request(json_value *root, jev_req *r, char *err, size_t cap) {
     if (!root || root->kind != JSON_OBJECT)
         return invalid(err, cap, "body must be an object");
@@ -321,6 +356,10 @@ static int parse_request(json_value *root, jev_req *r, char *err, size_t cap) {
     if (ik_prompt_normalize_images(root, &r->images, &r->n_images,
                                    &image_err) != CWICK_OK)
         return fail(err, cap, "body.images: %s", cwick_error_message(&image_err));
+    if (normalize_media_urls(root, "audio", "audios", &r->audios,
+                             &r->n_audios, err, cap) != 0) return -1;
+    if (normalize_media_urls(root, "video", "videos", &r->videos,
+                             &r->n_videos, err, cap) != 0) return -1;
 
     /* `state` is the material to judge. The reference takes a string as-is and
      * serializes an object; every other JSON value is serialized the same way,
@@ -456,7 +495,7 @@ static char *render_user(const jev_req *r, const jev_q *q) {
  * instead of being refused by this endpoint for a name it did not choose. */
 typedef enum {
     JEV_FAMILY_GLM = 0, JEV_FAMILY_DS = 1, JEV_FAMILY_MM = 2, JEV_FAMILY_Q35 = 3,
-    JEV_FAMILY_IK = 4
+    JEV_FAMILY_IK = 4, JEV_FAMILY_WEMM = 5
 } jev_family;
 
 static jev_family family_of(const cwick_model_spec *spec) {
@@ -465,6 +504,7 @@ static jev_family family_of(const cwick_model_spec *spec) {
     if (strncasecmp(t, "minimax", 7) == 0) return JEV_FAMILY_MM;
     if (strncasecmp(t, "qwen3_5", 7) == 0) return JEV_FAMILY_Q35;
     if (strncasecmp(t, "inkling2", 8) == 0) return JEV_FAMILY_IK;
+    if (strncasecmp(t, "wemm_qwen3_5_moe", 16) == 0) return JEV_FAMILY_WEMM;
     return JEV_FAMILY_GLM;
 }
 
@@ -474,6 +514,7 @@ const char *jev_family_name(const cwick_model_spec *spec) {
     case JEV_FAMILY_MM: return "minimax";
     case JEV_FAMILY_Q35: return "qwen3_5";
     case JEV_FAMILY_IK: return "inkling2";
+    case JEV_FAMILY_WEMM: return "wemm_qwen3_5_moe";
     default: return "glm";
     }
 }
@@ -505,6 +546,9 @@ void jev_adapter_default(const cwick_model_spec *spec, jev_adapter *out) {
          * after the assistant header, so the answer is the next token. */
         out->prompt = "qwen3.5-chat-closed";
         break;
+    case JEV_FAMILY_WEMM:
+        out->prompt = "wemm-chat-closed";
+        break;
     default:
         /* render_chat(..., answer_at_once=true): `<|assistant|><think></think>`. */
         out->prompt = "glm-chat-closed";
@@ -517,6 +561,8 @@ void jev_adapter_default(const cwick_model_spec *spec, jev_adapter *out) {
  * so a state containing quotes cannot break out of the array. */
 static json_value *messages_json(const char *system, const char *user,
                                  const char *const *images, size_t n_images,
+                                 const char *const *audios, size_t n_audios,
+                                 const char *const *videos, size_t n_videos,
                                  cwick_error *err) {
     char *es = cwick_json_stringify(system);
     char *eu = cwick_json_stringify(user);
@@ -524,7 +570,7 @@ static json_value *messages_json(const char *system, const char *user,
     jb_put(&b, "[{\"role\":\"system\",\"content\":");
     jb_put(&b, es);
     jb_put(&b, "},{\"role\":\"user\",\"content\":");
-    if (!n_images) {
+    if (!n_images && !n_audios && !n_videos) {
         jb_put(&b, eu);
     } else {
         jb_put(&b, "[{\"type\":\"text\",\"text\":");
@@ -533,6 +579,20 @@ static json_value *messages_json(const char *system, const char *user,
         for (size_t i = 0; i < n_images; i++) {
             char *url = cwick_json_stringify(images[i]);
             jb_put(&b, ",{\"type\":\"image_url\",\"image_url\":{\"url\":");
+            jb_put(&b, url);
+            jb_put(&b, "}}");
+            free(url);
+        }
+        for (size_t i = 0; i < n_audios; i++) {
+            char *url = cwick_json_stringify(audios[i]);
+            jb_put(&b, ",{\"type\":\"input_audio\",\"input_audio\":{\"data\":");
+            jb_put(&b, url);
+            jb_put(&b, "}}");
+            free(url);
+        }
+        for (size_t i = 0; i < n_videos; i++) {
+            char *url = cwick_json_stringify(videos[i]);
+            jb_put(&b, ",{\"type\":\"input_video\",\"input_video\":{\"data\":");
             jb_put(&b, url);
             jb_put(&b, "}}");
             free(url);
@@ -551,6 +611,8 @@ static cwick_status encode_prompt(const cwick_tokenizer *tok,
                                   const cwick_model_spec *spec,
                                   const char *system, const char *user,
                                   const char *const *images, size_t n_images,
+                                  const char *const *audios, size_t n_audios,
+                                  const char *const *videos, size_t n_videos,
                                   char ***encoded_images, size_t *n_encoded,
                                   uint32_t **ids, int64_t *n, cwick_error *err) {
     if (encoded_images) *encoded_images = NULL;
@@ -560,7 +622,8 @@ static cwick_status encode_prompt(const cwick_tokenizer *tok,
     case JEV_FAMILY_MM:
     case JEV_FAMILY_Q35:
     case JEV_FAMILY_IK: {
-        json_value *msgs = messages_json(system, user, images, n_images, err);
+        json_value *msgs = messages_json(system, user, images, n_images,
+                                         audios, n_audios, videos, n_videos, err);
         if (!msgs) return CWICK_ERR_PARSE;
         char *text = NULL;
         if (family_of(spec) == JEV_FAMILY_IK) {
@@ -608,6 +671,20 @@ static cwick_status encode_prompt(const cwick_tokenizer *tok,
                 text = mm_prompt_encode(msgs, NULL, &o, NULL, err);
             }
         }
+        cwick_json_free(msgs);
+        if (!text) return CWICK_ERR_PARSE;
+        cwick_status st = cwick_tokenizer_encode(tok, text, ids, n, err);
+        free(text);
+        return st;
+    }
+    case JEV_FAMILY_WEMM: {
+        json_value *msgs = messages_json(system, user, images, n_images,
+                                         audios, n_audios, videos, n_videos, err);
+        if (!msgs) return CWICK_ERR_PARSE;
+        wemm_prompt_opts o;
+        wemm_prompt_opts_default(&o);
+        o.thinking = false;
+        char *text = wemm_prompt_encode(msgs, NULL, &o, NULL, err);
         cwick_json_free(msgs);
         if (!text) return CWICK_ERR_PARSE;
         cwick_status st = cwick_tokenizer_encode(tok, text, ids, n, err);
@@ -840,8 +917,9 @@ int jev_decide(cwick_engine *eng, const cwick_tokenizer *tok,
         return -1;
     }
 
-    if (req.n_images && family_of(spec) != JEV_FAMILY_IK) {
-        fail(err, errcap, "body.images is supported only by the resident Inkling-2-Mini model");
+    if ((req.n_images || req.n_audios || req.n_videos) &&
+        family_of(spec) != JEV_FAMILY_IK && family_of(spec) != JEV_FAMILY_WEMM) {
+        fail(err, errcap, "body media is supported only by Inkling-2-Mini or WeMM-Video-35BA3B");
         jev_req_free(&req);
         return -1;
     }
@@ -872,6 +950,12 @@ int jev_decide(cwick_engine *eng, const cwick_tokenizer *tok,
     char **encoded_images = NULL;
     size_t n_encoded_images = 0;
     uint32_t image_token_id = 0;
+    wemm_media_batch wemm_batch;
+    wemm_media_batch_init(&wemm_batch);
+    char **wemm_texts = jev_calloc(req.nq, sizeof(char *));
+    int64_t **wemm_rt = jev_calloc(req.nq, sizeof(int64_t *));
+    int64_t **wemm_rh = jev_calloc(req.nq, sizeof(int64_t *));
+    int64_t **wemm_rw = jev_calloc(req.nq, sizeof(int64_t *));
     int rc = -1;
 
     /* Two passes. The first encodes every question and finds the longest token
@@ -904,8 +988,29 @@ int jev_decide(cwick_engine *eng, const cwick_tokenizer *tok,
         }
 
         char *user = render_user(&req, q);
-        if (encode_prompt(tok, spec, JEV_SYSTEM, user,
+        if (family_of(spec) == JEV_FAMILY_WEMM) {
+            json_value *msgs = messages_json(JEV_SYSTEM, user,
+                                             (const char *const *)req.images,
+                                             req.n_images,
+                                             (const char *const *)req.audios,
+                                             req.n_audios,
+                                             (const char *const *)req.videos,
+                                             req.n_videos, &e);
+            wemm_prompt_opts wo;
+            wemm_prompt_opts_default(&wo);
+            wo.thinking = false;
+            wemm_texts[qi] = msgs ? wemm_prompt_encode(msgs, NULL, &wo, NULL, &e) : NULL;
+            cwick_json_free(msgs);
+            if (!wemm_texts[qi]) {
+                fail(err, errcap, "question %s: cannot encode the prompt: %s", q->name,
+                     cwick_error_message(&e));
+                free(user);
+                goto done;
+            }
+        } else if (encode_prompt(tok, spec, JEV_SYSTEM, user,
                           (const char *const *)req.images, req.n_images,
+                          (const char *const *)req.audios, req.n_audios,
+                          (const char *const *)req.videos, req.n_videos,
                           qi == 0 ? &encoded_images : NULL,
                           qi == 0 ? &n_encoded_images : NULL,
                           &ids_all[qi], &len_all[qi], &e) != CWICK_OK) {
@@ -926,10 +1031,59 @@ int jev_decide(cwick_engine *eng, const cwick_tokenizer *tok,
         free(user);
     }
 
+    if (family_of(spec) == JEV_FAMILY_WEMM) {
+        if (req.n_images || req.n_audios || req.n_videos) {
+            json_value *msgs = messages_json(JEV_SYSTEM, "",
+                                             (const char *const *)req.images,
+                                             req.n_images,
+                                             (const char *const *)req.audios,
+                                             req.n_audios,
+                                             (const char *const *)req.videos,
+                                             req.n_videos, &e);
+            if (!msgs || wemm_media_batch_parse(msgs, &wemm_batch, &e) != 0) {
+                cwick_json_free(msgs);
+                fail(err, errcap, "cannot parse WeMM media: %s", cwick_error_message(&e));
+                goto done;
+            }
+            cwick_json_free(msgs);
+            struct timeval media_t0;
+            gettimeofday(&media_t0, NULL);
+            if (cwick_engine_wemm_process_media(eng, tok, &wemm_batch, &e) != CWICK_OK) {
+                fail(err, errcap, "cannot prepare WeMM media: %s", cwick_error_message(&e));
+                goto done;
+            }
+            struct timeval media_t1;
+            gettimeofday(&media_t1, NULL);
+            double media_ms = (double)(media_t1.tv_sec - media_t0.tv_sec) * 1000.0 +
+                              (double)(media_t1.tv_usec - media_t0.tv_usec) / 1000.0;
+            CWICK_INFO("systemone", "WeMM media: %d attachment(s), %lld tokens, %.0f ms",
+                       wemm_batch.count, (long long)wemm_batch.token_count, media_ms);
+        }
+        for (size_t qi = 0; qi < req.nq; qi++) {
+            int32_t *expanded = NULL;
+            size_t expanded_len = 0;
+            if (wemm_expand_tokens(tok, wemm_texts[qi], &wemm_batch, &expanded,
+                                   &wemm_rt[qi], &wemm_rh[qi], &wemm_rw[qi],
+                                   &expanded_len, &e) != 0) {
+                free(expanded);
+                fail(err, errcap, "question %s: %s", req.q[qi].name,
+                     cwick_error_message(&e));
+                goto done;
+            }
+            ids_all[qi] = cwick_xmalloc((expanded_len ? expanded_len : 1) * sizeof(uint32_t));
+            for (size_t i = 0; i < expanded_len; i++)
+                ids_all[qi][i] = (uint32_t)expanded[i];
+            len_all[qi] = (int64_t)expanded_len;
+            free(expanded);
+            CWICK_INFO("systemone", "question %zu/%zu (%s): prompt encoded %lld tokens",
+                       qi + 1, req.nq, req.q[qi].name, (long long)expanded_len);
+        }
+    }
+
     /* Inkling images are encoded once into a reusable vision batch. Every
      * question's prompt still gets its own full prefill, but the tower and image
      * decode do not run again for questions sharing the same input images. */
-    if (req.n_images) {
+    if (req.n_images && family_of(spec) != JEV_FAMILY_WEMM) {
         if (n_encoded_images != req.n_images) {
             fail(err, errcap, "decision encoder returned %zu images for %zu inputs",
                  n_encoded_images, req.n_images);
@@ -1000,7 +1154,7 @@ int jev_decide(cwick_engine *eng, const cwick_tokenizer *tok,
      * CWICK_JEV_REUSE_ALL=1 measures a backend that has been made resumable;
      * CWICK_JEV_NO_PREFIX_REUSE=1 forces the old path. */
     if ((family_of(spec) != JEV_FAMILY_MM && !getenv("CWICK_JEV_REUSE_ALL")) ||
-        req.n_images)
+        req.n_images || req.n_audios || req.n_videos)
         prefix = 0;
     if (getenv("CWICK_JEV_NO_PREFIX_REUSE")) prefix = 0;
 
@@ -1022,11 +1176,23 @@ int jev_decide(cwick_engine *eng, const cwick_tokenizer *tok,
                        qi + 1, req.nq, q->name, (long long)slice);
 
         cwick_error_clear(&e);
-        cwick_status pst = image_batch.n_images
-            ? cwick_engine_prefill_logits_with_images(eng, ids_all[qi], slice,
-                                                       &image_batch, logits, &e)
-            : cwick_engine_prefill_logits_at(eng, ids_all[qi] + from, slice, from,
-                                             logits, &e);
+        cwick_status pst;
+        if (family_of(spec) == JEV_FAMILY_WEMM) {
+            cwick_engine_reset(eng, &e);
+            pst = wemm_batch.count
+                ? cwick_engine_prefill_logits_wemm(
+                      eng, ids_all[qi] + from, slice,
+                      wemm_rt[qi] + from, wemm_rh[qi] + from, wemm_rw[qi] + from,
+                      &wemm_batch, logits, &e)
+                : cwick_engine_prefill_logits_at(eng, ids_all[qi] + from, slice,
+                                                 from, logits, &e);
+        } else {
+            pst = image_batch.n_images
+                ? cwick_engine_prefill_logits_with_images(eng, ids_all[qi], slice,
+                                                           &image_batch, logits, &e)
+                : cwick_engine_prefill_logits_at(eng, ids_all[qi] + from, slice,
+                                                 from, logits, &e);
+        }
         if (pst != CWICK_OK) {
             fail(err, errcap, "question %s: prefill failed: %s", q->name,
                  cwick_error_message(&e));
@@ -1130,6 +1296,17 @@ done:
     for (size_t di = 0; di < req.nq; di++) free(ids_all[di]);
     free(ids_all);
     free(len_all);
+    for (size_t di = 0; di < req.nq; di++) {
+        free(wemm_texts[di]);
+        free(wemm_rt[di]);
+        free(wemm_rh[di]);
+        free(wemm_rw[di]);
+    }
+    free(wemm_texts);
+    free(wemm_rt);
+    free(wemm_rh);
+    free(wemm_rw);
+    wemm_media_batch_free(&wemm_batch);
     ik_prompt_free_images(encoded_images, n_encoded_images);
     cwick_image_batch_free(&image_batch);
     {

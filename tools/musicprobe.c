@@ -41,6 +41,52 @@ static unsigned char *read_file(const char *path, size_t *len) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 6 && strcmp(argv[1], "--lm") == 0) {
+        cwick_error err;
+        cwick_error_clear(&err);
+        music_model *m = music_model_open(argv[2], &err);
+        if (!m) return 1;
+        size_t len = 0;
+        unsigned char *raw = read_file(argv[3], &len);
+        int64_t n = len / sizeof(uint32_t);
+        float *hidden = NULL, *logits = NULL;
+        int rows = 0;
+        bool ok = raw && len % sizeof(uint32_t) == 0 &&
+                  music_lm_probe(m, (const uint32_t *)raw, n, &hidden, &logits, &rows);
+        if (ok) {
+            FILE *h = fopen(argv[4], "wb");
+            FILE *l = fopen(argv[5], "wb");
+            ok = h && l && fwrite(hidden, sizeof(float), 4096, h) == 4096 &&
+                 fwrite(logits, sizeof(float), (size_t)rows, l) == (size_t)rows;
+            if (h) fclose(h);
+            if (l) fclose(l);
+            printf("ok tokens=%lld rows=%d\n", (long long)n, rows);
+        }
+        free(raw); free(hidden); free(logits); music_model_close(m);
+        return ok ? 0 : 1;
+    }
+    if (argc == 7 && strcmp(argv[1], "--depth") == 0) {
+        cwick_error err;
+        cwick_error_clear(&err);
+        music_model *m = music_model_open(argv[2], &err);
+        if (!m) return 1;
+        size_t len = 0;
+        unsigned char *raw = read_file(argv[3], &len);
+        float *hidden = NULL, *logits = NULL;
+        bool ok = raw && len == 4096 * sizeof(float) &&
+                  music_depth_probe(m, (const float *)raw, (uint32_t)strtoul(argv[4], NULL, 10),
+                                    &hidden, &logits);
+        if (ok) {
+            FILE *h = fopen(argv[5], "wb");
+            FILE *l = fopen(argv[6], "wb");
+            ok = h && l && fwrite(hidden, sizeof(float), 4096, h) == 4096 &&
+                 fwrite(logits, sizeof(float), 1024, l) == 1024;
+            if (h) fclose(h);
+            if (l) fclose(l);
+        }
+        free(raw); free(hidden); free(logits); music_model_close(m);
+        return ok ? 0 : 1;
+    }
     if (argc == 5 && strcmp(argv[1], "--condition") == 0) {
         cwick_error err;
         cwick_error_clear(&err);
@@ -163,8 +209,10 @@ int main(int argc, char **argv) {
         req.steps = atoi(argv[4]);
         req.seed = strtoull(argv[5], NULL, 10);
         req.cfg_scale = probe_cfg ? (float)atof(probe_cfg) : 1.5f;
+        req.ar_cfg = 1.5f;
         req.temperature = 1.0f;
         req.top_k = 50;
+        req.ar_top_k = 50;
         req.audio_weight = 0.85f;
         req.progress = probe_progress;
         unsigned char *wav = NULL;

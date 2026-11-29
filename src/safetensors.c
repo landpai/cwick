@@ -65,6 +65,7 @@ static cwick_st_dtype dtype_from_string(const char *s) {
     if (strcmp(s, "U8") == 0) return CWICK_ST_U8;
     if (strcmp(s, "I8") == 0) return CWICK_ST_I8;
     if (strcmp(s, "F8_E8M0") == 0) return CWICK_ST_F8_E8M0;
+    if (strcmp(s, "I64") == 0) return CWICK_ST_I64;
     return (cwick_st_dtype)-1;
 }
 
@@ -76,6 +77,7 @@ static size_t dtype_elem_size(cwick_st_dtype d) {
     case CWICK_ST_I8:
     case CWICK_ST_F8_E8M0: return 1;
     case CWICK_ST_F32: return 4;
+    case CWICK_ST_I64: return 8;
     }
     return 0;
 }

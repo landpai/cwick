@@ -781,7 +781,8 @@ static void music_conv_free(music_conv *c) {
 
 void music_model_close(music_model *m) {
     if (!m) return;
-    if (m->gpu_adopted) h3v_gpu_shutdown();
+    /* The Metal device and queue are process-wide; hot swaps release only views. */
+    if (m->gpu_adopted) h3v_gpu_views_release();
     if (m->dav) {
         for (int i = 0; i < m->dav_locked_count; i++) {
             if (!m->dav_locked || !m->dav_locked[i]) continue;
@@ -1729,30 +1730,93 @@ static bool music_lm_forward(const music_model *m, music_lm_cache *cache,
     return true;
 }
 
+bool music_lm_probe(music_model *m, const uint32_t *ids, int64_t n,
+                    float **hidden, float **logits, int *logit_rows) {
+    if (hidden) *hidden = NULL;
+    if (logits) *logits = NULL;
+    if (logit_rows) *logit_rows = 0;
+    if (!m || !ids || !hidden || !logits || !logit_rows || n <= 0 || n > MUSIC_MAX_PROMPT_TOKENS)
+        return false;
+    const int D = MUSIC_LM_HIDDEN;
+    const int rows = MUSIC_AUDIO_HEAD_ROWS;
+    music_lm_cache cache;
+    if (!music_lm_cache_init(&cache, n + 1)) return false;
+    int64_t work_n = (int64_t)MUSIC_LM_PREFILL *
+        (7 * D + 2 * MUSIC_LM_KV_HEADS * MUSIC_LM_HEAD_DIM + 2 * MUSIC_LM_INTER);
+    float *work = music_f32(work_n);
+    float *result = music_f32((int64_t)MUSIC_LM_PREFILL * D);
+    float *scores = music_f32((int64_t)MUSIC_LM_PREFILL * (n + 1));
+    float *last = music_f32(D);
+    float *out_logits = music_f32(rows);
+    bool ok = work && result && scores && last && out_logits;
+    if (ok) {
+        pthread_mutex_lock(&m->lock);
+        for (int64_t p0 = 0; p0 < n && ok; p0 += MUSIC_LM_PREFILL) {
+            int count = (int)(n - p0 < MUSIC_LM_PREFILL ? n - p0 : MUSIC_LM_PREFILL);
+            float *emb = music_embed_rows(&m->lm.embed, ids + p0, count, D);
+            cwick_error err;
+            cwick_error_clear(&err);
+            ok = emb && music_lm_forward(m, &cache, emb, 1, count, (int)p0,
+                                         result, work, scores, &err);
+            free(emb);
+            if (ok) memcpy(last, result + (int64_t)(count - 1) * D, (size_t)D * sizeof(float));
+        }
+        if (ok) {
+            music_mat head = m->lm.head;
+            head.rows = rows;
+            head.p = (const uint16_t *)m->lm.head.p + (int64_t)MUSIC_AUDIO_END * D;
+            music_linear_bf16_batch(&head, last, out_logits, 1, D, rows, 1);
+        }
+        pthread_mutex_unlock(&m->lock);
+    }
+    music_lm_cache_free(&cache);
+    free(work); free(result); free(scores);
+    if (!ok) { free(last); free(out_logits); return false; }
+    *hidden = last;
+    *logits = out_logits;
+    *logit_rows = rows;
+    return true;
+}
+
 /* ------------------------------------------------------------------ */
 /* RVQ depth decoder and autoregressive frames                         */
 /* ------------------------------------------------------------------ */
+
+typedef struct {
+    float *x, *norm, *q, *k, *v, *att, *gate, *up, *tmp;
+} music_depth_work;
+
+static void music_depth_layout(float *work, int B, int n, music_depth_work *w) {
+    const int D = MUSIC_LM_HIDDEN;
+    const int64_t rows = B * n;
+    /* The residual stream keeps its eight-codebook stride; packed QKV and MLP
+     * workspaces contain only the active rows, so their pointers must use B*n. */
+    w->x = work;
+    w->norm = w->x + B * 8 * D;
+    w->q = w->norm + rows * D;
+    w->k = w->q + rows * D;
+    w->v = w->k + rows * D;
+    w->att = w->v + rows * D;
+    w->gate = w->att + rows * D;
+    w->up = w->gate + rows * MUSIC_DEPTH_INTER;
+    w->tmp = w->up + rows * MUSIC_DEPTH_INTER;
+}
 
 static bool music_depth_forward(const music_model *m, const float *sequence,
                                 int B, int n, float *last, float *work,
                                 float *scores) {
     const int D = MUSIC_LM_HIDDEN, H = MUSIC_DEPTH_HEADS, HD = D / H;
-    float *x = work;
-    float *norm = x + B * 8 * D;
-    float *q = norm + B * 8 * D;
-    float *k = q + B * 8 * D;
-    float *v = k + B * 8 * D;
-    float *att = v + B * 8 * D;
-    float *gate = att + B * 8 * D;
-    float *up = gate + B * 8 * MUSIC_DEPTH_INTER;
-    float *tmp = up + B * 8 * MUSIC_DEPTH_INTER;
+    const int64_t rows = B * n;
+    music_depth_work w;
+    music_depth_layout(work, B, n, &w);
+    float *x = w.x, *norm = w.norm, *q = w.q, *k = w.k, *v = w.v;
+    float *att = w.att, *gate = w.gate, *up = w.up, *tmp = w.tmp;
     const uint16_t *pos = (const uint16_t *)m->depth.pos_embedding.p;
     for (int b = 0; b < B; b++)
         for (int t = 0; t < n; t++)
             for (int j = 0; j < D; j++)
                 x[(b * 8 + t) * D + j] = sequence[(b * 8 + t) * D + j] +
                                           cwick_bf16_fast(pos[t * D + j]);
-    int64_t rows = B * n;
     for (int l = 0; l < MUSIC_DEPTH_LAYERS; l++) {
         const music_depth_layer *a = &m->depth.layer[l];
         for (int b = 0; b < B; b++)
@@ -1793,6 +1857,44 @@ static bool music_depth_forward(const music_model *m, const float *sequence,
         cwick_rms_norm(last + b * D, src, D, m->depth.norm_weight, 1e-6f);
     }
     return true;
+}
+
+bool music_depth_probe(music_model *m, const float *hidden, uint32_t semantic,
+                       float **out_hidden, float **logits) {
+    if (out_hidden) *out_hidden = NULL;
+    if (logits) *logits = NULL;
+    if (!m || !hidden || !out_hidden || !logits || semantic >= MUSIC_SEMANTIC_VOCAB)
+        return false;
+    const int D = MUSIC_LM_HIDDEN;
+    float *sequence = music_f32(8 * D);
+    float *projected = music_f32(2 * D);
+    float *work = music_f32(8LL * (7 * D + 2 * MUSIC_DEPTH_INTER));
+    float *scores = music_f32(64);
+    float *last = music_f32(D);
+    float *out_logits = music_f32(MUSIC_DEPTH_VOCAB);
+    if (!sequence || !projected || !work || !scores || !last || !out_logits) goto fail;
+    music_linear_bf16_batch(&m->depth.projection, hidden, sequence, 1, D, D, 1);
+    uint32_t id = semantic + MUSIC_AUDIO_OFFSET;
+    uint32_t ids[2] = {id, id};
+    float *embed = music_embed_rows(&m->lm.embed, ids, 2, D);
+    if (!embed) goto fail;
+    music_linear_bf16_batch(&m->depth.projection, embed, projected, 2, D, D, 1);
+    free(embed);
+    memcpy(sequence + D, projected, (size_t)D * sizeof(float));
+    pthread_mutex_lock(&m->lock);
+    bool ok = music_depth_forward(m, sequence, 1, 2, last, work, scores);
+    if (ok) music_linear_bf16_batch(&m->depth.audio_heads[0], last,
+                                    out_logits, 1, D, MUSIC_DEPTH_VOCAB, 1);
+    pthread_mutex_unlock(&m->lock);
+    if (!ok) goto fail;
+    free(sequence); free(projected); free(work); free(scores);
+    *out_hidden = last;
+    *logits = out_logits;
+    return true;
+fail:
+    free(sequence); free(projected); free(work); free(scores);
+    free(last); free(out_logits);
+    return false;
 }
 
 static float *music_embed_pair(const music_mat *table, uint32_t id) {
@@ -1918,7 +2020,7 @@ static bool music_semantic_generate(const music_model *m, const music_request *r
         }
         uint32_t picked = music_cfg_pick(&global_sampler, logits,
                                          logits + head_rows, head_rows,
-                                         MUSIC_AR_CFG, MUSIC_AR_TOPK, guided);
+                                         req->ar_cfg, req->ar_top_k, guided);
         uint32_t sampled;
         if (full_head) sampled = picked;
         else if (picked == 0) sampled = MUSIC_AUDIO_END;
@@ -1971,7 +2073,7 @@ static bool music_semantic_generate(const music_model *m, const music_request *r
                                     depth_logits, 2, D, MUSIC_DEPTH_VOCAB, 1);
             uint32_t code = music_cfg_pick(&depth_sampler, depth_logits,
                                             depth_logits + MUSIC_DEPTH_VOCAB,
-                                            MUSIC_DEPTH_VOCAB, MUSIC_AR_CFG, 0,
+                                            MUSIC_DEPTH_VOCAB, req->ar_cfg, 0,
                                             depth_guided);
             codes[g + 1] = code;
             if (g + 1 < MUSIC_DEPTH_CODEBOOKS) {
@@ -2136,6 +2238,30 @@ bool music_audio_head_selftest(void) {
             if (fabsf(full[b * ROWS + FIRST + r] - compact[b * (ROWS - FIRST) + r]) > 1e-5f)
                 same = false;
     return same;
+}
+
+bool music_depth_layout_selftest(void) {
+    const int D = MUSIC_LM_HIDDEN;
+    const int64_t count = 2LL * 8 * (7 * D + 2 * MUSIC_DEPTH_INTER);
+    float *work = music_f32(count);
+    if (!work) return false;
+    bool ok = true;
+    for (int B = 1; B <= 2 && ok; B++) {
+        for (int n = 2; n <= 8 && ok; n++) {
+            music_depth_work w;
+            music_depth_layout(work, B, n, &w);
+            int64_t rows = B * n;
+            ok = w.norm == w.x + B * 8 * D &&
+                 w.q == w.norm + rows * D && w.k == w.q + rows * D &&
+                 w.v == w.k + rows * D && w.att == w.v + rows * D &&
+                 w.gate == w.att + rows * D &&
+                 w.up == w.gate + rows * MUSIC_DEPTH_INTER &&
+                 w.tmp == w.up + rows * MUSIC_DEPTH_INTER &&
+                 w.tmp + rows * D <= work + count;
+        }
+    }
+    free(work);
+    return ok;
 }
 
 bool music_qkv_group_selftest(void) {
@@ -3106,8 +3232,10 @@ bool music_generate(music_model *m, const music_request *req,
     }
     if (req->seconds < MUSIC_MIN_SECONDS || req->seconds > MUSIC_MAX_SECONDS ||
         req->steps < 1 || req->steps > 100 || !isfinite(req->cfg_scale) ||
-        req->cfg_scale <= 0.0f || !isfinite(req->temperature) || req->temperature < 0.0f ||
-        req->top_k < 0 || req->top_k > MUSIC_LM_VOCAB) {
+        req->cfg_scale <= 0.0f || !isfinite(req->ar_cfg) || req->ar_cfg <= 0.0f ||
+        !isfinite(req->temperature) || req->temperature < 0.0f ||
+        req->top_k < 0 || req->top_k > MUSIC_LM_VOCAB ||
+        req->ar_top_k < 0 || req->ar_top_k > MUSIC_AR_TOPK) {
         cwick_error_set(err, CWICK_ERR_ARGUMENT, "invalid music duration, steps, CFG, or sampler");
         return false;
     }

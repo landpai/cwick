@@ -5007,3 +5007,62 @@ Caption（Global Metadata / Vocal Details / Arrangement，且明确主唱）才�
 对 H5 流程的后果：文本模型必须产出完整的英文三段式描述；简短英文摘要或任何中文描述
 都会得到安静或纯器乐的结果。这是模型输入域限制，不是渲染缺陷，也是文本模型不遵守
 长度/结构指令时现存的风险。
+
+## §129（2026-11-29）WeMM-Video-35BA3B 适配与媒体/API 支持——接受
+
+完整 **WeMM-Video-35BA3B** checkpoint 已适配为常驻 BF16 文本/图像/音频/视频模型，
+不剪枝、不降精度。图像、音频、视频以及有序混合附件先解码并编码为媒体 span，
+再在语言 prefill 前插入模型提示。Chat Completions、Responses、Anthropic Messages
+与 System One 共用同一引擎；Web 编辑器支持媒体上传，模型热切换沿用既有单模型槽位。
+功能验证通过回归套件及真实权重的媒体/API 检查。实测范围与速率记录在
+`docs/PERF.md`。
+
+## §130（2026-11-29）WeMM prefill attention 与分组 decode——接受；更大分块被否决
+
+长上下文 prefill 曾主要受 full-attention 层逐个头串行扫描限制。现在独立的 query
+head 并行执行，每个 head 保持完全相同的点积累加顺序。当前启用的是通过正确性检查的
+分块尺寸。**256-token 分块达到 46.43 tok/s，但因正确性被否决。**
+
+分组 decode 被接受：同一短探针的 200 步测得 **17.30 tok/s，此前为 15.33 tok/s**，
+输出 token 逐位相同。图像、音频、视频与混合请求的全链路 decode 为 12.02–14.38
+tok/s。**prefill 80 tok/s、decode 40 tok/s 的目标仍未达成。**
+
+## §131（2026-11-29）Music3 RVQ 深度解码器 active-row 工作区——修复并对拍通过
+
+RVQ 深度解码器的 grouped QKV 投影写出仅含 active row 的紧凑平面，但 K/V 指针仍按
+残差流的八行 codebook 跨步寻址，因此前六个残差 codebook 的 V 都是零。现在打包 QKV
+与 MLP 工作区按 `B*n` 个 active row 布局，残差流仍保持八 codebook 跨距；
+`music_depth_layout_selftest` 覆盖两种 batch 尺寸与各个 active depth。
+
+在同一 491-token 提示上与发布参考计算对拍：
+
+| 阶段 | 修复前 | 修复后 |
+|---|---|---|
+| 深度 hidden 相关系数 | −0.020710 | **0.999992** |
+| 深度 logits 相关系数 | −0.338753 | **0.999995** |
+| hidden / logits 最大绝对差 | — | 0.06620 / 0.01765 |
+
+语言模型 hidden/logit 相关系数为 0.999901/0.999954，top-10 token 完全一致。
+同一份直接生成的 10 秒产物，端到端 System One 分数从 **50.44 升至 99.74**，
+修复后复测仍为 **99.74**。
+
+## §132（2026-11-29）Music3 质量实验与接受的 10 秒产物
+
+**否决：** 将 flow CFG 降至 1、贪心自回归解码、AR CFG 1 或 0.5、额外 padding、
+响度归一化与后处理。它们没有修复深度解码器缺陷，不是生产修复手段。具体而言，
+贪心 AR 的 WeMM System One clean/coherent/pleasant 仅为 0.366/0.691/0.684；
+AR CFG 1 为 0.151/0.123/0.207，AR CFG 0.5 为 0.283/0.525/0.276。质量来自工作区
+修复与按时长调整的输入密度，不是重试或输出遮掩。
+
+**接受的产物**均使用固定 `input/sample.mp3`、种子 20261129、10 秒、30 步：
+
+- 直接生成：`output/app5-sample-wemm-10s-r12-depthfix.wav`，System One 质量分
+  **99.7**，两次评估一致（对拍运行为 99.74）；
+- 默认全链路器乐生成：`output/app5-sample-wemm-10s-r13-depthfix-full.wav`，
+  时长精确为 **10.000 秒**，System One 质量分 **99.7**；
+- 最终 H5 器乐验收：`output/app5-sample-wemm-10s-final-acceptance.wav`，
+  **250/250 帧**、一次通过、System One 分数 **100**。
+
+**人声模式**与器乐模式并存。首份 10 秒人声 H5 产物
+`output/app5-sample-wemm-10s-vocal-r1.wav` 一次完成 **250/250 帧**，得分 **100**。
+详细听审仍指出轻微高频混叠、齿音及长元音上的尖锐感；汇总分数不能消除这些试听保留意见。

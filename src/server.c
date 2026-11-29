@@ -29,6 +29,8 @@
 #include "mm_prompt.h"
 #include "q35_prompt.h"
 #include "ik_prompt.h"
+#include "wemm_media.h"
+#include "wemm_prompt.h"
 #include "json.h"
 #include "sample.h"
 #include "tools.h"
@@ -186,8 +188,10 @@ typedef struct {
     uint64_t seed;
     int steps;
     float cfg_scale;
+    float ar_cfg;
     float temperature;
     int top_k;
+    int ar_top_k;
     float audio_weight;
     bool instrumental;
     bool custom_mode;
@@ -763,6 +767,11 @@ typedef struct {
      * checkpoint's generation_config.json values, see apply_sampling). */
     cwick_sampler_cfg smp;
     bool has_temperature, has_top_p, has_top_k, has_presence, has_frequency;
+    wemm_media_batch wemm_media;
+    double wemm_media_ms;
+    int64_t *wemm_rope_t;
+    int64_t *wemm_rope_h;
+    int64_t *wemm_rope_w;
 } gen_request;
 
 static void free_request(gen_request *gr) {
@@ -780,6 +789,11 @@ static void free_request(gen_request *gr) {
     gr->tools_json = NULL;
     free(gr->resp_tail);
     gr->resp_tail = NULL;
+    wemm_media_batch_free(&gr->wemm_media);
+    free(gr->wemm_rope_t);
+    free(gr->wemm_rope_h);
+    free(gr->wemm_rope_w);
+    gr->wemm_rope_t = gr->wemm_rope_h = gr->wemm_rope_w = NULL;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1036,6 +1050,20 @@ static void srv_probe_decision_adapter(server_ctx *srv) {
                a.first_missing < 0
                    ? "every option is one token"
                    : a.space_lead ? "space-led letters" : "bare letters");
+}
+
+static bool model_id_uses_ik(const char *id) {
+    return id && strncasecmp(id, "inkling2", 8) == 0;
+}
+
+static bool model_id_uses_wemm(const char *id) {
+    if (!id) return false;
+    return strncasecmp(id, "wemm_qwen3_5_moe", 16) == 0 ||
+           strncasecmp(id, "WeMM-Video-35BA3B", 18) == 0;
+}
+
+static bool model_id_supports_media(const char *id) {
+    return model_id_uses_ik(id) || model_id_uses_wemm(id);
 }
 
 static int validate_body(json_value *root, gen_request *gr, char *errbuf,
@@ -1303,6 +1331,35 @@ static int validate_body(json_value *root, gen_request *gr, char *errbuf,
                 snprintf(errbuf, errcap, "content must be a string or an array of parts");
                 return 400;
             }
+            if (mc && mc->kind == JSON_ARRAY) {
+                bool media_ok = model_id_supports_media(model_id) ||
+                    model_id_supports_media(cur ? cur->id : NULL);
+                for (size_t p = 0; p < mc->count; p++) {
+                    json_value *part = cwick_json_array_at(mc, p);
+                    const char *type = part ? cwick_json_str(cwick_json_get(part, "type")) : NULL;
+                    if (!type) continue;
+                    bool image = strcmp(type, "image") == 0 ||
+                                 strcmp(type, "image_url") == 0 ||
+                                 strcmp(type, "input_image") == 0;
+                    bool audio = strcmp(type, "audio") == 0 ||
+                                 strcmp(type, "audio_url") == 0 ||
+                                 strcmp(type, "input_audio") == 0;
+                    bool video = strcmp(type, "video") == 0 ||
+                                 strcmp(type, "video_url") == 0 ||
+                                 strcmp(type, "input_video") == 0;
+                    if (!image && !audio && !video) continue;
+                    bool wemm = model_id_uses_wemm(model_id) ||
+                                model_id_uses_wemm(cur ? cur->id : NULL);
+                    if (!media_ok || ((audio || video) && !wemm) ||
+                        (strcmp(mr->string, "system") == 0 ||
+                         strcmp(mr->string, "developer") == 0)) {
+                        snprintf(errbuf, errcap,
+                                 "%s content is not supported by the resident model",
+                                 type);
+                        return 400;
+                    }
+                }
+            }
             const char *content = (mc && mc->kind == JSON_STRING) ? mc->string : "";
             /* the tool_calls of an assistant turn are re-emitted in the
              * checkpoint's <tool_call> form so the model sees its own calls */
@@ -1529,13 +1586,6 @@ static resp_turn *resp_turn_last(resp_turns *t) {
     return t->n ? &t->v[t->n - 1] : NULL;
 }
 
-/* Only the Inkling renderer has a vision tower. Every other checkpoint must
- * keep refusing image parts instead of silently dropping them: a missing
- * attachment is a wrong prompt, not a smaller one. */
-static bool model_id_uses_ik(const char *id) {
-    return id && strncasecmp(id, "inkling2", 8) == 0;
-}
-
 /* A Responses content field is either a string or an array of typed parts. */
 static bool resp_text_of(json_value *v, srv_buf *out, char *err, size_t cap,
                          bool allow_images) {
@@ -1560,8 +1610,16 @@ static bool resp_text_of(json_value *v, srv_buf *out, char *err, size_t cap,
             }
             continue;   /* the raw part stays in parts_json for the vision tower */
         }
-        if (t && (strcmp(t, "input_file") == 0 || strcmp(t, "file") == 0 ||
-                  strcmp(t, "input_audio") == 0)) {
+        if (t && (strcmp(t, "input_audio") == 0 ||
+                  strcmp(t, "input_video") == 0 ||
+                  strcmp(t, "audio") == 0 || strcmp(t, "video") == 0)) {
+            if (!allow_images) {
+                snprintf(err, cap, "%s content is not supported (text-only server)", t);
+                return false;
+            }
+            continue;
+        }
+        if (t && (strcmp(t, "input_file") == 0 || strcmp(t, "file") == 0)) {
             snprintf(err, cap, "%s content is not supported", t);
             return false;
         }
@@ -1822,8 +1880,8 @@ static bool resp_tool_choice(json_value *tc, char *out, size_t cap,
 static int responses_parse(json_value *root, gen_request *gr,
                            const char *model_id, const cwick_model_entry *cur,
                            char *errbuf, size_t errcap) {
-    const bool allow_images = model_id_uses_ik(model_id) ||
-        model_id_uses_ik(cur ? cur->id : NULL);
+    const bool allow_images = model_id_supports_media(model_id) ||
+        model_id_supports_media(cur ? cur->id : NULL);
     static const char *allowed[] = {
         "model", "input", "instructions", "tools", "tool_choice",
         "max_output_tokens", "max_tokens", "temperature", "top_p", "stream",
@@ -2173,6 +2231,7 @@ static bool anth_blocks_text(json_value *v, srv_buf *out, char *err,
         json_value *ty = cwick_json_get(b, "type");
         const char *t = (ty && ty->kind == JSON_STRING) ? ty->string : "text";
         if (!strcmp(t, "image") && allow_images) continue;
+        if ((!strcmp(t, "audio") || !strcmp(t, "video")) && allow_images) continue;
         if (!strcmp(t, "image") || !strcmp(t, "document") ||
             !strcmp(t, "audio") || !strcmp(t, "video")) {
             snprintf(err, cap, "%s blocks are not supported (text-only server)", t);
@@ -2358,9 +2417,10 @@ static bool anth_add_message(json_value *m, srv_buf *msgs, size_t *n,
             free(out.p);
             continue;
         }
-        if (!strcmp(t, "image") && is_user) {
+        if ((!strcmp(t, "image") || !strcmp(t, "audio") || !strcmp(t, "video")) &&
+            is_user) {
             if (!allow_images) {
-                snprintf(err, cap, "image blocks are not supported (text-only server)");
+                snprintf(err, cap, "%s blocks are not supported (text-only server)", t);
                 ok = false;
                 break;
             }
@@ -2522,8 +2582,8 @@ static const char *anth_think_level(json_value *thinking, char *err, size_t cap,
 static int anthropic_parse(json_value *root, gen_request *gr,
                            const char *model_id, const cwick_model_entry *cur,
                            char *errbuf, size_t errcap) {
-    const bool allow_images = model_id_uses_ik(model_id) ||
-        model_id_uses_ik(cur ? cur->id : NULL);
+    const bool allow_images = model_id_supports_media(model_id) ||
+        model_id_supports_media(cur ? cur->id : NULL);
     static const char *allowed[] = {
         "model", "messages", "system", "max_tokens", "temperature", "top_p",
         "top_k", "stop_sequences", "stream", "tools", "tool_choice",
@@ -4999,6 +5059,103 @@ static bool model_uses_ik_template(const cwick_engine *eng) {
     return spec && model_id_uses_ik(spec->model_type);
 }
 
+static bool model_uses_wemm_template(const cwick_engine *eng) {
+    const cwick_model_spec *spec = eng ? cwick_engine_spec(eng) : NULL;
+    return spec && model_id_uses_wemm(spec->model_type);
+}
+
+static cwick_status wemm_chat_encode(cwick_engine *eng,
+                                     const cwick_tokenizer *tok,
+                                     const char *messages_json,
+                                     const char *tools_json,
+                                     const char *effort_level,
+                                     gen_request *gr, uint32_t **ids,
+                                     int64_t *n_out, cwick_error *err) {
+    cwick_error pe;
+    cwick_error_clear(&pe);
+    json_value *msgs = cwick_json_parse(messages_json, strlen(messages_json), &pe);
+    if (!msgs) {
+        cwick_error_set(err, CWICK_ERR_PARSE, "messages: %s", cwick_error_message(&pe));
+        return CWICK_ERR_PARSE;
+    }
+    json_value *tools = NULL;
+    if (tools_json) {
+        tools = cwick_json_parse(tools_json, strlen(tools_json), &pe);
+        if (!tools) {
+            cwick_json_free(msgs);
+            cwick_error_set(err, CWICK_ERR_PARSE, "tools: %s", cwick_error_message(&pe));
+            return CWICK_ERR_PARSE;
+        }
+    }
+    wemm_media_batch_init(&gr->wemm_media);
+    if (wemm_media_batch_parse(msgs, &gr->wemm_media, &pe) != 0) {
+        cwick_json_free(msgs);
+        cwick_json_free(tools);
+        cwick_error_set(err, CWICK_ERR_PARSE, "WeMM media: %s", cwick_error_message(&pe));
+        return CWICK_ERR_PARSE;
+    }
+    wemm_prompt_opts opts;
+    wemm_prompt_opts_default(&opts);
+    const think_level *tl = effort_level ? think_level_find(effort_level) : NULL;
+    opts.thinking = tl ? tl->thinks : true;
+    char *text = wemm_prompt_encode(msgs, tools, &opts, NULL, &pe);
+    cwick_json_free(msgs);
+    cwick_json_free(tools);
+    if (!text) {
+        cwick_error_set(err, CWICK_ERR_PARSE, "WeMM prompt: %s", cwick_error_message(&pe));
+        return CWICK_ERR_PARSE;
+    }
+    gr->wemm_media_ms = 0.0;
+    if (gr->wemm_media.count) {
+        double media_t0 = now_ms();
+        if (cwick_engine_wemm_process_media(eng, tok, &gr->wemm_media, err) != CWICK_OK) {
+            free(text);
+            return err->status;
+        }
+        gr->wemm_media_ms = now_ms() - media_t0;
+        CWICK_INFO(req_tag(gr->rid), "WeMM media: %d attachment(s), %lld tokens, %.0f ms",
+                   gr->wemm_media.count,
+                   (long long)gr->wemm_media.token_count, gr->wemm_media_ms);
+    }
+    int32_t *expanded = NULL;
+    int64_t *rt = NULL, *rh = NULL, *rw = NULL;
+    size_t expanded_len = 0;
+    if (wemm_expand_tokens(tok, text, &gr->wemm_media, &expanded, &rt, &rh,
+                           &rw, &expanded_len, &pe) != 0) {
+        free(text);
+        cwick_error_set(err, CWICK_ERR_PARSE, "WeMM prompt expansion: %s",
+                        cwick_error_message(&pe));
+        return CWICK_ERR_PARSE;
+    }
+    free(text);
+    uint32_t *out = malloc((expanded_len ? expanded_len : 1) * sizeof(uint32_t));
+    if (!out) {
+        free(expanded); free(rt); free(rh); free(rw);
+        cwick_error_set(err, CWICK_ERR_MEMORY, "out of memory encoding WeMM prompt");
+        return CWICK_ERR_MEMORY;
+    }
+    for (size_t i = 0; i < expanded_len; i++) out[i] = (uint32_t)expanded[i];
+    free(expanded);
+    gr->wemm_rope_t = rt;
+    gr->wemm_rope_h = rh;
+    gr->wemm_rope_w = rw;
+    if (getenv("CWICK_WEMM_DUMP_MEDIA")) {
+        FILE *dump = fopen("/tmp/wemm-c-prompt.bin", "wb");
+        if (dump) {
+            uint32_t count = (uint32_t)expanded_len;
+            fwrite(&count, sizeof(count), 1, dump);
+            fwrite(out, sizeof(int32_t), expanded_len, dump);
+            fwrite(rt, sizeof(int64_t), expanded_len, dump);
+            fwrite(rh, sizeof(int64_t), expanded_len, dump);
+            fwrite(rw, sizeof(int64_t), expanded_len, dump);
+            fclose(dump);
+        }
+    }
+    *ids = out;
+    *n_out = (int64_t)expanded_len;
+    return CWICK_OK;
+}
+
 /* Qwen3.5 renders with its own template. The thinking switch has no numeric
  * knob there either: "off" is the assistant header followed by an empty, closed
  * reasoning block, which is what the template itself writes. */
@@ -5252,6 +5409,9 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
             cwick_image_batch_free(&batch);
         }
         ik_prompt_free_images(imgs, nimgs);
+    } else if (gr->is_chat && gr->messages_json && model_uses_wemm_template(eng)) {
+        st = wemm_chat_encode(eng, srv->tok, gr->messages_json, gr->tools_json,
+                              gr->effort_level, gr, &ids, &nids, err);
     } else if (gr->is_chat && gr->messages_json && model_uses_q35_template(eng)) {
         st = q35_chat_encode(srv->tok, gr->messages_json, gr->tools_json,
                              gr->effort_level, &ids, &nids, err);
@@ -5299,7 +5459,8 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
         (gr->is_chat && model_uses_ik_template(eng)) ||
         (gr->is_chat && srv->think_close_id >= 0 && nids > 0 &&
          ((int64_t)ids[nids - 1] == srv->think_close_id ||
-          ((model_uses_mm_template(eng) || model_uses_q35_template(eng)) &&
+          ((model_uses_mm_template(eng) || model_uses_q35_template(eng) ||
+            model_uses_wemm_template(eng)) &&
            prompt_token_near_end(ids, nids, srv->think_close_id, 4))));
 
     /* ---- prefix cache: replay the part of the prompt already prefilled --
@@ -5312,7 +5473,8 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
     memset(&pfx_cap, 0, sizeof(pfx_cap));
     bool pfx_cap_on = false;
     pfx_store_ctx pfx_ctx;   /* read by the store callback during generation */
-    if (srv->pfx && nids > 1 && !model_uses_ik_template(eng)) {
+    if (srv->pfx && nids > 1 && !model_uses_ik_template(eng) &&
+        !model_uses_wemm_template(eng)) {
         pthread_mutex_lock(&srv->pfx_mtx);
         int64_t P = cwick_pfx_lookup(srv->pfx, ids, nids);
         pfx_hit = P;
@@ -5498,9 +5660,14 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
          * client/proxy then sees the request immediately; later failures are
          * reported as an in-band SSE error. */
         stream_begin(&sc);
-        st = cwick_engine_generate_stream(eng, ids + pfx_reused,
-                                         nids - pfx_reused, max_new,
-                                         stream_sink, &sc, &res, err);
+        st = gr->wemm_media.count
+            ? cwick_engine_generate_stream_wemm(
+                  eng, ids + pfx_reused, nids - pfx_reused, max_new,
+                  gr->wemm_rope_t, gr->wemm_rope_h, gr->wemm_rope_w,
+                  &gr->wemm_media, stream_sink, &sc, &res, err)
+            : cwick_engine_generate_stream(eng, ids + pfx_reused,
+                                           nids - pfx_reused, max_new,
+                                           stream_sink, &sc, &res, err);
     } else {
         /* No socket to feed, but still a decode to label: the tracker
          * classifies tokens with the same machine the stream uses and keeps
@@ -5517,9 +5684,14 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
         ptk.cap = 64;
         ptk.buf = cwick_xmalloc(ptk.cap);
         ptk.buf[0] = '\0';
-        st = cwick_engine_generate_stream(eng, ids + pfx_reused,
-                                         nids - pfx_reused, max_new,
-                                         phase_track_sink, &ptk, &res, err);
+        st = gr->wemm_media.count
+            ? cwick_engine_generate_stream_wemm(
+                  eng, ids + pfx_reused, nids - pfx_reused, max_new,
+                  gr->wemm_rope_t, gr->wemm_rope_h, gr->wemm_rope_w,
+                  &gr->wemm_media, phase_track_sink, &ptk, &res, err)
+            : cwick_engine_generate_stream(eng, ids + pfx_reused,
+                                           nids - pfx_reused, max_new,
+                                           phase_track_sink, &ptk, &res, err);
         free(ptk.buf);
         /* Nothing is observable on the wire before the whole body lands, so
          * the prefill stands in for the first token: the answer starts
@@ -5573,7 +5745,8 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
      * generation leaves the state at a position no client will ever ask to
      * continue from, and a snapshot keyed on a truncated reply is dead weight
      * in the cache. */
-    if (srv->pfx && !res.interrupted && !model_uses_ik_template(eng))
+    if (srv->pfx && !res.interrupted && !model_uses_ik_template(eng) &&
+        !model_uses_wemm_template(eng))
         pfx_save_generated(srv, eng, ids, nids, res.tokens, res.n_tokens,
                            req_tag(gr->rid));
 
@@ -9761,8 +9934,10 @@ static void *music_worker(void *arg) {
     req.seed = c->srv->mbook.jobs[c->idx].seed;
     req.steps = c->srv->mbook.jobs[c->idx].steps;
     req.cfg_scale = c->srv->mbook.jobs[c->idx].cfg_scale;
+    req.ar_cfg = c->srv->mbook.jobs[c->idx].ar_cfg;
     req.temperature = c->srv->mbook.jobs[c->idx].temperature;
     req.top_k = c->srv->mbook.jobs[c->idx].top_k;
+    req.ar_top_k = c->srv->mbook.jobs[c->idx].ar_top_k;
     req.audio_weight = c->srv->mbook.jobs[c->idx].audio_weight;
     req.progress = music_progress;
     req.progress_ctx = c;
@@ -9874,8 +10049,8 @@ static char *music_job_json(const music_job *j, bool detail) {
               "\"status\":\"%s\",\"phase\":%s,\"progress\":%.6f,"
               "\"progress_percent\":%d,\"steps_done\":%lld,\"steps_total\":%lld,"
               "\"prompt\":%s,\"lyrics\":%s,\"seconds\":%d,\"seed\":%llu,"
-              "\"steps\":%d,\"cfg_scale\":%.6g,\"temperature\":%.6g,"
-              "\"top_k\":%d,\"audio_weight\":%.6g,"
+              "\"steps\":%d,\"cfg_scale\":%.6g,\"ar_cfg\":%.6g,\"temperature\":%.6g,"
+              "\"top_k\":%d,\"ar_top_k\":%d,\"audio_weight\":%.6g,"
               "\"instrumental\":%s,\"custom_mode\":%s,"
               "\"sample_rate\":%d,\"channels\":%d",
               jid ? jid : "\"\"", (long long)j->created,
@@ -9886,7 +10061,7 @@ static char *music_job_json(const music_job *j, bool detail) {
               (long long)j->steps_done, (long long)j->steps_total,
               jp ? jp : "\"\"", jl ? jl : "\"\"", j->seconds,
               (unsigned long long)j->seed, j->steps, j->cfg_scale,
-              j->temperature, j->top_k, j->audio_weight,
+              j->ar_cfg, j->temperature, j->top_k, j->ar_top_k, j->audio_weight,
               j->instrumental ? "true" : "false",
               j->custom_mode ? "true" : "false", MUSIC_SAMPLE_RATE, MUSIC_CHANNELS);
     if (j->title && *j->title) sbuf_putf(&b, ",\"title\":%s", jt ? jt : "\"\"");
@@ -10060,14 +10235,17 @@ static int srv_music_route(server_ctx *srv, int fd, const http_req *req,
         const char *const seed_names[] = {"seed"};
         const char *const steps_names[] = {"steps"};
         const char *const cfg_names[] = {"cfg_scale"};
+        const char *const ar_cfg_names[] = {"ar_cfg"};
         const char *const temperature_names[] = {"temperature"};
         const char *const topk_names[] = {"top_k"};
+        const char *const ar_topk_names[] = {"ar_top_k"};
         const char *const audio_weight_names[] = {"audioWeight", "audio_weight"};
         const char *const task_id_names[] = {"taskId"};
         const char *const audio_id_names[] = {"audioId"};
         const char *style = NULL, *title = NULL;
         double duration = 20.0, seed_d = 0.0, steps_d = MUSIC_DEFAULT_STEPS;
-        double cfg_d = 1.7, temperature_d = 1.0, topk_d = 50.0, audio_weight_d = 0.85;
+        double cfg_d = 1.7, ar_cfg_d = 1.5, temperature_d = 1.0;
+        double topk_d = 50.0, ar_topk_d = 50.0, audio_weight_d = 0.85;
         bool custom_mode = false, instrumental = false;
         bool valid = true;
         valid = valid && music_alias_string(root, prompt_names, 2, false, &prompt,
@@ -10159,11 +10337,15 @@ static int srv_music_route(server_ctx *srv, int fd, const http_req *req,
                                              &steps_d, err, sizeof(err));
         valid = valid && music_alias_number(root, cfg_names, 1, 1.7, 0.000001, 10.0,
                                              false, &cfg_d, err, sizeof(err));
+        valid = valid && music_alias_number(root, ar_cfg_names, 1, 1.5, 0.000001, 10.0,
+                                             false, &ar_cfg_d, err, sizeof(err));
         valid = valid && music_alias_number(root, temperature_names, 1, 1.0,
                                              0.0, 5.0, false,
                                              &temperature_d, err, sizeof(err));
         valid = valid && music_alias_number(root, topk_names, 1, 50.0, 0.0,
                                              10000.0, true, &topk_d, err, sizeof(err));
+        valid = valid && music_alias_number(root, ar_topk_names, 1, 50.0, 0.0,
+                                             50.0, true, &ar_topk_d, err, sizeof(err));
         valid = valid && music_alias_number(root, audio_weight_names, 2, 0.85, 0.0,
                                              1.0, false, &audio_weight_d, err, sizeof(err));
         valid = valid && music_alias_string(root, reference_names, 4, false, &ref_s,
@@ -10315,8 +10497,10 @@ static int srv_music_route(server_ctx *srv, int fd, const http_req *req,
         j->seed = (uint64_t)seed_d;
         j->steps = (int)steps_d;
         j->cfg_scale = (float)cfg_d;
+        j->ar_cfg = (float)ar_cfg_d;
         j->temperature = (float)temperature_d;
         j->top_k = (int)topk_d;
+        j->ar_top_k = (int)ar_topk_d;
         j->audio_weight = (float)audio_weight_d;
         j->instrumental = instrumental;
         j->custom_mode = custom_mode;
@@ -10373,7 +10557,8 @@ static int srv_music_route(server_ctx *srv, int fd, const http_req *req,
         if (dense_lyrics) cwick_metrics_music_dense_lyrics();
         CWICK_INFO("music", "%s accepted job %s task=%s mode=%s seconds=%d steps=%d "
                               "caption_bytes=%zu lyric_bytes=%zu lyric_units=%lld "
-                              "lyric_rate=%.2f/s dense=%s sung_text=%s seed=%llu cfg=%.3g",
+                              "lyric_rate=%.2f/s dense=%s sung_text=%s seed=%llu cfg=%.3g "
+                              "ar_cfg=%.3g ar_topk=%d temp=%.3g topk=%d",
                    req_tag(rid), j->id,
                    task == MUSIC_TASK_COVER ? "cover" : "generate",
                    instrumental ? "instrumental" : "vocal",
@@ -10381,7 +10566,8 @@ static int srv_music_route(server_ctx *srv, int fd, const http_req *req,
                    (long long)lyric_stats.units, lyric_stats.units_per_second,
                    dense_lyrics ? "yes" : "no",
                    music_has_sung_text(j->lyrics) ? "yes" : "no",
-                   (unsigned long long)j->seed, j->cfg_scale);
+                   (unsigned long long)j->seed, j->cfg_scale,
+                   j->ar_cfg, j->ar_top_k, j->temperature, j->top_k);
         pthread_mutex_unlock(&srv->mbook.lock);
         pthread_mutex_unlock(&srv->music_start_lock);
         http_response(fd, 200, "OK", "application/json; charset=utf-8",

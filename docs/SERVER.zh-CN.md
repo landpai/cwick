@@ -17,6 +17,10 @@
 - `POST /v1/images/edits`（以及 `/images/edits`）—— `multipart/form-data`，`image` 字段可重复；返回同一个响应形态。两者都要求已配置图像模型（`--img DIR`、`CWICK_IMAGE_MODEL`，或按需切换）；见 `docs/IMAGE.zh-CN.md`。
 - `GET /v1/images/progress`（以及 `/images/progress`）—— 当前图像渲染的实时阶段；在准入之前应答，因此轮询不会排在被观察的任务后面。见 `docs/IMAGE.zh-CN.md`。
 - `POST /v1/videos`（以及 `/videos`）—— 异步视频生成，需要 `--videos DIR`。JSON 传 `prompt`、`size`、`seconds`、可选的 `image`（base64 或 data URL，参考图条件）以及可选的 `variant`（仅 `"Ref2VA"`，大小写不敏感；别名 `model_variant`）。画布每轴 256–2560、按 32 对齐（2K 如 2560×1440 可用，4K 会被拒绝）；DiT 行数随画布近似平方增长，2K 全 30 步要数小时。可选的 `steps`（整数 1–30，默认 0 = 30 步完整调度）为本次任务设置流匹配采样步数；较小的值（2–4）以更低细节换取数分钟即可出片的验证片段。视频接口只使用全模态参考 transformer：首帧/尾帧分区不探测、不加载、也不接受，指定该名字会以 HTTP 400 拒绝并返回可用变体。VAE 与文本编码器保持常驻映射。返回带 `id` 的任务（任务对象也含请求的 `steps`）。`GET /v1/videos/{id}` 轮询（`status`、`progress`、规范化的 `variant`、`reference_image`，完成后带 `cwick` 计时对象），`GET /v1/videos/{id}/content` 流式返回 mp4。完成任务的 `cwick` 对象含 `spatial_corr`、`snr_db`、`suspect_noise`：`spatial_corr` 过低表示生成的帧仍是白噪声，即便已经封装出合法的 mp4。对应计数器 `cwick:video_suspect_noise_jobs_total` 在 `/v1/metrics` 上暴露。视频权重阶段在装得下内存上限（`--mem-fraction`，默认 RAM 的 80%）且禁 swap 生效时 wire 常驻；超预算阶段保留为惰性 SSD 映射。`CWICK_H3V_WIRE=0/1` 可覆盖，`cwick:model_resident_bytes` / `cwick:model_wired` 回报决策。参考图默认同时进入文本呈现；`CWICK_H3V_REF_PRESENT=0` 回到裸 prompt，`CWICK_H3V_REF_EDGE=N` 让参考图按自身短边而非生成画布编码。见 `docs/DECISIONS.zh-CN.md` §94、§97、§101–§103。
+- `POST|GET /v1/generate`（以及 `/generate`）、`GET /v1/generate/{id}`、
+  `GET /v1/generate/{id}/content`、`GET /v1/generate/record-generation?id=…`、
+  `POST /v1/generate/upload-cover` —— MiniMax-Music3 生成与翻唱任务；需要 `--music DIR`
+  或 `CWICK_MUSIC_MODEL`。见下文 **Music3 生成**。
 - `GET /v1/realtime?model=Sophon-Realtime-32B-Tag` —— WebSocket 升级，用于全双工语音；需要 `--rt DIR` 且已切换到该模型 id。音频以 base64 PCM16 的 `input_audio_buffer.append` 事件进入，以 `response.audio.delta` 返回；`GET /v1/realtime/stats` 给出聚合后的全链路计数。事件列表、耗时字段与 H5 TeachMe 应用见 `docs/REALTIME.zh-CN.md`。
 - `GET /v1/metrics`（以及 `/metrics`）—— Prometheus 文本，采用 vLLM 的命名。`cwick:model_loaded`（1/0）是实时的常驻状态位；`cwick:model_info` 保留上一次成功装载的 checkpoint 标签。
 - `POST /v1/auth/login`、`GET /v1/auth/status`、`POST /v1/auth/logout` —— 单用户登录 endpoint。登录接受 `{"password":"..."}`，设置 HttpOnly 的 `cwick_session` cookie 并返回一个 Bearer token。配置了密码之后，其他每一个 API/metrics/logs endpoint 在没有它时都返回 401；`/`、应用 HTML 和管理页面则重定向到 `/login`。
@@ -50,21 +54,41 @@
 - `developer` 消息就是指令轮，与 `system` 等价（checkpoint 的模板只有一个指令角色；把它当 user 轮渲染，等于把指令变成了请求）。
 - 无害的默认值（`store: false`、`response_format: {"type":"text"}`、空的 `stop`）被接受，因为它们什么都不改变。
 
+## 多模态输入
+
+WeMM-Video-35BA3B 通过四个接口接受文本、图像、音频与视频。三个对话方言保持 content
+part/block 的顺序，因此文本与多个附件可以交错排列。WeMM 接受的形状如下：
+
+| 接口 | 媒体形状 |
+|---|---|
+| Chat Completions | `messages[].content[]`：`{"type":"image_url","image_url":{"url":PAYLOAD}}`、`{"type":"input_audio","input_audio":{"data":PAYLOAD,"format":"wav"}}`、`{"type":"input_video","video_url":PAYLOAD}`（也接受带 `.url` 的对象） |
+| Responses | `input[].content[]`：`{"type":"input_image","image_url":PAYLOAD}`、`{"type":"input_audio","input_audio":{"data":PAYLOAD,"format":"wav"}}`、`{"type":"input_video","video_url":PAYLOAD}` |
+| Messages | `messages[].content[]`：`{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":PAYLOAD}}`；`audio` 与 `video` 使用同样的 `source` block，并填写匹配的 MIME 类型 |
+| System One | 顶层 `images`、`audios`、`videos` 数组，元素为内联 payload 字符串 |
+
+`PAYLOAD` 可以是裸 base64 或 base64 data URL。远端 HTTP(S) URL、非 base64 data URL 与
+文件输入都会被拒绝，服务端从不抓取媒体。`system`/`developer` 轮中的媒体会被拒绝。
+纯文本模型拒绝媒体，音频/视频要求 WeMM；Inkling-2-Mini 也接受图像。内置 Web 编辑器
+支持添加多个本地图像、音频、视频，发送前可预览、移除，历史回放会保持附件顺序。
+System One 按类型分组附件，并在每个数组内保持选择顺序；媒体在每个请求内只解码和
+embedding 一次，随后每个问题各做一次完整的媒体感知 prefill，不 decode。
+
 ## 会被拒绝的内容（fail-closed）
 
-以下 OpenAI 特性没有实现，会在进入模型之前返回 OpenAI 形状的 HTTP 400：非默认的 `stop`、logit bias、logprobs、seed、suffix/echo、结构化的 `response_format`、多模态内容、`/v1/completions` 上的 tools、没有 `tools` 的 `tool_choice`、`tool_choice:"required"`（没有任何东西强制模型去调用函数）、指名未声明函数的 `tool_choice`、非 `function` 的 tool 类型，以及任何未知字段。
+以下 OpenAI 特性没有实现，会在进入模型之前返回 OpenAI 形状的 HTTP 400：非默认的 `stop`、logit bias、logprobs、seed、suffix/echo、结构化的 `response_format`、不支持的媒体形状或远端媒体 URL、`/v1/completions` 上的 tools、没有 `tools` 的 `tool_choice`、`tool_choice:"required"`（没有任何东西强制模型去调用函数）、指名未声明函数的 `tool_choice`、非 `function` 的 tool 类型，以及任何未知字段。
 
 决策端点同样按名拒绝：`stream`、非 `"none"` 的 `reasoning_effort`、未关闭的 `thinking`
-块、`images`，一律返回点名该字段的 400——决策就是一个不生成的 JSON 对象。超过请求体积
+块，一律返回点名该字段的 400——决策就是一个不生成的 JSON 对象。Inkling 与 WeMM 接受
+`images`，WeMM 还接受 `audios` 与 `videos`；其他常驻家族按名拒绝媒体。超过请求体积
 上限的 body 在所有端点上都是 **413**；body 根本不是该端点要的文档（JSON 损坏、缺必填
 字段、问题非法）则为 **422** 而不是 400，详见下文 **决策**。
 
 服务端一次只生成一个答案，但并发的生成请求不会被拒绝：它领一个号，按到达顺序排队，每个排队的请求都会跑到完成。等待期间 `/v1/models`、`/v1/metrics` 等轻量端点照常应答；排队中断连的客户端会在烧掉一次 prefill 之前被移出队列。503 + `Retry-After` 表示正在换模型或关闭服务；429 只在关闭时仍有永远轮不到的积压时才可能出现。
 
 超过 KV 窗口的 prompt 会被拒绝，而不是被静默截断：引擎返回它被给定的容量，请求以 400 失败，且同时点出这两个数字。在启动时用 `--context N` 设定窗口大小
-`--password P`/`CWICK_PASSWORD` 启用单用户登录；`--lan` 总是启用它（若未给出密码则生成并打印一个）。会话保存在内存中，12 h TTL，`HttpOnly; SameSite=Strict`；API 客户端使用登录 endpoint 返回的 Bearer token。没有用户数据库，也没有多租户模型。HTTP 没有 TLS。
-
 （`serve` 默认 131072，即 >100K；`run` 默认 4096，或在 FP8 checkpoint 上是 DSA indexer 的 top-k）。窗口在装载时即固定 —— KV cache 只分配一次 —— 因此无法按请求更改。
+
+`--password P`/`CWICK_PASSWORD` 启用单用户登录；`--lan` 总是启用它（若未给出密码则生成并打印一个）。会话保存在内存中，12 h TTL，`HttpOnly; SameSite=Strict`；API 客户端使用登录 endpoint 返回的 Bearer token。没有用户数据库，也没有多租户模型。HTTP 没有 TLS。
 
 ## 响应形状
 
@@ -94,7 +118,7 @@ schema 里都是可选的，而这里只有一个档位、一个进程一个模�
 
 | 字段 | 行为 |
 |---|---|
-| `input` | 字符串，或 item 数组：`message`（角色 `user`/`assistant`/`system`/`developer`，内容为字符串或文本 part）、`function_call`、`function_call_output`、`reasoning`（丢弃——隐藏思维链不是可回放的输入） |
+| `input` | 字符串，或 item 数组：`message`（角色 `user`/`assistant`/`system`/`developer`，内容为字符串或有序文本/媒体 part）、`function_call`、`function_call_output`、`reasoning`（丢弃——隐藏思维链不是可回放的输入） |
 | `instructions` | 作为 system 轮插到 `input` 之前 |
 | `tools` | Responses 的扁平声明（`{type:"function",name,description,parameters}`），翻译成 chat 的嵌套形状；这里只有 `function` 工具 |
 | `tool_choice` | `auto`、`none`，或 `{"type":"function","name":…}`；`required` 需要约束解码，直接拒绝 |
@@ -105,7 +129,8 @@ schema 里都是可选的，而这里只有一个档位、一个进程一个模�
 接受但无作用：`metadata`、`user`、`include`、`service_tier`、`prompt_cache_key`、
 `safety_identifier`。按名字拒绝：`previous_response_id` / `conversation`（没有持久 response
 store——请回放完整 `input` items）、`store:true`、`background:true`、`truncation:"auto"`、
-`top_logprobs`、`max_tool_calls`，以及图像/文件内容。`parallel_tool_calls` 与 `text` 会回显
+`top_logprobs`、`max_tool_calls`，以及文件内容。内联 `input_image`、`input_audio` 与
+`input_video` part 遵循上文 **多模态输入**。`parallel_tool_calls` 与 `text` 会回显
 进 response 对象：前者不强制，后者只有纯文本。
 
 **响应**（非流式）：
@@ -166,8 +191,8 @@ response.created → response.in_progress
 
 **与参考文档的偏差。** 需要持久化能力的部分一律不实现，且按名拒绝而不是半服务：
 `previous_response_id`、`conversation`、`store:true`、`background:true`、
-`truncation:"auto"`、`top_logprobs`、`max_tool_calls`、非 `function` 工具、
-图像/文件输入。`parallel_tool_calls` 会回显但不强制（发几次调用由 checkpoint 决定），
+`truncation:"auto"`、`top_logprobs`、`max_tool_calls`、非 `function` 工具、文件输入。
+上文所述支持媒体的模型可以接收内联图像/音频/视频。`parallel_tool_calls` 会回显但不强制（发几次调用由 checkpoint 决定），
 `text.format` 只有纯文本，`instructions` 只接受字符串（schema 也允许 item 数组）。
 `metadata`、`user`、`include`、`service_tier`、`prompt_cache_key`、`safety_identifier`
 接受但无作用。create 请求的其余字段都已实现。
@@ -183,7 +208,7 @@ response.created → response.in_progress
 
 | 字段 | 行为 |
 |---|---|
-| `messages` | `{role: user\|assistant, content}`；content 是字符串或 block 数组：`text`、`thinking` / `redacted_thinking`（丢弃——隐藏思维链不是可回放的输入）、`tool_use`（assistant）、`tool_result`（user） |
+| `messages` | `{role: user\|assistant, content}`；content 是字符串或有序 block 数组：`text`、`image`/`audio`/`video`（WeMM；图像也支持 Inkling）、`thinking` / `redacted_thinking`（丢弃——隐藏思维链不是可回放的输入）、`tool_use`（assistant）、`tool_result`（user） |
 | `system` | 字符串或 `text` blocks；成为 system 轮，且排在 `messages` 之前 |
 | `max_tokens` | **必填**，这里没有默认值 |
 | `tools` | 扁平的客户端工具：`{name, description, input_schema}`。`type` 可缺省或为 `"custom"`；服务端工具（`web_search` 等）按名拒绝 |
@@ -193,13 +218,14 @@ response.created → response.in_progress
 | `thinking` | `.type:"disabled"` 不思考直接答；`"enabled"` 把 `.budget_tokens` 映射到五档思考强度（≤512 低、≤2048 中、≤8192 高、≤16384 超高、以上极致）；`"adaptive"` 映射到高 |
 
 接受但无作用：`metadata`、`service_tier`。按名拒绝：非空的 `stop_sequences`（引擎在
-自己的分隔符上停）、`image` / `document` / `audio` / `video` block（纯文本服务端）、
-以及 assistant 轮里的 `tool_result` 或 user 轮里的 `tool_use`（配对错了，猜一个就会
-送出错的 prompt）。
+自己的分隔符上停）、`document` block、纯文本模型上的媒体，以及 assistant 轮里的
+`tool_result` 或 user 轮里的 `tool_use`（配对错了，猜一个就会送出错的 prompt）。
 
 **内容映射。** 一个 assistant 轮变成一条 chat 消息：`content` 加 `tool_calls`（`tool_use`
 的 `input` 对象重新序列化成 chat 层要的 arguments 字符串）。user 轮里的 `tool_result`
-block 变成 `tool` 消息——同一轮里的多个结果保持顺序——剩下的文本成为它们之后的 user 消息。
+block 变成 `tool` 消息——同一轮里的多个结果保持顺序——剩下的文本与媒体成为它们之后的
+user 消息。媒体 block 使用 `source:{"type":"base64","media_type":"…","data":"…"}`；
+WeMM 保持文本与媒体 block 的原始顺序。
 
 **响应**（缓冲）：
 
@@ -233,8 +259,8 @@ message_start → (content_block_start → content_block_delta* → content_bloc
 `{"type":"error","error":{"type":"api_error","message":…}}`——与缓冲失败返回的形状相同。
 
 **与参考文档的偏差。** 没有 `POST /v1/messages/count_tokens`（引擎没有"只数 token、不渲染
-prompt"的入口）。按名拒绝、绝不静默降级：非空的 `stop_sequences`、`image` / `document` /
-`audio` / `video` block、`{"type":"any"}`。`thinking.budget_tokens` 允许低于文档写的 1024
+prompt"的入口）。按名拒绝、绝不静默降级：非空的 `stop_sequences`、`document` block、
+不接受媒体的模型上的媒体、`{"type":"any"}`。`thinking.budget_tokens` 允许低于文档写的 1024
 下限（映射成低），`enabled` 不带预算时映射成中；不发 `ping` 事件；`thinking.signature` 为空，
 因为这里既不签名也不校验。`metadata` 与 `service_tier` 接受但无作用，
 `tool_result.is_error` 被当作普通结果文本透传。
@@ -242,6 +268,60 @@ prompt"的入口）。按名拒绝、绝不静默降级：非空的 `stop_sequen
 **鉴权。** Anthropic 客户端用 `x-api-key` 而不是 `Authorization: Bearer` 送 key；本服务端
 两者都收（头部解析本来就是如此，对所有 endpoint 有效）。`anthropic-version` 读了就忽略：
 这里只有一份实现，且不按协议版本分叉。
+
+## Music3 生成
+
+`POST /v1/generate`（也包括 `/generate`）接收一个 MiniMax-Music3 任务并立即返回。
+模型需用 `--music DIR` 或 `CWICK_MUSIC_MODEL` 配置；第一个有效请求会释放之前的常驻
+管线并装载 Music3。并发的第二次提交会被拒绝，不会装载另一个模型。任务 id 同时出现在
+`data.taskId` 与 `data.id`，同一响应也带本地任务字段。
+
+| 字段 | 行为 / 默认值 |
+|---|---|
+| `model` | 可选；若出现只能是 `MiniMax-Music3` |
+| `prompt` / `gpt_description_prompt` | 音乐描述；别名必须一致；`prompt` 或 `style` 必填 |
+| `style` | 英文 Structured Caption，最多 4000 字节；`customMode:true` 时优先于 `prompt` |
+| `lyrics` | 带段落标签的演唱文本。带人声生成必须有实际唱词；纯音乐只接受段落标签 |
+| `customMode` | 布尔值，默认 `false` |
+| `instrumental` | 布尔值，默认 `false`；`true` 禁止唱词。省略时，仅含 `[Instrumental]` 的歌词会推断为纯音乐 |
+| `title` | 可选，最多 80 字节 |
+| `task` | `generate`（默认）或 `cover` |
+| `duration` / `seconds` | 整数 1–360，默认 15；别名必须一致 |
+| `steps` | 整数 1–100，默认 30 |
+| `seed` | 整数 0–9007199254740991，默认 0 |
+| `cfg_scale` | flow transformer 引导，>0 且 ≤10，默认 1.7 |
+| `ar_cfg` | semantic/depth 自回归引导，>0 且 ≤10，默认 **1.5** |
+| `temperature` | 0–5，默认 1.0 |
+| `top_k` | 整数 0–10000，默认 50 |
+| `ar_top_k` | semantic 自回归候选掩码，整数 0–50，默认 **50** |
+| `audioWeight` / `audio_weight` | cover 参考 latent 混合比例，0–1，默认 0.85；别名必须一致 |
+
+cover 模式通过 `audio`、`reference_audio`、`audio_url` 或兼容名称 `uploadUrl` 接收内联
+base64/data-URL WAV，也可用 `taskId` + `audioId`（都是本地任务 id）复用已完成的本地
+输出。两种参考形式互斥。`POST /v1/generate/upload-cover` 是强制 `task:"cover"` 的别名。
+远端 `uploadUrl`、回调与列出的 Suno 专有控件会被拒绝。Music3 不是人声分离模型：cover
+用 Flow-VAE 编码参考音频，生成新 latent，再按 `audioWeight` 混合参考 latent。
+
+`GET /v1/generate/{id}` 返回详细本地任务（`status`、`phase`、`progress`、请求字段、
+`stage_history`、`timing`、输出元数据与 `content_url`）。
+`GET /v1/generate/record-generation?id=…` 把同一对象包进 Suno 风格信封。
+`GET /v1/generate/{id}/content` 返回完成的 32 kHz、16 bit 立体声 WAV；未完成时返回 409。
+stdout 记录 load、tokenize、reference encode、global LM、depth、condition、flow、
+vocoder 与 WAV 各阶段。
+
+### App5 / 音乐行为
+
+内置 App5 区分**带人声**与**纯音乐**模式。主题可展开成按时长设计的英文 Structured
+Caption；带人声模式还会写、校验歌词，纯音乐模式要求 `Vocals: None` 并只提交段落标签。
+上传的参考音频由 WeMM 分析成新的 caption（带人声模式还会生成原创歌词），保留 mood、
+timbre 与 rhythm，而不是声称转写或分离源音频。分析步骤不提交音乐任务，用户确认后手动
+开始生成。
+
+生成完成后，App5 切回文本/多模态模型自动回评。System One 通过 `audios` 接收生成的
+WAV，返回 clean、coherent、pleasant 三个 `noul` 概率，其均值显示为 0–100 分，并以 90 分
+为达标门槛。另一次 WeMM chat 请求提供 issues、summary 与可执行 suggestion。回评失败
+不会影响成品的播放与下载。有参考音频且分数低于门槛时，修正操作会结合回评建议重写
+caption，但不会自动提交下一次生成。
 
 ## Tool 调用
 
@@ -356,9 +436,30 @@ curl -s -b cookies.txt -X DELETE 'localhost:8000/v1/auth/keys?id=mUDhRy6Ywlyu'
 
 `--models-dir DIR`（可重复，最多 8 个）让其他本地 checkpoint *可被列出*；在切换请求它之前什么都不会装载。一个目录合格的条件是它含有 `config.json` 以及 `resident/tensors`、`model.safetensors.index.json`、`model.safetensors` 之一；对外宣称的 id 是 `model_type`，其次 `architectures[0]`，再次目录名，重复的以 `@2`、`@3`、… 去重。常驻条目从不改名，所以 `data[0]` 保持稳定。
 
-**「下载好了」不等于「能装载」。** `/v1/models` 与 `/v1/hub/models` 的每个条目都带 `supported`，为 false 时还带 `unsupported_reason`。模型库会下载任意仓库，但只有本构建实现了内核的架构才能变成常驻模型。判定读的是 `config.json` 的 `model_type`（有 `text_config` 时取内层，与装载器读法一致），并且在目录被发现时就算好缓存下来 —— 所以被轮询的模型列表不会在持有生成锁的时候解析配置文件。Web 控制台会禁用不支持条目的切换按钮。本构建实现了 GLM-5.3、DeepSeek-V4.1、MiniMax-M3.1 三套内核，以及 `cwick setup` 生成的小 checkpoint；要支持更多架构，就是加内核并在类型表里加一行，这份清单并不表示永远只能有这些模型。
+**「下载好了」不等于「能装载」。** `/v1/models` 与 `/v1/hub/models` 的每个条目都带 `supported`，为 false 时还带 `unsupported_reason`。模型库会下载任意仓库，但只有本构建实现了内核的架构才能变成常驻模型。判定读的是 `config.json` 的 `model_type`（有 `text_config` 时取内层，与装载器读法一致），并且在目录被发现时就算好缓存下来 —— 所以被轮询的模型列表不会在持有生成锁的时候解析配置文件。Web 控制台会禁用不支持条目的切换按钮。本构建实现了 GLM-5.3、DeepSeek-V4.1、MiniMax-M3.1、Qwen3.5、Inkling-2-Mini 与
+WeMM-Video-35BA3B 的内核，以及 `cwick setup` 生成的小 checkpoint。WeMM 的外层
+`model_type` 是 `wemm_qwen3_5_moe`，服务别名是 **`WeMM-Video-35BA3B`**。
 
 发布版 checkpoint 还会额外宣称一个由目录 basename 导出的*服务名*，因为 `model_type` 是训练运行的产物，没有客户端会猜到（`glm5_next`、`deepseek_v41_text`）：`zai-org/GLM-5.3-Flash` 以 **`glm-5.3-flash`** 提供服务，`deepseek-ai/DeepSeek-V4.1-Flash-1017` 以 **`deepSeek-v4.1-flash-1017`** 提供服务。`/v1/models` 列出的就是这个名，completions 在 `model` 里回显的也是这个名，`/v1/models/switch` 接受的还是这个名 —— checkpoint 自己的 `model_type` 在各处也照旧可用，所以学过旧拼写的东西都不会坏掉。其他 checkpoint 不受影响，保留它们 config.json 里的名字。
+
+WeMM 与其他模型使用同一条校验切换路径和单一常驻槽位：
+
+```bash
+curl -s localhost:8000/v1/models/switch \
+  -H 'Content-Type: application/json' -d '{"model":"WeMM-Video-35BA3B"}'
+```
+
+新进程可运行 `sh ./start.sh wemm`：选择
+`./models/tencent/WeMM-Video-35BA3B`、`--context 131072` 与 `--backend metal`，并配置
+Web、System One 及其他管线目录。等价的直接命令是：
+
+```bash
+./cwick serve --root ./models/tencent/WeMM-Video-35BA3B \
+  --backend metal --context 131072 --port 8001 --web --jev
+```
+
+`start.sh` 把 stdout/stderr tee 到 `${CWICK_LOG:-./logs/cwick-serve.log}`；可用 `CWICK_LOG`
+指定其他文件。服务运行时，同样的日志仍可通过 `GET /v1/logs` 与 `GET /v1/logs/stream` 读取。
 
 ```bash
 curl -s localhost:8000/v1/models/switch \
@@ -433,15 +534,17 @@ checkpoint、不做微调、不起第二个进程。对外发布的路径是 `/i
   返回 `noul` = P(陈述成立)。两侧在内部是固定顺序的，所以即使 body 先写 `false`，
   报出来的仍是 P(true)；不写 criteria 就是 yes/no。
 - 一次请求最多十个问题、每个问题最多 26 个选项；每个问题一次 prefill，同一问题的所有
-  选项共用那一次前向。
+  选项共用那一次前向，不 decode 任何 token。WeMM 每个请求只解码、嵌入媒体一次，然后
+  每个问题各做一次完整的媒体感知 prefill。
 - `model` 可选；写了就必须是常驻 checkpoint（服务别名或 `model_type`，大小写不敏感）
   ——其它一律 400 并点名常驻模型，因为一个挂在过期 id 下的决策，与一个正确的决策在
   调用方看来无法区分。
 - `temperature` 只缩放读数分布（默认 1.0）；这里不采样，所以同一个请求在同一个
   checkpoint 上是确定性的。
-- `stream`、非 `"none"` 的 `reasoning_effort`、未关闭的 `thinking` 块，以及 `images`
-  一律点名拒绝：决策是一个 JSON 对象，不生成 token、不做推理轮，接受这些字段等于回答
-  一个调用方没问的问题。
+- `stream`、非 `"none"` 的 `reasoning_effort`、未关闭的 `thinking` 块一律点名拒绝：
+  决策是一个 JSON 对象，不生成 token、不做推理轮。WeMM 接受有序的顶层 `images`、
+  `audios`、`videos` 数组，元素是内联 base64/data-URL 字符串；Inkling 接受
+  `images`/`image`；其他家族拒绝媒体。
 
 响应：
 
@@ -475,7 +578,8 @@ checkpoint、不做微调、不起第二个进程。对外发布的路径是 `/i
 `GET /v1/systemone` 返回同样的 `model` 与 `adapter`，外加各项上限（`questions_max`、
 `options_max`、`state_max_bytes`、`instructions_max_bytes`、`levels_min`、
 `levels_max`）。适配器由常驻 checkpoint 解析而来：GLM 与 DeepSeek
-用"思考块已关闭"的对话轮，MiniMax 用普通对话轮，选项字母则对已加载的 tokenizer 探测。
+用"思考块已关闭"的对话轮，MiniMax 用普通对话轮，Qwen3.5 用不思考轮，Inkling 用支持
+图像的对话轮，WeMM 用 `wemm-chat-closed`；选项字母则对已加载的 tokenizer 探测。
 每次 `POST /v1/models/switch` 之后都会重新解析，所以切换同时换掉权重和接口。
 `make jevprobe` 只读 tokenizer、不加载权重，打印字母表。
 
@@ -488,7 +592,7 @@ checkpoint、不做微调、不起第二个进程。对外发布的路径是 `/i
 
 | 参考协议 | 本实现 |
 |---|---|
-| 一次最多 256 个问题 | 10 个（goal：一个 state 配一小把问题） |
+| 一次最多 256 个问题 | 10 个（一个 state 配一小把问题） |
 | `choice` 最多 208 个选项 | 26 个——读数就是每个选项一个字母 token |
 | `model` 是 `accounts/x/models/y` 这样的路径 | 常驻模型的服务别名或 `model_type` |
 | 没有 `temperature` | 有，只缩放读数（扩展） |
@@ -522,8 +626,10 @@ R tok/s prefill`。
 与不中断的 prefill 逐位相同——实测三问请求 `|dp| = 0.0`、选择完全一致。DeepSeek（压缩 KV +
 indexer pool）与 GLM（DeltaNet/DSA pools）的状态是累积的，在任意位置重写并不能撤销：同一个
 请求在它们上面会改变答案（`|dp|` 0.56 与 0.41），因此两者保留 N 次完整 prefill。
-`CWICK_JEV_NO_PREFIX_REUSE=1` 可强制关闭，`CWICK_JEV_REUSE_ALL=1` 可在其它后端上开启用于
-测量。完整推理与全部实测数据见 `docs/DECISIONS.md` §44。
+WeMM 与其他带媒体请求也会重置状态，每个问题付一次完整 prefill；WeMM 只复用已算好的
+媒体 embedding，不复用部分 prefill 的文本状态。`CWICK_JEV_NO_PREFIX_REUSE=1` 可强制关闭，
+`CWICK_JEV_REUSE_ALL=1` 可在其它后端上开启用于测量。完整推理与全部实测数据见
+`docs/DECISIONS.md` §44。
 
 ## 应用存储
 
