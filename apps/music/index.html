@@ -5,19 +5,25 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark">
 <title>音乐台 · cwick app</title>
-<link rel="stylesheet" href="/apps/music/app.css?v=audio-review-v8">
+<link rel="stylesheet" href="/apps/music/app.css?v=yue2-v12">
 </head>
 <body>
 <div class="app">
   <header class="head">
     <a class="back" href="/#apps" target="_top">← cwick</a>
     <div class="title">
-      <h1>音乐台 <span>MUSIC3</span></h1>
+      <h1>音乐台 <span>YUE2 / MUSIC3</span></h1>
       <p>随机灵感或参考音频生成音乐描述 · 一键生成整曲 · WeMM 音质回评</p>
     </div>
     <div class="head-actions">
       <span class="pill" id="textPill">检查文本模型…</span>
       <span class="pill" id="musicPill">检查音乐模型…</span>
+      <label class="music-model-picker">音乐模型
+        <select id="musicModel" aria-label="音乐模型">
+          <option value="MiniMax-Music3">MiniMax-Music3</option>
+          <option value="YuE2-3B">YuE2-3B</option>
+        </select>
+      </label>
       <button class="btn" id="switchMusic" type="button" disabled>加载音乐模型</button>
     </div>
   </header>
@@ -91,7 +97,7 @@
           </label>
           <label class="field">
             <span>生成步数</span>
-            <input id="steps" type="number" min="1" max="30" step="1" value="30">
+            <input id="steps" type="number" min="1" max="100" step="1" value="32">
           </label>
           <label class="field">
             <span>Seed（留空随机）</span>
@@ -163,6 +169,6 @@
     </section>
   </main>
 </div>
-<script src="/apps/music/app.js?v=audio-review-v8"></script>
+<script src="/apps/music/app.js?v=yue2-v12"></script>
 </body>
 </html>

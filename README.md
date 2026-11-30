@@ -19,9 +19,9 @@ The name is the picture: a wick is the narrow thread that lets a large body of
 wax burn. Here the wax is an 18–475 GiB weight bank on the SSD, and the wick is
 the few gigabytes per token that actually cross the bus.
 
-Ten checkpoints are supported end to end today — not by design a closed list,
+Eleven checkpoints are supported end to end today — not by design a closed list,
 but each needs its own loader, quantizers, prompt renderer and kernels. Six are
-text/multimodal models; the other four are the image, video, music and speech
+text/multimodal models; the other five are the image, video, two music and speech
 pipelines:
 
 | model | on disk | shape | why it is here |
@@ -35,9 +35,10 @@ pipelines:
 | **MiniMax-H3-Image** | ≈190 GiB, two trees | Qwen3-VL conditioner → 50-layer DiT → tiled ViT VAE | text-to-image and image editing behind the OpenAI image API |
 | **MiniMax-H3** | ≈72 GiB resident (Ref2VA subset) | 50-layer DiT (hidden 5376, 24 video latents) → tiled video VAE + audio VAE → mp4 | text- and reference-image-to-video behind the async `/v1/videos` job API |
 | **MiniMax-Music3** | ≈27.01 GiB wired | Qwen3 global LM → RVQ depth decoder → flow DiT → Flow-VAE → 32 kHz stereo | text-to-music and reference-latent cover behind async `/v1/generate` |
+| **YuE2-3B** | ≈6.76 GiB BF16 + ≈0.49 GiB FP32 decoder | 28-layer Mixture-of-Transformers: ABC/codec AR → 64-channel flow-matching NAR → Oobleck VAE | lyrics/ABC-conditioned instrumental and vocal music at 48 kHz stereo |
 | **Sophon-Realtime-32B-Tag** | ≈42 GiB | 64-layer FP8 thinker → talker → flow + HiFT, 24 kHz | full-duplex speech over a WebSocket, hearing and speaking in the same turn |
 
-One model is resident at a time across **all ten checkpoints**: the image, video,
+One model is resident at a time across **all eleven checkpoints**: the image, video,
 music and speech pipelines are hot-switched through the same `/v1/models/switch`
 as the text/multimodal backends, and each releases the previous pipeline before
 loading. The quality rule is not negotiable and is enforced at load time for the
@@ -56,7 +57,7 @@ instead of quietly running a smaller model.
 - [Usage](#usage)
   - [Text + image with Inkling-2-Mini](#text--image-with-inkling-2-mini)
   - [WeMM multimodal input](#wemm-multimodal-input)
-  - [Music generation with MiniMax-Music3](#music-generation-with-minimax-music3)
+  - [Music generation with MiniMax-Music3 and YuE2-3B](#music-generation-with-minimax-music3-and-yue2-3b)
 - [Configuration](#configuration)
 - [API](#api)
 - [Models, context and memory](#models-context-and-memory)
@@ -178,7 +179,7 @@ client (curl / coding agent / desktop chat app / web console / WebSocket)
         │                            native image/audio/video decode → ordered media embeddings
         ├── /v1/images/{generations,edits} ──► h3.c ──► text encode → DiT → tiled VAE
         ├── /v1/videos ──► h3v.c ──► text encode → Ref2VA DiT → tiled video VAE + audio VAE → mp4
-        ├── /v1/generate ──► music.c ──► global LM → RVQ depth → flow DiT → Flow-VAE → WAV
+        ├── /v1/generate ──► music.c / yue2*.c ──► Music3 flow pipeline or YuE2 AR/NAR + VAE → WAV
         ├── /v1/realtime (WebSocket) ──► ws.c + rt_realtime.c ──► VAD + session state
         │        └── rt_audio.c → rt_thinker.c → rt_talker.c → rt_flow.c → rt_hift.c
         ├── /v1/systemone ──► jev.c ──► one prefill, read the distribution
@@ -209,7 +210,7 @@ state on this machine
 - **The web console is compiled in** (`src/webui_embed.c`), so `--web` needs no
   assets on disk and no second process; the apps are files under `apps/`, served
   by the same server and stored in sqlite.
-- **One model resident at a time across all ten checkpoints.** That is a bandwidth
+- **One model resident at a time across all eleven checkpoints.** That is a bandwidth
   decision, not a missing feature: two generations would halve each other's
   cache. Switching to the image, video, music or speech model releases the
   text/multimodal engine first, and switching back releases it again.
@@ -223,9 +224,10 @@ state on this machine
 - A checkpoint: ~18 GiB (Qwen3.5 or Inkling-2-Mini), ~67.39 GiB (WeMM),
   ~233 GiB (MiniMax), ~306 GiB (GLM) or ~475 GiB (DeepSeek) of SSD free for
   text/multimodal models; the image model needs ~190 GiB, the video model ~72 GiB
-  resident (Ref2VA subset; the full root holds both partitions), the music model
-  ~27.01 GiB wired and the speech model ~42 GiB. Download each as published —
-  there is no conversion step.
+  resident (Ref2VA subset; the full root holds both partitions), MiniMax-Music3
+  ~27.01 GiB wired, YuE2-3B ~6.76 GiB plus its ~0.49 GiB companion decoder,
+  and the speech model ~42 GiB. Download each as published — there is no
+  conversion step.
 
 ### 1. Build and test
 
@@ -296,8 +298,8 @@ The Qwen3.5 checkpoint is announced to clients as
 tags (`qwen3_5` / `qwen3_5_text`) only select the kernels and are also accepted
 for compatibility, but are no longer the advertised name.
 
-`start.sh` also passes `--rt`, `--img`, `--videos` and `--music`, registering the
-speech, image, video and music pipelines. `POST /v1/images/...`,
+`start.sh` also passes `--rt`, `--img`, `--videos` and repeatable `--music`,
+registering the speech, image, video and both music pipelines. `POST /v1/images/...`,
 `POST /v1/videos` and `POST /v1/generate` load their pipeline on first use through
 the same one-model swap gate; an explicit `POST /v1/models/switch` (or the
 settings panel) works too. `/v1/realtime` still needs a switch to
@@ -459,7 +461,7 @@ tools and thinking stay disabled. The bundled Web console supports multiple
 image, audio and video uploads with preview/removal and history replay across the
 three chat dialects and System One.
 
-### Music generation with MiniMax-Music3
+### Music generation with MiniMax-Music3 and YuE2-3B
 
 Register the converted Music3 checkpoint with `--music` (or
 `CWICK_MUSIC_MODEL`). It uses the same single resident slot as text, image,
@@ -515,6 +517,48 @@ generates a new latent, and blends the reference latent back with
 `audioWeight` (default `0.85`, `1.0` is closest to reconstruction). Remote HTTP
 `uploadUrl` values, callbacks and the other Suno-only controls are rejected
 rather than silently ignored.
+
+YuE2-3B is a second selectable backend on the same route. Register its parent
+checkpoint and optional companion decoder with another `--music`; at most two
+music targets are accepted:
+
+```sh
+./cwick serve --root ./models/tencent/WeMM-Video-35BA3B \
+  --backend metal --context 32768 --port 8001 --web \
+  --music ./models/MiniMaxAI/MiniMax-Music3 \
+  --music ./models/m-a-p/YuE2-3B
+```
+
+The decoder is resolved from `CWICK_YUE2_VAE`, then from the sibling
+`../YuE2-Vae` directory. A parent without its required tokenizer, generation
+config, weights or decoder is reported incomplete and is not switched in.
+`GET /v1/config` exposes both entries in `music_models`, including `backend`,
+`vae_dir`, `complete` and `loaded`; `/v1/models/switch` and the settings/App5
+selectors hot-switch between `MiniMax-Music3` and `YuE2-3B` through the same
+single resident slot.
+
+YuE2 accepts `style` or `prompt`, `lyrics`, `duration`/`seconds`, `steps`,
+`seed`, `instrumental`, `cot` (`full`, `melody` or `off`), optional explicit
+`abc`, `cfg_scale`, and phase-specific `abc_sampling` / `semantic_sampling`
+objects. Instrumental requests must not contain sung text. `steps` defaults to
+32 midpoint ODE steps; weights stay BF16, the decoder stays FP32, and no
+pruning or reduced top-k mode is used. The model first generates ABC notation
+when requested, then discrete codec tokens, 64-channel acoustic latents and a
+48 kHz stereo waveform. An exact positive duration fixes the semantic frame
+budget and crops the decoder's natural output to the requested sample count.
+The result is a 48 kHz, 16-bit stereo WAV. Job details and stdout expose load,
+tokenize, ABC, semantic, NAR, VAE and WAV stages separately; model-labelled
+counters are exported on `/v1/metrics`.
+
+```sh
+curl http://127.0.0.1:8001/v1/generate \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"YuE2-3B","style":"instrumental jazz, 100 BPM, saxophone and piano",
+       "duration":10,"steps":32,"seed":7,"instrumental":true,"cot":"off"}'
+```
+
+Music3-only cover and AR controls are rejected for YuE2 instead of being
+silently ignored.
 
 ### Logs and metrics
 
@@ -673,7 +717,7 @@ serve also have an environment twin:
 | `--models-dir DIR` | — | extra checkpoints to list (up to 8); switching loads one at a time |
 | `--img DIR` | `CWICK_IMAGE_MODEL` | image checkpoint directory; exposes `POST /v1/images/generations` and `/v1/images/edits` and allows an on-demand switch to `MiniMax-H3-Image` |
 | `--videos DIR` | `CWICK_VIDEO_MODEL` | video checkpoint directory; exposes `POST /v1/videos`, `GET /v1/videos/{id}` and `/content`, and allows an on-demand switch to `MiniMax-H3` |
-| `--music DIR` | `CWICK_MUSIC_MODEL` | MiniMax-Music3 checkpoint directory; exposes async `POST /v1/generate`, polling, WAV download and an on-demand music-model switch |
+| `--music DIR` | `CWICK_MUSIC_MODEL` | music checkpoint directory; repeat up to twice to register MiniMax-Music3 and YuE2-3B; exposes async `POST /v1/generate`, polling, WAV download and hot switching |
 | `--rt DIR` | `CWICK_REALTIME_MODEL` | speech checkpoint directory; exposes the `/v1/realtime` WebSocket and allows a switch to `Sophon-Realtime-32B-Tag` |
 | `--store DIR` | `~/.cwick/apps` | one sqlite file per app plus `auth.db` |
 
@@ -697,9 +741,9 @@ to `./models`; it is in `.gitignore`.
 | POST | `/v1/models/switch` | validate the target first, then unload one and map another; 400 for an architecture this build cannot load (resident model untouched), 409 while generating or queued. `MiniMax-H3-Image` and `MiniMax-H3` hot-load the image/video pipeline without touching the text model |
 | POST | `/v1/images/generations` | `b64_json` image from a JSON prompt; requires `--img` / `CWICK_IMAGE_MODEL` or an on-demand image switch |
 | POST | `/v1/images/edits` | `multipart/form-data` with repeatable `image` parts; same image response shape |
-| POST | `/v1/generate` | accept a MiniMax-Music3 text-to-music or `task:"cover"` job; Suno-style `code/msg/data.taskId` envelope plus local job fields |
-| GET | `/v1/generate/{id}` | job status, stage history, full-chain timing and output metadata |
-| GET | `/v1/generate/{id}/content` | complete 32 kHz, 16-bit stereo WAV |
+| POST | `/v1/generate` | accept MiniMax-Music3 text-to-music/cover or YuE2-3B instrumental/vocal jobs; Suno-style `code/msg/data.taskId` envelope plus local job fields |
+| GET | `/v1/generate/{id}` | job status, stage history, backend-specific full-chain timing and output metadata |
+| GET | `/v1/generate/{id}/content` | complete 16-bit stereo WAV: 32 kHz for Music3, 48 kHz for YuE2 |
 | POST | `/v1/generate/upload-cover` | cover alias accepting local base64/data-URL WAV in `uploadUrl`, or a completed local `taskId` + `audioId` |
 | GET | `/v1/generate/record-generation?id=…` | Suno-style polling alias for a local job |
 | POST | `/v1/videos` | async video job; JSON `prompt`, `size` (`WxH`, 256..2560, multiple of 32), `seconds`, optional `steps` (1–30, 0 = 30) and `image` (base64/data URL reference); only `variant:"Ref2VA"` exists; requires `--videos` / `CWICK_VIDEO_MODEL` |
@@ -927,7 +971,7 @@ bundled console. See DECISIONS §58 and §59.
 
 ## Image, video, music and speech pipelines
 
-Four more checkpoints sit behind their own endpoints. All are single-resident
+Five more checkpoints sit behind their own endpoints. All are single-resident
 like the text/multimodal models: switching to one releases the text engine, and
 switching back releases it. `--img DIR` / `--videos DIR` / `--music DIR` /
 `--rt DIR` (or `CWICK_IMAGE_MODEL` / `CWICK_VIDEO_MODEL` / `CWICK_MUSIC_MODEL` /
@@ -1041,13 +1085,14 @@ These are individual measured requests, not target rates or broad averages:
 | audio Messages | audio; prompt 4024 | 198.38 s | 27.72 s | 14.38 s | `/v1/messages` |
 | video Chat | video; prompt 3276 | 168.85 s | 29.32 s | 12.36 s | `/v1/chat/completions` |
 | mixed Chat | image+audio+video; 3 attachments / 8270 media tokens | 374.27 s | 34.43 s | 13.45 s | ordered multimodal turn |
-| grouped decode | short probe, 200 steps | — | — | **17.30 tok/s** | prior 15.33 tok/s; token-identical |
+| grouped decode | short probe, 200 steps | — | — | **17.04 tok/s** | 200 tokens and top-10 IDs identical |
+| fixed prefill | 4004-token prompt | — | **55.25 / 58.02 tok/s** | — | top-20 IDs and logits bit-identical |
 
 The **80 tok/s prefill and 40 tok/s decode targets remain open**. A 256-token
 prefill chunk reached 46.43 tok/s but was rejected for correctness; it is not the
 enabled path.
 
-The four non-text pipelines have their own units — one rendered image, one
+The five non-text pipelines have their own units — one rendered image, one
 mp4 or one spoken reply, not a token rate. All measured on the same M3 Max:
 
 | pipeline | phase | wall | note |
@@ -1063,6 +1108,11 @@ mp4 or one spoken reply, not a token rate. All measured on the same M3 Max:
 | MiniMax-Music3 | `POST /v1/generate`, cold after text→music switch | 54.60 s | same 1 s / 2-step smoke job over HTTP; global LM 30.71 + depth 16.81 |
 | MiniMax-Music3 | cover, 1 s, 2 steps, metal | 29.73 s | adds 1.91 s reference encode; source correlation 0.9858, no clipping |
 | MiniMax-Music3 | reference encoder, 6 s WAV | 11.74 s | 517 latent frames at 44.1 kHz |
+| YuE2-3B | `/v1/generate`, 10 s instrumental, 32 steps, metal | **110.70 s** | load 3.54 + semantic 18.06 + NAR 90.47 + VAE 2.17; exact 480,000 samples; App5/WeMM score **100** |
+| YuE2-3B | `/v1/generate`, 10 s instrumental, FP32 Accelerate attention | **57.56 s** | semantic 17.67 + NAR 37.95 + VAE 1.94; zero clipped samples; WeMM **100** |
+| YuE2-3B | `/v1/generate`, 180 s instrumental, release chunk formula | **1479.73 s** | semantic 443.94 + NAR 1001.54 + VAE 34.23; exact 8,640,000 samples; WeMM **68**, rejected for noise/clipping/low-mid masking |
+| YuE2-3B | `/v1/generate`, 180 s instrumental, clean low-crest condition | **1474.21 s** | semantic 429.99 + NAR 1010.79 + VAE 33.42; peak -0.575 dBFS, zero clipped samples; WeMM **100** |
+| YuE2-3B | `/v1/generate`, 10 s vocal, 32 steps, metal | **121.34 s** | load 3.47 + semantic 10.29 + NAR 108.94 + VAE 2.11; five-bar ABC; WeMM **99**, vocal presence 0.9994, zero full-scale PCM samples |
 | Sophon-Realtime-32B-Tag | ear, 8.73 s audio | 0.17 s | ≈52× realtime, 55 audio embeddings |
 | Sophon-Realtime-32B-Tag | turn 1, cold | 18.54 s | prefill 8.16 + decode 9.40, first audio 12.96 s, 4.08 s speech |
 | Sophon-Realtime-32B-Tag | turn 2, warm | **13.22 s** | prefill 2.83 s (static prompt reused), first audio 7.67 s |
@@ -1216,6 +1266,7 @@ cwick/
 │   ├── h3*.c/.m       MiniMax-H3-Image: conditioner, DiT, tiled VAE
 │   ├── h3v*.c/.m      MiniMax-H3 video: Ref2VA DiT, temporal/tiled VAE, mp4
 │   ├── music.c        MiniMax-Music3: global/depth LM, flow DiT, Flow-VAE
+│   ├── yue2*.c/.m     YuE2-3B: tokenizer/sampler, MoT AR/NAR, flow matching, Oobleck VAE
 │   ├── rt_*.c         speech: .pt reader, audio tower, thinker, talker, flow, HiFT, VAD
 │   ├── ws.c           WebSocket transport for /v1/realtime
 │   ├── metal*.c/.m    Metal kernels and the zero-copy arena

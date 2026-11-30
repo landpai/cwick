@@ -1,10 +1,10 @@
 /* h3v_gpu.m — Metal device, pipelines and kernels for video generation.
  *
- * Three kernels cover the whole compute cost of a clip:
+ * Video generation uses three kernel families:
  *
- *   gemm_bf16   DiT projections. The checkpoint's BF16 bytes stay in the mmap
- *               and are staged as BF16 tiles; the activation is staged to BF16
- *               as well and the product accumulates in FP32 fragments.
+ *   gemm_bf16   DiT and text projections. The checkpoint's BF16 bytes stay in
+ *               the mmap and are staged as BF16 tiles; the activation is staged
+ *               to BF16 as well and the product accumulates in FP32 fragments.
  *   gemm_f32    VAE projections. Those weights are F32 and stay F32 through
  *               the fragment product, so the decoder keeps its checkpoint
  *               precision instead of inheriting the DiT's BF16 activation.
@@ -71,16 +71,13 @@ static void gemm_core(device const float *A,
                       threadgroup T (*tA)[TG_K],
                       threadgroup T (*tB)[TG_K]) {
     device const T *W = (device const T *)((device const char *)Wr + a.woff);
-
     int m0 = (int)tg.y * TG_M, n0 = (int)tg.x * TG_N;
     int mg = (int)(sgi >> 1) * 32, ng = (int)(sgi & 1) * 32;
     int lin = (int)lid.x;
-
     simdgroup_float8x8 acc[4][4];
     for (int i = 0; i < 4; i++)
         for (int j = 0; j < 4; j++)
             acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-
     for (int k0 = 0; k0 < a.k; k0 += TG_K) {
         for (int pass = 0; pass < TG_M * TG_K / 128; pass++) {
             int idx = pass * 128 + lin;
@@ -211,6 +208,108 @@ kernel void gemm_bf16_small(device const float *A [[buffer(0)]],
     threadgroup bfloat tB[TG_N][TG_K];
     gemm_core_small<bfloat, simdgroup_bfloat8x8>(A, Wr, C, a, tg, lid, sgi,
                                                 tC, tA, tB);
+}
+
+template<typename T, typename F>
+static void gemm_core_pair_small(device const float *A,
+                                 device const T *W0,
+                                 device const T *W1,
+                                 device float *C0,
+                                 device float *C1,
+                                 constant gargs &a,
+                                 uint2 tg,
+                                 uint2 lid,
+                                 uint sgi,
+                                 threadgroup float (*tC0)[TG_N],
+                                 threadgroup float (*tC1)[TG_N],
+                                 threadgroup T (*tA)[TG_K],
+                                 threadgroup T (*tB)[TG_K]) {
+    constexpr int TM = 16;
+    int m0 = (int)tg.y * TM, n0 = (int)tg.x * TG_N;
+    int mg = (int)(sgi >> 1) * 8, ng = (int)(sgi & 1) * 32;
+    int lin = (int)lid.x;
+    simdgroup_float8x8 acc0[1][4], acc1[1][4];
+    for (int j = 0; j < 4; j++) {
+        acc0[0][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        acc1[0][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    for (int k0 = 0; k0 < a.k; k0 += TG_K) {
+        for (int pass = 0; pass < TM * TG_K / 128; pass++) {
+            int idx = pass * 128 + lin;
+            int r = idx / TG_K, c = idx % TG_K;
+            int gm = m0 + r, gk = k0 + c;
+            tA[r][c] = (gm < a.rows) ? T(A[(long)gm * a.lda + gk]) : T(0.0f);
+        }
+        for (int pass = 0; pass < TG_M * TG_K / 128; pass++) {
+            int idx = pass * 128 + lin;
+            int r = idx / TG_K, c = idx % TG_K;
+            int gn = n0 + r, gk = k0 + c;
+            tB[r][c] = (gn < a.cols) ? W0[(long)gn * a.k + gk] : T(0.0f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int kf = 0; kf < TG_K / 8; kf++) {
+            F af[1], bf[4];
+            for (int mi = 0; mi < 1; mi++)
+                simdgroup_load(af[mi], &tA[mg + mi * 8][kf * 8], TG_K);
+            for (int ni = 0; ni < 4; ni++)
+                simdgroup_load(bf[ni], &tB[ng + ni * 8][kf * 8], TG_K,
+                               ulong2(0, 0), true);
+            for (int ni = 0; ni < 4; ni++)
+                simdgroup_multiply_accumulate(acc0[0][ni], af[0], bf[ni],
+                                              acc0[0][ni]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int pass = 0; pass < TG_M * TG_K / 128; pass++) {
+            int idx = pass * 128 + lin;
+            int r = idx / TG_K, c = idx % TG_K;
+            int gn = n0 + r, gk = k0 + c;
+            tB[r][c] = (gn < a.cols) ? W1[(long)gn * a.k + gk] : T(0.0f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int kf = 0; kf < TG_K / 8; kf++) {
+            F af[1], bf[4];
+            for (int mi = 0; mi < 1; mi++)
+                simdgroup_load(af[mi], &tA[mg + mi * 8][kf * 8], TG_K);
+            for (int ni = 0; ni < 4; ni++)
+                simdgroup_load(bf[ni], &tB[ng + ni * 8][kf * 8], TG_K,
+                               ulong2(0, 0), true);
+            for (int ni = 0; ni < 4; ni++)
+                simdgroup_multiply_accumulate(acc1[0][ni], af[0], bf[ni],
+                                              acc1[0][ni]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (int ni = 0; ni < 4; ni++) {
+        simdgroup_store(acc0[0][ni], &tC0[mg][ng + ni * 8], TG_N);
+        simdgroup_store(acc1[0][ni], &tC1[mg][ng + ni * 8], TG_N);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int pass = 0; pass < 32; pass++) {
+        int idx = pass * 128 + lin;
+        int r = idx / TG_N, c = idx % TG_N;
+        int gm = m0 + r, gn = n0 + c;
+        if (gm < a.rows && gn < a.cols) {
+            long ci = (long)gm * a.ldc + gn;
+            C0[ci] = a.accum ? C0[ci] + tC0[r][c] : tC0[r][c];
+            C1[ci] = a.accum ? C1[ci] + tC1[r][c] : tC1[r][c];
+        }
+    }
+}
+
+kernel void gemm_bf16_small_pair(device const float *A [[buffer(0)]],
+                                 device const bfloat *W0 [[buffer(1)]],
+                                 device const bfloat *W1 [[buffer(2)]],
+                                 device float *C0 [[buffer(3)]],
+                                 device float *C1 [[buffer(4)]],
+                                 constant gargs &a [[buffer(5)]],
+                                 uint2 tg [[threadgroup_position_in_grid]],
+                                 uint2 lid [[thread_position_in_threadgroup]],
+                                 uint sgi [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float tC0[16][TG_N], tC1[16][TG_N];
+    threadgroup bfloat tA[16][TG_K];
+    threadgroup bfloat tB[TG_N][TG_K];
+    gemm_core_pair_small<bfloat, simdgroup_bfloat8x8>(
+        A, W0, W1, C0, C1, a, tg, lid, sgi, tC0, tC1, tA, tB);
 }
 
 kernel void gemm_bf16_qkv(device const float *A [[buffer(0)]],
@@ -500,6 +599,7 @@ static void attn_core_online(device const float *Q,
                             threadgroup float (*tDiag)[8][8]) {
     const int QSPAN = HD / 32;
     const int KSPAN = HD / 8;
+    const int QROWS = AM;
     const int lin = (int)lid.x;
     const int m0 = (int)tg.x * AM;
     const int hoff = (int)tg.y * a.hoff;
@@ -562,7 +662,7 @@ static void attn_core_online(device const float *Q,
             simdgroup_store(S[ni], &sc[sgi * 8][ni * 8], AK);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (lin < AM) {
+        if (lin < QROWS) {
             float bm = -INFINITY;
             for (int c = 0; c < AK; c++)
                 if (j0 + c < a.seq) {
@@ -588,7 +688,7 @@ static void attn_core_online(device const float *Q,
         for (int nf = 0; nf < NF; nf++)
             simdgroup_multiply(dmat, O[nf], O[nf]);
 
-        if (lin < AM) {
+        if (lin < QROWS) {
             float sum = 0.0f;
             for (int c = 0; c < AK; c++) {
                 float p = (j0 + c < a.seq) ? exp(sc[lin][c] * a.scale - tMax[lin]) : 0.0f;
@@ -675,7 +775,7 @@ kernel void attn64(device const float *Q [[buffer(0)]],
     threadgroup float tAlpha[AM];
     threadgroup float tDiag[8][8][8];
     attn_core_online<64, 8>(Q, Kb, Vb, Ob, a, tg, lid, sgi, slane,
-                            tQ, tK, tV, u.s, u.o, tP, tSum, tMax, tAlpha, tDiag);
+                           tQ, tK, tV, u.s, u.o, tP, tSum, tMax, tAlpha, tDiag);
 }
 
 kernel void attn128_twopass(device const float *Q [[buffer(0)]],
@@ -905,7 +1005,7 @@ static double h3vm_now_s(void) {
 static id<MTLDevice> g_dev;
 static id<MTLCommandQueue> g_q;
 static id<MTLComputePipelineState> p_gemm_bf16, p_gemm_f32, p_gemm_qkv;
-static id<MTLComputePipelineState> p_gemm_bf16_small;
+static id<MTLComputePipelineState> p_gemm_bf16_small, p_gemm_bf16_small_pair;
 static id<MTLComputePipelineState> p_swiglu;
 static id<MTLComputePipelineState> p_qk_prep;
 static id<MTLComputePipelineState> p_attn128, p_attn64;
@@ -1014,6 +1114,8 @@ int h3vm_init(void) {
                           [lib newFunctionWithName:@"gemm_bf16"] error:&err];
         p_gemm_bf16_small = [g_dev newComputePipelineStateWithFunction:
                           [lib newFunctionWithName:@"gemm_bf16_small"] error:&err];
+        p_gemm_bf16_small_pair = [g_dev newComputePipelineStateWithFunction:
+                          [lib newFunctionWithName:@"gemm_bf16_small_pair"] error:&err];
         p_gemm_f32 = [g_dev newComputePipelineStateWithFunction:
                          [lib newFunctionWithName:@"gemm_f32"] error:&err];
         p_gemm_qkv = [g_dev newComputePipelineStateWithFunction:
@@ -1034,8 +1136,10 @@ int h3vm_init(void) {
                        [lib newFunctionWithName:@"inkling_decode_attn"] error:&err];
         p_inkling_prefill_attn = [g_dev newComputePipelineStateWithFunction:
                        [lib newFunctionWithName:@"inkling_prefill_attn"] error:&err];
-        if (!p_gemm_bf16 || !p_gemm_bf16_small || !p_gemm_f32 || !p_gemm_qkv ||
-            !p_swiglu || !p_qk_prep || !p_attn128 || !p_attn64 || !p_attn128_twopass || !p_attn64_twopass ||
+        if (!p_gemm_bf16 || !p_gemm_bf16_small || !p_gemm_bf16_small_pair ||
+            !p_gemm_f32 || !p_gemm_qkv ||
+            !p_swiglu || !p_qk_prep || !p_attn128 || !p_attn64 ||
+            !p_attn128_twopass || !p_attn64_twopass ||
             !p_inkling_decode_attn || !p_inkling_prefill_attn) {
             fprintf(stderr, "h3v gpu: pipeline creation failed: %s\n",
                     [[err localizedDescription] UTF8String]);
@@ -1048,8 +1152,9 @@ int h3vm_init(void) {
 void h3vm_shutdown(void) {
     @autoreleasepool {
         p_gemm_bf16 = nil; p_gemm_f32 = nil; p_gemm_qkv = nil;
-        p_gemm_bf16_small = nil;
-        p_attn128 = nil; p_attn64 = nil; p_inkling_decode_attn = nil;
+        p_gemm_bf16_small = nil; p_gemm_bf16_small_pair = nil;
+        p_attn128 = nil; p_attn64 = nil;
+        p_inkling_decode_attn = nil;
         p_inkling_prefill_attn = nil;
         p_dec_scores = nil; p_dec_scores_cap = 0;
         g_q = nil;
@@ -1063,6 +1168,7 @@ void h3vm_shutdown(void) {
 
 /* ---- dispatch ----------------------------------------------------- */
 typedef struct { int rows, k, cols, lda, ldc; int64_t woff; int qpart, qhd, accum; } h3vm_args;
+typedef struct { int seq, qld, kld, heads, kvheads, hd, keys; float scale; } h3vm_yargs;
 typedef struct { uint n, nhalf, legacy; } h3vm_sargs;
 typedef struct { uint seq, ld, heads, hd, rope_on, rope_mode; float eps; } h3vm_qkargs;
 
@@ -1112,7 +1218,8 @@ static int h3vm_gemm(const float *a, const void *w, float *c,
 }
 
 int h3vm_gemm_bf16_batch(const h3v_gpu_bf16_item *items, int n) {
-    if (!g_dev || !p_gemm_bf16 || !p_gemm_bf16_small || !items || n <= 0 || n > 64) return 0;
+    if (!g_dev || !p_gemm_bf16 || !p_gemm_bf16_small || !p_gemm_bf16_small_pair ||
+        !items || n <= 0 || n > 64) return 0;
     @autoreleasepool {
         id<MTLBuffer> ba[64], bw[64], bc[64];
         NSUInteger ao[64], wo[64], co[64];
@@ -1144,13 +1251,34 @@ int h3vm_gemm_bf16_batch(const h3v_gpu_bf16_item *items, int n) {
         else
             e = [cb computeCommandEncoder];
         for (int i = 0; i < n; i++) {
-            [e setComputePipelineState:p_gemm_bf16];
+            int tile_rows = items[i].rows <= 16 ? 16 : 64;
+            if (tile_rows == 16 && i + 1 < n && items[i + 1].rows <= 16 &&
+                items[i].a == items[i + 1].a &&
+                items[i].rows == items[i + 1].rows &&
+                items[i].k == items[i + 1].k &&
+                items[i].cols == items[i + 1].cols &&
+                items[i].lda == items[i + 1].lda &&
+                items[i].ldc == items[i + 1].ldc) {
+                [e setComputePipelineState:p_gemm_bf16_small_pair];
+                [e setBuffer:ba[i] offset:ao[i] atIndex:0];
+                [e setBuffer:bw[i] offset:wo[i] atIndex:1];
+                [e setBuffer:bw[i + 1] offset:wo[i + 1] atIndex:2];
+                [e setBuffer:bc[i] offset:co[i] atIndex:3];
+                [e setBuffer:bc[i + 1] offset:co[i + 1] atIndex:4];
+                [e setBytes:&ar[i] length:sizeof(ar[i]) atIndex:5];
+                MTLSize grid = MTLSizeMake((NSUInteger)((items[i].cols + 63) / 64),
+                                           (NSUInteger)((items[i].rows + 15) / 16), 1);
+                [e dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(H3VM_TG, 1, 1)];
+                i++;
+                continue;
+            }
+            [e setComputePipelineState:tile_rows == 16 ? p_gemm_bf16_small : p_gemm_bf16];
             [e setBuffer:ba[i] offset:ao[i] atIndex:0];
             [e setBuffer:bw[i] offset:wo[i] atIndex:1];
             [e setBuffer:bc[i] offset:co[i] atIndex:2];
             [e setBytes:&ar[i] length:sizeof(ar[i]) atIndex:3];
             MTLSize grid = MTLSizeMake((NSUInteger)((items[i].cols + 63) / 64),
-                                       (NSUInteger)((items[i].rows + 63) / 64), 1);
+                                       (NSUInteger)((items[i].rows + tile_rows - 1) / tile_rows), 1);
             [e dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(H3VM_TG, 1, 1)];
         }
         [e endEncoding];

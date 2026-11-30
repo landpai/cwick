@@ -451,12 +451,14 @@
         <div class="panel-head">
           <div>
             <h3 data-i18n="set.music">音乐模型</h3>
-            <p data-i18n="set.musicTip">MiniMax-Music3 使用独立常驻槽位；生成或切换前会释放文本、语音、图像和视频权重</p>
+            <p data-i18n="set.musicTip">MiniMax-Music3 与 YuE2-3B 共用同一个常驻槽位；切换前会释放文本、语音、图像、视频和旧音乐权重</p>
           </div>
           <span id="musicStatePill" class="pill mono" data-i18n="set.musicIdle">未加载</span>
         </div>
         <div class="kv-grid">
+          <div class="kv"><span data-i18n="set.musicModel">音乐后端</span><b><select id="musicModelSelect" aria-label="Music model"><option value="">—</option></select></b></div>
           <div class="kv"><span data-i18n="set.musicDir">模型目录</span><b id="musicDir" class="mono">—</b></div>
+          <div class="kv"><span data-i18n="set.musicVae">YuE2 VAE</span><b id="musicVaeDir" class="mono">—</b></div>
           <div class="kv"><span data-i18n="set.musicEndpoints">接口</span><b class="mono">POST/GET /v1/generate</b></div>
           <div class="kv"><span data-i18n="set.musicJob">当前 / 最近任务</span><b id="musicJobId" class="mono">—</b></div>
           <div class="kv"><span data-i18n="set.musicPhase">阶段</span><b id="musicJobPhase" class="mono">—</b></div>

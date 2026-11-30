@@ -2,8 +2,8 @@
 # Serve a checkpoint on 0.0.0.0:8001 with the prefix cache on.
 #
 # Usage: ./start.sh [glm-5.3-flash | deepSeek-v4.1-flash-1017 | MiniMax-M3.1-Flash
-#                    | qwen3.5-9b | WeMM-Video-35BA3B]
-# (bare "glm" / "deepseek" / "minimax" / "qwen" / "wemm" work too; default is
+#                    | qwen3.5-9b | WeMM-Video-35BA3B | yue2]
+# (bare "glm" / "deepseek" / "minimax" / "qwen" / "wemm" / "music" work too; default is
 # deepSeek-v4.1-flash-1017 — switching models later needs no restart:
 # POST /v1/models/switch.)
 #
@@ -61,30 +61,35 @@ case "$1" in
         # fixed 50 MiB), so the prefix cache holds far more of them than the
         # GLM size quoted above suggests.
         ROOT=./models/xtools-at/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic
-        CTX=131072 ;;
+        CTX=500000 ;;
     mm|minimax|MiniMax-M3.1-Flash)
         # 32K positions, not 500K: this checkpoint's KV is bf16 GQA at 2.3 KiB
         # per position per layer, so 500K would be 64 GiB of cache -- taken out
         # of the expert cache, which is what the token rate actually runs on.
         ROOT=./models/MiniMaxAI/MiniMax-M3.1-Flash
-        CTX=32768 ;;
+        CTX=500000 ;;
     ik)
         # 32K positions, not 500K: this checkpoint's KV is bf16 GQA at 2.3 KiB
         # per position per layer, so 500K would be 64 GiB of cache -- taken out
         # of the expert cache, which is what the token rate actually runs on.
         ROOT=./models/thinkingmachines/Inkling-2-Mini
-        CTX=32768 ;;
+        CTX=500000 ;;
     wemm|WeMM-Video-35BA3B)
         # Full BF16 omni model: 67.4 GiB of weights plus a small GQA/DeltaNet
         # state. 128K positions leave room for media prompts while staying
         # below the 80% memory ceiling on the 128 GiB target machine.
         ROOT=./models/tencent/WeMM-Video-35BA3B
-        CTX=131072 ;;
+        CTX=500000 ;;
+    yue2|music)
+        # Keep WeMM resident for App5 source-audio captioning and quality review;
+        # both music backends are registered for lazy hot switching.
+        ROOT=./models/tencent/WeMM-Video-35BA3B
+        CTX=500000 ;;
     ""|ds|deepseek|deepSeek-v4.1-flash-1017)
         ROOT=./models/deepseek-ai/DeepSeek-V4.1-Flash-1017
         CTX=500000 ;;
     *)
-        echo "unknown model '$1' (want glm-5.3-flash, deepSeek-v4.1-flash-1017, MiniMax-M3.1-Flash, qwen3.5-9b or WeMM-Video-35BA3B)" >&2
+        echo "unknown model '$1' (want glm-5.3-flash, deepSeek-v4.1-flash-1017, MiniMax-M3.1-Flash, qwen3.5-9b, WeMM-Video-35BA3B or yue2)" >&2
         exit 2 ;;
 esac
 
@@ -94,6 +99,7 @@ CWICK_SEED=42 CWICK_H3_WIRE=1 ./cwick serve --root "$ROOT" --host 0.0.0.0 --lan 
     --img ./models/MiniMaxAI/MiniMax-H3-Image \
     --videos ./models/MiniMaxAI/MiniMax-H3 \
     --music ./models/MiniMaxAI/MiniMax-Music3 \
+    --music ./models/m-a-p/YuE2-3B \
     --context "$CTX"  --max-tokens 50000 \
     --prefix-cache-dir ./pfxcache --password "${CWICK_PASSWORD:-cwick-local}" \
     --store ./dbs/  \

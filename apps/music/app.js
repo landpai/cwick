@@ -5,6 +5,8 @@
   const STORE_KEY = 'cwick.music.v2';
   const TEXT_MODEL_KEY = 'cwick.music.text-model';
   const MUSIC_ID = 'MiniMax-Music3';
+  const YUE2_ID = 'YuE2-3B';
+  const MUSIC_MODEL_KEY = 'cwick.music.model';
   const MAX_AUDIO_BYTES = 32 * 1024 * 1024;
   const QUALITY_TARGET = 90;
   const AUDIO_EXT_MIME = {
@@ -15,7 +17,8 @@
   const PHASE_NAMES = {
     load: '加载模型', tokenize: '提示词', reference_encode: '参考音频编码',
     global_lm: '全局语言模型', depth: 'RVQ 深度解码', condition: '条件编码',
-    flow: 'Flow 生成', vocoder: '声码器', wav: 'WAV 封装', done: '完成'
+    flow: 'Flow 生成', vocoder: '声码器', wav: 'WAV 封装',
+    abc: 'ABC 条件生成', semantic: '语义代码生成', nar: 'NAR 声码器', vae: 'YuE2 VAE 解码', done: '完成'
   };
 
   const IDEA_THEMES = [
@@ -37,7 +40,7 @@
   };
 
   const S = {
-    textModel: '', textLoaded: false, musicLoaded: false,
+    textModel: '', textLoaded: false, musicLoaded: false, musicModel: MUSIC_ID, musicModels: [],
     textFallback: '', busy: false, pollTimer: 0, pollFailures: 0, taskId: '',
     objectUrl: '', ideaSerial: 0, ideaSeconds: 0,
     sourceAudio: null, audioLoading: false, audioSerial: 0, pendingAudioUrl: '',
@@ -93,11 +96,23 @@
     $('removeAudio').disabled = blocked || !S.sourceAudio;
     $('qualityBtn').disabled = blocked || !S.sourceAudio
       || !S.quality?.suggestion || !!S.quality?.applied || S.quality.score >= QUALITY_TARGET;
+    if ($('musicModel')) $('musicModel').disabled = blocked;
     renderHistory();
   }
 
   function isVocal() {
     return $('vocalMode').value === 'vocal';
+  }
+
+  function updateMusicDefaults() {
+    const steps = $('steps');
+    if (steps.dataset.model !== S.musicModel) {
+      steps.value = String(S.musicModel === YUE2_ID ? 32 : 30);
+      steps.dataset.model = S.musicModel;
+    }
+    $('switchMusic').title = S.musicModel === YUE2_ID
+      ? 'YuE2-3B：32 步 ODE，未指定 cfg_scale 时使用原生默认值'
+      : 'MiniMax-Music3：30 步 Flow，cfg_scale=1.7';
   }
 
   function updateModeUI() {
@@ -472,36 +487,43 @@
     const objective = stats
       ? ` PCM checks: ${stats.duration.toFixed(3)}s, sample peak ${stats.samplePeakDbfs.toFixed(2)} dBFS, clipped samples ${stats.clippedSamples}.`
       : '';
+    const questions = {
+      clean: {
+        type: 'noul',
+        instructions: 'Does the attached track sound clean and free of distracting hiss, crackle, static, distortion, or muddiness?',
+        criteria: { true: 'Clean and free of distracting artifacts', false: 'Has distracting artifacts' }
+      },
+      coherent: {
+        type: 'noul',
+        instructions: instrumental
+          ? 'Are the melody, bass, and arrangement clear and coherent rather than obscured by noise?'
+          : 'Are the lead vocal, lyrics, melody, bass, and arrangement clear and coherent rather than obscured by noise?',
+        criteria: { true: 'Clear and coherent', false: 'Obscured or incoherent' }
+      },
+      pleasant: {
+        type: 'noul',
+        instructions: 'Is the overall listening experience clean, comfortable, and pleasant?',
+        criteria: { true: 'Pleasant and comfortable', false: 'Unpleasant or uncomfortable' }
+      }
+    };
+    if (!instrumental) questions.vocals = {
+      type: 'noul',
+      instructions: 'Are audible sung vocals clearly present in the attached track, rather than instrumental music only?',
+      criteria: { true: 'Audible sung vocals are present', false: 'No audible sung vocals' }
+    };
     const result = await postJson('/v1/systemone', {
       model: S.textModel,
       audios: [dataUrl],
       state: `The attached audio is a ${seconds}-second ${instrumental ? 'instrumental' : 'vocal'} music track.${objective}`,
-      questions: {
-        clean: {
-          type: 'noul',
-          instructions: 'Does the attached track sound clean and free of distracting hiss, crackle, static, distortion, or muddiness?',
-          criteria: { true: 'Clean and free of distracting artifacts', false: 'Has distracting artifacts' }
-        },
-        coherent: {
-          type: 'noul',
-          instructions: instrumental
-            ? 'Are the melody, bass, and arrangement clear and coherent rather than obscured by noise?'
-            : 'Are the lead vocal, lyrics, melody, bass, and arrangement clear and coherent rather than obscured by noise?',
-          criteria: { true: 'Clear and coherent', false: 'Obscured or incoherent' }
-        },
-        pleasant: {
-          type: 'noul',
-          instructions: 'Is the overall listening experience clean, comfortable, and pleasant?',
-          criteria: { true: 'Pleasant and comfortable', false: 'Unpleasant or uncomfortable' }
-        }
-      }
+      questions
     });
     const answers = result.answers || {};
     const values = ['clean', 'coherent', 'pleasant'].map((key) => Number(answers[key]?.noul));
     if (values.some((value) => !Number.isFinite(value))) throw new Error('WeMM System One 未返回完整音质概率');
     return {
       score: Math.round(values.reduce((sum, value) => sum + value, 0) / values.length * 100),
-      probabilities: { clean: values[0], coherent: values[1], pleasant: values[2] }
+      probabilities: { clean: values[0], coherent: values[1], pleasant: values[2] },
+      vocalPresence: instrumental ? null : Number(answers.vocals?.noul)
     };
   }
 
@@ -514,18 +536,42 @@
       const data = Array.isArray(j.data) ? j.data : [];
       let loadedText = null;
       let fallbackText = null;
-      let music = null;
+      const music = [];
       for (const entry of data) {
         const c = entry.cwick || {};
         if (!c.kind && c.supported !== false) {
           if (!fallbackText) fallbackText = entry.id;
           if (c.loaded && !loadedText) loadedText = entry;
         }
-        if ((c.kind === 'music' || entry.id === MUSIC_ID) && !music) music = entry;
+        if (c.kind === 'music' || entry.id === MUSIC_ID || entry.id === YUE2_ID) music.push(entry);
       }
+      S.musicModels = music;
+      const savedMusic = localStorage.getItem(MUSIC_MODEL_KEY) || '';
+      const availableMusic = music.some((entry) => entry.id === savedMusic) ? savedMusic
+        : (music.some((entry) => entry.id === YUE2_ID) ? YUE2_ID : MUSIC_ID);
+      S.musicModel = music.some((entry) => entry.id === availableMusic) ? availableMusic : MUSIC_ID;
+      localStorage.setItem(MUSIC_MODEL_KEY, S.musicModel);
+      const selectedMusic = music.find((entry) => entry.id === S.musicModel);
+      S.musicLoaded = !!(selectedMusic?.cwick?.loaded);
+      const musicSelect = $('musicModel');
+      if (musicSelect) {
+        const wanted = music.length ? music.map((entry) => entry.id) : [MUSIC_ID, YUE2_ID];
+        if (musicSelect.dataset.ready !== wanted.join(',')) {
+          musicSelect.replaceChildren();
+          for (const id of wanted) {
+            const option = document.createElement('option');
+            option.value = id;
+            option.textContent = id;
+            musicSelect.appendChild(option);
+          }
+          musicSelect.dataset.ready = wanted.join(',');
+        }
+        musicSelect.value = S.musicModel;
+        musicSelect.disabled = S.busy || S.audioLoading;
+      }
+      updateMusicDefaults();
       S.textFallback = fallbackText || '';
       S.textLoaded = !!loadedText;
-      S.musicLoaded = !!(music && music.cwick && music.cwick.loaded);
       if (loadedText && loadedText.id) {
         S.textModel = loadedText.id;
         localStorage.setItem(TEXT_MODEL_KEY, loadedText.id);
@@ -537,7 +583,7 @@
       $('textPill').textContent = S.textLoaded
         ? `文本模型已就绪 · ${S.textModel}` : '文本模型未加载';
       $('textPill').className = `pill${S.textLoaded ? ' ready' : ''}`;
-      $('musicPill').textContent = S.musicLoaded ? '音乐模型已就绪' : '音乐模型按需加载';
+      $('musicPill').textContent = S.musicModel + (S.musicLoaded ? ' · 已就绪' : ' · 按需加载');
       $('musicPill').className = `pill${S.musicLoaded ? ' ready' : ''}`;
       updateControls();
       return true;
@@ -552,7 +598,7 @@
     await readModels();
     if (which === 'music') {
       if (S.musicLoaded) return;
-      await postJson('/v1/models/switch', { model: MUSIC_ID });
+      await postJson('/v1/models/switch', { model: S.musicModel });
     } else {
       if (S.textLoaded) return;
       if (!S.textModel) throw new Error('目录里没有可用的文本模型');
@@ -616,14 +662,16 @@
     const { wordCount, density, timeline } = captionGuidance(seconds, vocal);
     return {
       system: vocal
-        ? 'You are a professional songwriter. Output only one valid JSON object with keys title, style, lyrics. '
-          + 'Do not wrap it in markdown. style must be a complete English Structured Caption of ' + wordCount
+        ? 'You are a professional songwriter. Output only one valid JSON object with keys title, style, lyrics, yue2_style. '
+          + 'Do not wrap it in markdown. yue2_style must be a concise comma-separated English tag string of at most 600 characters. '
+          + 'style must be a complete English Structured Caption of ' + wordCount
           + ' English words using exactly these three top-level headings in this order:\n'
           + captionShape(true) + '\n'
           + `The complete vocal track must fit ${seconds} seconds. Write a memorable singable melody and a stable harmony. `
           + 'Vocals must be present: specify language, voice type, diction and phrasing. Keep the lead vocal clear and natural. '
           + 'Avoid noise, distortion, dense effects and aggressive percussion. Never use the words silence or silent. '
-          + 'Lyrics must be original, concise and duration-aware: for 10 seconds use only one or two short singable lines. '
+          + 'Lyrics must be original, concise and duration-aware: use only as many singable lines as fit clearly '
+          + `within ${seconds} seconds. `
           + density + ' ' + timeline
         : 'You are a professional instrumental music producer. Output only an English Structured Caption, '
           + 'with no JSON, no markdown, no bullets, no title, no lyrics, and no commentary. Use exactly these '
@@ -696,11 +744,12 @@
       style = addSections(style, obj);
       const title = typeof obj.title === 'string' ? obj.title : '';
       if (!style) throw new Error('文本模型返回的 JSON 里没有描述');
-      return { style, title, lyrics: typeof obj.lyrics === 'string' ? obj.lyrics : '' };
+      return { style, title, lyrics: typeof obj.lyrics === 'string' ? obj.lyrics : '',
+        yue2_style: typeof obj.yue2_style === 'string' ? obj.yue2_style : '' };
     }
     const style = addSections(grab('style') || grab('prompt'), null);
     if (!style) throw new Error('文本模型没有按 JSON 格式返回描述');
-    return { style, title: grab('title'), lyrics: grab('lyrics') };
+    return { style, title: grab('title'), lyrics: grab('lyrics'), yue2_style: grab('yue2_style') };
   }
 
   function validateCaption(raw, seconds, vocal = false) {
@@ -741,6 +790,50 @@
         throw new Error(`编排时间线超过 ${seconds} 秒，请压缩到请求时长`);
     }
     return style;
+  }
+
+  function yue2StyleFromCaption(caption, vocal = false) {
+    const line = (label) => {
+      const match = String(caption || '').match(new RegExp('^' + label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ':\\s*(.+)$', 'im'));
+      return match ? match[1].trim() : '';
+    };
+    const parts = [line('Basic Attributes'), line('Instrumental Focus')];
+    const groove = line('Groove & Foundation Progression');
+    if (groove) parts.push(groove.split(/(?<=[.!?])\s+/)[0]);
+    if (vocal) parts.push(line('Vocals'));
+    return parts.filter(Boolean).join(', ').slice(0, 800);
+  }
+
+  function yue2VocalAbc(seconds, style = '') {
+    const bpmMatch = String(style).match(/\b(\d+(?:\.\d+)?)\s*bpm\b/i);
+    const bpm = bpmMatch ? Math.max(40, Math.min(240, Math.round(Number(bpmMatch[1])))) : 120;
+    const keyMatch = String(style).match(/key\s+is\s+([A-G](?:-flat|-sharp|#|b)?)[^.]*?scale\s+is\s+(major|minor)/i)
+      || String(style).match(/\b([A-G](?:-flat|-sharp|#|b)?)\s+(major|minor)\b/i);
+    const rawKey = keyMatch ? keyMatch[1].replace(/-flat$/i, 'b').replace(/-sharp$/i, '#') : 'C';
+    const note = rawKey[0].toUpperCase() + rawKey.slice(1).toLowerCase();
+    const minor = keyMatch ? keyMatch[2].toLowerCase() === 'minor' : false;
+    const bars = Math.max(1, Math.ceil(seconds * bpm / 240));
+    const pitchClass = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
+    const tonic = pitchClass[note[0]] + (note.includes('#') ? 1 : note.includes('b') ? -1 : 0);
+    const intervals = minor ? [0, 2, 3, 5, 7, 8, 10] : [0, 2, 4, 5, 7, 9, 11];
+    const names = ['C', '^C', 'D', '_E', 'E', 'F', '^F', 'G', '_A', 'A', '_B', 'B'];
+    const degree = (index, bass = false) => {
+      const midi = 60 + tonic + intervals[index % 7];
+      const name = names[((midi % 12) + 12) % 12];
+      return name + (bass ? ',' : '');
+    };
+    const melody = [0, 2, 1, 3, 2, 4, 3, 5, 4, 6, 5, 4, 3, 1, 2, 0, 1, 2, 3, 4, 0];
+    const roots = [0, 0, 3, 3, 4, 4, 0, 0, 5, 5, 3, 3, 4, 4, 0, 0, 4, 4, 3, 4, 0];
+    const vocalBars = Array.from({ length: bars }, (_, i) =>
+      `${degree(melody[i % melody.length])}2 ${degree(melody[(i + 1) % melody.length])}2`);
+    const instrumentalBars = Array.from({ length: bars }, (_, i) =>
+      `${degree(roots[i % roots.length], true)}4`);
+    return 'X:1\nT:\nM:4/4\nL:1/4\n' + `Q:1/4=${bpm}\n`
+      + 'V: Vocal clef=treble name="Vocal Melody" snm="Vocal"\n'
+      + 'V: Ins clef=treble name="Ins Melody" snm="Inst."\n'
+      + `K:${note}${minor ? 'min' : 'maj'}\n`
+      + 'V: Vocal\n' + vocalBars.join(' | ') + ' |\n'
+      + 'V: Ins\n' + instrumentalBars.join(' | ') + ' |\n';
   }
 
   function validateVocalLyrics(raw, seconds) {
@@ -798,6 +891,7 @@
       if (!style) throw new Error(`文本模型连续两次未返回完整${vocal ? '带人声' : '纯音乐'} Structured Caption：` + captionError.message);
       $('prompt').value = fitBytes(style, 4000);
       $('lyrics').value = lyrics;
+      S.yue2Style = yue2StyleFromCaption(style, vocal);
       S.ideaSeconds = seconds;
       $('ideaMeta').hidden = false;
       $('ideaMeta').textContent = `由 ${S.textModel} 生成 · ${seconds} 秒 · ${vocal ? '带人声' : '纯音乐'} · 描述 ${byteLength(style)} 字节`;
@@ -822,7 +916,8 @@
     const shape = captionShape(vocal);
     if (vocal) {
       return `You are WeMM, analyzing the attached source audio as a professional songwriter. `
-        + 'Return ONLY one valid JSON object with exactly the keys "title", "style", and "lyrics". Do not wrap the JSON in markdown. '
+        + 'Return ONLY one valid JSON object with exactly the keys "title", "style", "lyrics", and "yue2_style". Do not wrap the JSON in markdown. '
+        + 'yue2_style must be one concise comma-separated English tag string of at most 600 characters for a music generator: language, voice, genre, BPM, key, mood, lead instruments, rhythm and production. No headings or lyrics. '
         + 'The title must be a concise, evocative English title. The style must be a complete English Structured Caption of '
         + wordCount + ' English words, using exactly these three top-level headings in this order:\n'
         + shape + '\n'
@@ -831,13 +926,14 @@
         + `The complete new vocal track must fit ${seconds} seconds, keep its BPM stable, and reserve a clear Outro. `
         + 'Vocals must be present: specify language, voice type, diction and natural phrasing. Keep the lead vocal clear and intelligible. '
         + 'Avoid noise, distortion, dense effects and aggressive percussion. Never use the words silence or silent. '
-        + 'For 10 seconds, write only one or two short, singable lyric lines; do not pack a full song into the short duration. '
+        + `Write only as many original, singable lyric lines as fit clearly within ${seconds} seconds; do not pack the arrangement with unnecessary words. `
         + density + ' ' + timeline
         + (suggestion ? `\nApply this quality-review suggestion while preserving the source audio's mood, timbre and rhythm: ${suggestion}` : '')
         + (correction ? `\nThe previous JSON response was rejected: ${correction} Return a corrected complete JSON object.` : '');
     }
     return `You are WeMM, analyzing the attached source audio as a professional instrumental music producer. `
-      + 'Return ONLY one valid JSON object with exactly the keys "title" and "style". Do not wrap the JSON in markdown. '
+      + 'Return ONLY one valid JSON object with exactly the keys "title", "style", and "yue2_style". Do not wrap the JSON in markdown. '
+      + 'yue2_style must be one concise comma-separated English tag string of at most 600 characters for a music generator: genre, BPM, key, mood, lead instruments, rhythm and production. No headings or lyrics. '
       + 'The title must be a concise, evocative English title. The style must be a complete English Structured Caption of '
       + wordCount + ' English words, using exactly these three top-level headings in this order:\n'
       + shape + '\n'
@@ -863,6 +959,7 @@
       try {
         const idea = parseIdea(msg.content || msg.reasoning_content);
         idea.style = validateCaption(idea.style, seconds, vocal);
+        idea.yue2_style = fitBytes(idea.yue2_style || yue2StyleFromCaption(idea.style, vocal), 800);
         idea.lyrics = vocal ? validateVocalLyrics(idea.lyrics, seconds) : '';
         idea.title = fitBytes(idea.title || audio.name.replace(/\.[^.]+$/, '') || 'Reference Inspiration', 80);
         return idea;
@@ -877,6 +974,7 @@
     $('title').value = idea.title;
     $('prompt').value = fitBytes(idea.style, 4000);
     $('lyrics').value = idea.lyrics || '';
+    S.yue2Style = idea.yue2_style || yue2StyleFromCaption(idea.style, !$('lyricsField').hidden);
     S.ideaSeconds = seconds;
     $('ideaMeta').hidden = true;
     $('analysisMeta').hidden = false;
@@ -918,7 +1016,7 @@
     const objective = stats
       ? `Objective PCM checks: duration ${stats.duration.toFixed(3)}s, sample peak ${stats.samplePeakDbfs.toFixed(2)} dBFS, clipped samples ${stats.clippedSamples}.`
       : 'Objective PCM checks are unavailable.';
-    return `Listen to this 10-second ${instrumental ? 'instrumental' : 'vocal'} WAV and identify concrete audible quality problems. `
+    return `Listen to this ${seconds}-second ${instrumental ? 'instrumental' : 'vocal'} WAV and identify concrete audible quality problems. `
       + 'Focus on noise, crackle, glitches, harshness, muddiness, masking, poor coherence, and uncomfortable dynamics. '
       + (instrumental ? '' : 'Also evaluate vocal clarity, pronunciation, lyric intelligibility, tuning, and natural phrasing. ')
       + 'Do not invent defects. Return ONLY one valid JSON object with exactly keys issues, summary, suggestion. '
@@ -966,6 +1064,8 @@
       const issues = Array.isArray(detail?.issues)
         ? detail.issues.map((issue) => String(issue).trim()).filter(Boolean)
         : (typeof detail?.issues === 'string' && detail.issues.trim() ? [detail.issues.trim()] : []);
+      if (quality.vocalPresence !== null && quality.vocalPresence < 0.5)
+        issues.unshift('未检测到清晰可听的演唱人声，当前产物可能仍是纯音乐');
       if (!issues.length) {
         if (quality.probabilities.clean < 0.9) issues.push('仍有可听见的噪声、裂纹、浑浊或失真风险');
         if (quality.probabilities.coherent < 0.9) issues.push('旋律、低频或编排清晰度不足');
@@ -973,13 +1073,15 @@
       }
       S.quality = {
         score: quality.score, issues: issues.slice(0, 12), summary, suggestion, applied: false,
-        probabilities: quality.probabilities
+        probabilities: quality.probabilities, vocalPresence: quality.vocalPresence
       };
+      const passed = S.quality.score >= QUALITY_TARGET &&
+        (S.quality.vocalPresence === null || S.quality.vocalPresence >= 0.5);
       renderQuality();
-      notice(S.quality.score >= QUALITY_TARGET
+      notice(passed
         ? `音乐已生成，WeMM 音质回评 ${S.quality.score} 分，已达到 ${QUALITY_TARGET} 分门槛`
-        : `音乐已生成，WeMM 音质回评 ${S.quality.score} 分，低于 ${QUALITY_TARGET} 分，可继续按建议迭代`, false);
-      $('taskState').textContent = S.quality.score >= QUALITY_TARGET
+        : `音乐已生成，WeMM 音质回评 ${S.quality.score} 分，低于 ${QUALITY_TARGET} 分或人声未通过，可继续按建议迭代`, false);
+      $('taskState').textContent = passed
         ? `音乐已生成，WeMM 音质回评达标（${S.quality.score}/${QUALITY_TARGET}）`
         : '音乐已生成，WeMM 音质回评完成，尚未达标';
     } catch (error) {
@@ -1060,19 +1162,22 @@
       const seed = seedText ? Number(seedText) : Math.floor(Math.random() * 9007199254740991);
       if (!Number.isSafeInteger(seed) || seed < 0 || seed > 9007199254740991)
         throw new Error('Seed 必须是 0 到 9007199254740991 之间的整数');
+      const yue2 = S.musicModel === YUE2_ID;
       const payload = {
-        model: MUSIC_ID,
+        model: S.musicModel,
         customMode: true,
+        cot: yue2 ? (vocal ? (seconds > 60 ? 'melody' : 'full') : 'off') : 'full',
         task: 'generate',
         instrumental: !vocal,
-        style,
+        style: yue2 ? (S.yue2Style || yue2StyleFromCaption(style, vocal)) : style,
         title: fitBytes($('title').value.trim() || `灵感 ${new Date().toISOString().slice(0, 10)}`, 80),
         lyrics,
         duration: seconds,
-        steps: Math.min(30, Math.max(1, Number($('steps').value) || 30)),
-        cfg_scale: 1.7,
+        steps: Math.min(100, Math.max(1, Number($('steps').value) || (S.musicModel === YUE2_ID ? 32 : 30))),
         seed
       };
+      if (yue2 && vocal && seconds <= 60) payload.abc = yue2VocalAbc(seconds, style);
+      if (!yue2) payload.cfg_scale = 1.7;
       setBusy(true);
       await ensureModel('music');
       $('taskState').textContent = '正在提交生成任务…';
@@ -1104,9 +1209,10 @@
     $('progressBar').style.width = `${percent}%`;
     $('progressBar').parentElement.setAttribute('aria-valuenow', String(percent));
     $('progressText').textContent = `${percent}%`;
-    $('stepText').textContent = job.steps_total ? `flow ${job.steps_done}/${job.steps_total}` : '—';
+    $('stepText').textContent = job.steps_total
+      ? `${job.backend === 'yue2' ? 'nar' : 'flow'} ${job.steps_done}/${job.steps_total}` : '—';
     $('ideaMeta').hidden = false;
-    $('ideaMeta').textContent = `本次请求：纯音乐 · 描述 ${byteLength(job.prompt || '')} 字节${job.timing?.prompt_tokens ? ` · prompt ${job.timing.prompt_tokens} tokens` : ''}${job.timing?.ended_early ? ` · 提前 EOS（${job.timing.frames}/${job.timing.requested_frames} 帧）` : ''}`;
+    $('ideaMeta').textContent = `本次请求：${job.instrumental ? '纯音乐' : '带人声'} · 描述 ${byteLength(job.prompt || '')} 字节${job.timing?.prompt_tokens ? ` · prompt ${job.timing.prompt_tokens} tokens` : ''}${job.timing?.ended_early ? ` · 提前 EOS（${job.timing.frames}/${job.timing.requested_frames} 帧）` : ''}`;
 
     const stages = $('stages');
     stages.replaceChildren();
@@ -1123,8 +1229,11 @@
         ? `${(stage.duration_ms / 1000).toFixed(2)} s`
         : `${stage.done}/${stage.total}`;
       const frameNote = stage.phase === 'depth' && stage.total > 0 ? ` · ${stage.done}/${stage.total} 帧` : '';
-      value.textContent = job.status === 'completed' && stage.done < stage.total
-        ? `已结束 · ${amount}${frameNote}` : `${stagePercent}% · ${amount}${frameNote}`;
+      const abcStopped = stage.phase === 'abc' && stage.done < stage.total && job.status !== 'failed';
+      value.textContent = abcStopped
+        ? `完成 · ${stage.done} tokens · ${amount}`
+        : job.status === 'completed' && stage.done < stage.total
+          ? `已结束 · ${amount}${frameNote}` : `${stagePercent}% · ${amount}${frameNote}`;
       li.append(name, value);
       li.className = stage.phase === job.phase ? 'active' : 'done';
       stages.appendChild(li);
@@ -1142,7 +1251,8 @@
       for (const [key, label] of Object.entries({
         total_ms: '总耗时', load_ms: '加载', tokenize_ms: '分词', reference_encode_ms: '参考编码',
         global_lm_ms: 'Global LM', depth_ms: 'Depth', condition_ms: '条件', flow_ms: 'Flow',
-        vocoder_ms: '声码器', wav_ms: 'WAV'
+        vocoder_ms: '声码器', wav_ms: 'WAV', abc_ms: 'ABC', semantic_ms: '语义',
+        nar_ms: 'NAR', vae_ms: 'VAE'
       })) {
         if (!(key in job.timing)) continue;
         const span = document.createElement('span');
@@ -1220,7 +1330,7 @@
         notice(job.error?.message || `任务${job.status}`);
         return;
       }
-      const slowPhase = ['global_lm', 'depth', 'flow', 'vocoder'].includes(job.phase);
+      const slowPhase = ['global_lm', 'depth', 'flow', 'vocoder', 'abc', 'semantic', 'nar', 'vae'].includes(job.phase);
       S.pollTimer = setTimeout(() => openTask(id), slowPhase ? 2000 : 1000);
     } catch (error) {
       if (error.status === 404) {
@@ -1238,6 +1348,14 @@
 
   $('ideaBtn').addEventListener('click', () => {
     generateIdea().catch(() => {});
+  });
+  $('musicModel').addEventListener('change', () => {
+    S.musicModel = $('musicModel').value;
+    localStorage.setItem(MUSIC_MODEL_KEY, S.musicModel);
+    S.musicLoaded = !!S.musicModels.find((entry) => entry.id === S.musicModel)?.cwick?.loaded;
+    updateMusicDefaults();
+    updateControls();
+    readModels();
   });
   $('audioFile').addEventListener('change', selectAudio);
   $('vocalMode').addEventListener('change', () => {

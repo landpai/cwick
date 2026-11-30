@@ -174,11 +174,11 @@ int main(int argc, char **argv) {
         free(x); free(w); free(want); free(got); free(wb);
     }
 
-    /* Mixed small/large items in one concurrent batch. */
+    /* Mixed small/large items, including a one-row decode GEMV. */
     {
-        int rows[2] = {13, 65}, k = 256, cols = 192;
-        h3v_gpu_bf16_item items[2];
-        float *x[2], *w = f32((size_t)cols * k), *want[2], *got[2];
+        int rows[3] = {13, 65, 1}, k = 256, cols = 192;
+        h3v_gpu_bf16_item items[3];
+        float *x[3], *w = f32((size_t)cols * k), *want[3], *got[3];
         uint16_t *wb = bf((size_t)cols * k);
         fill(w, (size_t)cols * k);
         for (int i = 0; i < cols * k; i++) {
@@ -186,7 +186,7 @@ int main(int argc, char **argv) {
             wb[i] = (uint16_t)(u >> 16);
             w[i] = cwick_bf16_fast(wb[i]);
         }
-        for (int j = 0; j < 2; j++) {
+        for (int j = 0; j < 3; j++) {
             x[j] = f32((size_t)rows[j] * k);
             want[j] = f32((size_t)rows[j] * cols);
             got[j] = f32((size_t)rows[j] * cols);
@@ -194,19 +194,61 @@ int main(int argc, char **argv) {
             cpu_gemm(want[j], x[j], w, rows[j], k, cols, k, cols);
             items[j] = (h3v_gpu_bf16_item){x[j], wb, got[j], rows[j], k, cols, k, cols};
         }
-        if (!h3v_gpu_gemm_bf16_batch(items, 2)) {
+        if (!h3v_gpu_gemm_bf16_batch(items, 3)) {
             printf("gemm_bf16_batch: dispatch failed\n"); rc = 1;
         } else {
             double d = 0;
-            for (int j = 0; j < 2; j++) {
+            for (int j = 0; j < 3; j++) {
                 double dj = worst_diff(want[j], got[j], (size_t)rows[j] * cols);
                 if (dj > d) d = dj;
             }
             printf("gemm_bf16_batch worst=%.6g\n", d);
             if (d > 0.05) { printf("  FAIL\n"); rc = 1; }
         }
-        for (int j = 0; j < 2; j++) { free(x[j]); free(want[j]); free(got[j]); }
+        for (int j = 0; j < 3; j++) { free(x[j]); free(want[j]); free(got[j]); }
         free(w); free(wb);
+    }
+
+    /* Adjacent small items with one input must fuse without changing either output. */
+    {
+        int rows = 13, k = 256, cols = 192;
+        float *x = f32((size_t)rows * k);
+        float *w0 = f32((size_t)cols * k), *w1 = f32((size_t)cols * k);
+        float *want0 = f32((size_t)rows * cols), *want1 = f32((size_t)rows * cols);
+        float *got0 = f32((size_t)rows * cols), *got1 = f32((size_t)rows * cols);
+        float *sep0 = f32((size_t)rows * cols), *sep1 = f32((size_t)rows * cols);
+        uint16_t *wb0 = bf((size_t)cols * k), *wb1 = bf((size_t)cols * k);
+        fill(x, (size_t)rows * k); fill(w0, (size_t)cols * k); fill(w1, (size_t)cols * k);
+        for (int i = 0; i < cols * k; i++) {
+            uint32_t u0, u1; memcpy(&u0, &w0[i], 4); memcpy(&u1, &w1[i], 4);
+            wb0[i] = (uint16_t)(u0 >> 16); wb1[i] = (uint16_t)(u1 >> 16);
+            w0[i] = cwick_bf16_fast(wb0[i]); w1[i] = cwick_bf16_fast(wb1[i]);
+        }
+        cpu_gemm(want0, x, w0, rows, k, cols, k, cols);
+        cpu_gemm(want1, x, w1, rows, k, cols, k, cols);
+        h3v_gpu_bf16_item items[2] = {
+            {x, wb0, got0, rows, k, cols, k, cols},
+            {x, wb1, got1, rows, k, cols, k, cols}
+        };
+        if (!h3v_gpu_gemm_bf16_batch(items, 2)) {
+            printf("gemm_bf16_pair_batch: dispatch failed\n"); rc = 1;
+        } else {
+            double d0 = worst_diff(want0, got0, (size_t)rows * cols);
+            double d1 = worst_diff(want1, got1, (size_t)rows * cols);
+            double d = d0 > d1 ? d0 : d1;
+            printf("gemm_bf16_pair_batch worst=%.6g\n", d);
+            if (d > 0.05) { printf("  FAIL\n"); rc = 1; }
+        }
+        int sep_ok = h3v_gpu_gemm_bf16(x, wb0, sep0, rows, k, cols, k, cols) &&
+                     h3v_gpu_gemm_bf16(x, wb1, sep1, rows, k, cols, k, cols);
+        int pair_exact = sep_ok &&
+                         memcmp(got0, sep0, (size_t)rows * cols * sizeof(float)) == 0 &&
+                         memcmp(got1, sep1, (size_t)rows * cols * sizeof(float)) == 0;
+        printf("gemm_bf16_pair_batch exact=%d\n", pair_exact);
+        if (!pair_exact) rc = 1;
+        free(x); free(w0); free(w1); free(want0); free(want1); free(got0); free(got1);
+        free(sep0); free(sep1);
+        free(wb0); free(wb1);
     }
 
     /* Release-layout QKV: weight rows are [q|k|v] per head. The kernel must

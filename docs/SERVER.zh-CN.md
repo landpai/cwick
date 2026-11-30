@@ -269,12 +269,16 @@ prompt"的入口）。按名拒绝、绝不静默降级：非空的 `stop_sequen
 两者都收（头部解析本来就是如此，对所有 endpoint 有效）。`anthropic-version` 读了就忽略：
 这里只有一份实现，且不按协议版本分叉。
 
-## Music3 生成
+## 音乐生成
 
-`POST /v1/generate`（也包括 `/generate`）接收一个 MiniMax-Music3 任务并立即返回。
-模型需用 `--music DIR` 或 `CWICK_MUSIC_MODEL` 配置；第一个有效请求会释放之前的常驻
-管线并装载 Music3。并发的第二次提交会被拒绝，不会装载另一个模型。任务 id 同时出现在
-`data.taskId` 与 `data.id`，同一响应也带本地任务字段。
+`POST /v1/generate`（也包括 `/generate`）接收 MiniMax-Music3 或 YuE2-3B 任务并立即返回。
+用可重复的 `--music DIR`（或 `CWICK_MUSIC_MODEL`）配置一至两个目标；第一个有效请求会释放
+之前的常驻管线并装载所选后端。并发的第二次提交会被拒绝，不会装载另一个模型。任务 id
+同时出现在 `data.taskId` 与 `data.id`，同一响应也带本地任务字段。
+
+`GET /v1/config` 通过 `music_models[]` 报告每个目标的 `id`、`dir`、`vae_dir`、`backend`、
+`loaded` 与 `complete`，并通过 `music_model` 报告当前目标。`POST /v1/models/switch`
+接受两个 served id；切换前先校验完整 checkpoint，再释放旧管线。
 
 | 字段 | 行为 / 默认值 |
 |---|---|
@@ -309,17 +313,48 @@ base64/data-URL WAV，也可用 `taskId` + `audioId`（都是本地任务 id）�
 stdout 记录 load、tokenize、reference encode、global LM、depth、condition、flow、
 vocoder 与 WAV 各阶段。
 
+### YuE2-3B 生成
+
+YuE2 使用 `model:"YuE2-3B"`。配套 FP32 decoder 依次从 `CWICK_YUE2_VAE`、同级
+`../YuE2-Vae` 解析；父模型与 decoder 都完整后才允许切换。通用字段 `style`/`prompt`、
+`lyrics`、`title`、`duration`/`seconds`、`steps`、`seed`、`instrumental` 与
+`cfg_scale` 均受支持，后端规则如下：
+
+| 字段 | 行为 / 默认值 |
+|---|---|
+| `model` | `YuE2-3B` |
+| `style` / `prompt` | 音乐标签或 caption；`style` 最多 4000 字节，`prompt` 最多 65536 字节；至少一个必填 |
+| `lyrics` | 唱词；不含唱词的请求自动按纯音乐处理 |
+| `instrumental` | boolean，默认 `false`；歌词无唱词时推断为 `true` |
+| `duration` / `seconds` | 整数 0–360；正值固定语义帧预算与最终裁剪，0 保留原生 token 预算 |
+| `steps` | 整数 1–100，默认 32 步 midpoint ODE |
+| `seed` | 整数 0–9007199254740991，默认 0 |
+| `cfg_scale` | 0–20；省略或为 0 时，`cot:"off"` 用 1.01，其余用 1.0 |
+| `cot` | `full`（默认）、`melody` 或 `off` |
+| `abc` | 可选显式 ABC；未提供时按 CoT 模式规划 |
+| `abc_sampling` | 可选对象：`temperature` 0–5（0.7）、`top_p` 0–1（0.9）、`top_k` 0–10000（30）、`repetition_penalty` 0–5（1.005）、`penalty_window` 1–32768（100）、`min_tokens`/`max_tokens` 0–32768（32/4096） |
+| `semantic_sampling` | 同样的键；默认 1.0、0.95、100、1.2、50、200/9000。正时长会覆盖 min/max token 预算 |
+
+sampling 对象出现未知键会直接报错。Music3 专属的 cover 参考、`ar_cfg`、`ar_top_k`、
+`audioWeight`、`temperature` 与 `top_k` 在 YuE2 请求中被拒绝。产物为 48 kHz、16-bit、
+立体声 WAV。任务详情包含 `abc_ms`、`semantic_ms`、`nar_ms`、`vae_ms`、token/帧/采样数
+以及截断/裁剪标志；stdout 报告 load、tokenize、ABC、semantic、NAR、VAE、WAV；指标使用
+`cwick:music_model_jobs_total{model="YuE2-3B",...}` 及对应阶段计数。
+
 ### App5 / 音乐行为
 
-内置 App5 区分**带人声**与**纯音乐**模式。主题可展开成按时长设计的英文 Structured
-Caption；带人声模式还会写、校验歌词，纯音乐模式要求 `Vocals: None` 并只提交段落标签。
+内置 App5 区分**带人声**与**纯音乐**模式，并提供 MiniMax-Music3 / YuE2-3B 选择器。
+主题可展开成按时长设计的英文 Structured Caption；带人声模式还会写、校验歌词，纯音乐
+模式要求 `Vocals: None` 并只提交段落标签。YuE2 带人声任务会附带从开头就有人声音符的
+显式 ABC，纯音乐任务使用 `cot:"off"`。
 上传的参考音频由 WeMM 分析成新的 caption（带人声模式还会生成原创歌词），保留 mood、
 timbre 与 rhythm，而不是声称转写或分离源音频。分析步骤不提交音乐任务，用户确认后手动
 开始生成。
 
 生成完成后，App5 切回文本/多模态模型自动回评。System One 通过 `audios` 接收生成的
 WAV，返回 clean、coherent、pleasant 三个 `noul` 概率，其均值显示为 0–100 分，并以 90 分
-为达标门槛。另一次 WeMM chat 请求提供 issues、summary 与可执行 suggestion。回评失败
+为达标门槛。带人声任务还要求 vocal-presence 概率至少 0.5，避免总分很高却接受了纯音乐
+产物。另一次 WeMM chat 请求提供 issues、summary 与可执行 suggestion。回评失败
 不会影响成品的播放与下载。有参考音频且分数低于门槛时，修正操作会结合回评建议重写
 caption，但不会自动提交下一次生成。
 

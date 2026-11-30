@@ -622,7 +622,8 @@
       'set.videoTip': '视频管线独占常驻槽位：热切换会先释放文本/语音/图像权重，因为采样阶段要映射 62 GiB  transformer',
       'set.music': '音乐模型', 'set.musicIdle': '未加载', 'set.musicReady': '已加载',
       'set.musicDir': '模型目录', 'set.musicEndpoints': '接口',
-      'set.musicTip': 'MiniMax-Music3 使用独立常驻槽位；生成或切换前会释放文本、语音、图像和视频权重',
+      'set.musicModel': '音乐后端', 'set.musicVae': 'YuE2 VAE',
+      'set.musicTip': 'MiniMax-Music3 与 YuE2-3B 共用同一个常驻槽位；切换前会释放文本、语音、图像、视频和旧音乐权重',
       'set.musicLoad': '加载 / 切换到音乐模型',
       'set.noMusic': '未配置音乐目录：启动时加 --music DIR，或设置 CWICK_MUSIC_MODEL',
       'set.musicSwitching': '正在热加载音乐模型…',
@@ -698,7 +699,8 @@
       'set.videoTip': 'The video pipeline owns the resident slot: a hot switch releases the text/voice/image weights first, because sampling maps the 62 GiB transformer',
       'set.music': 'Music model', 'set.musicIdle': 'Not loaded', 'set.musicReady': 'Loaded',
       'set.musicDir': 'Model directory', 'set.musicEndpoints': 'Endpoints',
-      'set.musicTip': 'MiniMax-Music3 owns a resident slot; generation or switching releases text, voice, image, and video weights first',
+      'set.musicModel': 'Music backend', 'set.musicVae': 'YuE2 VAE',
+      'set.musicTip': 'MiniMax-Music3 and YuE2-3B share one resident slot; switching releases text, voice, image, video, and the old music weights first',
       'set.musicLoad': 'Load / switch to music model',
       'set.noMusic': 'No music directory configured: pass --music DIR at startup, or set CWICK_MUSIC_MODEL',
       'set.musicSwitching': 'Hot-loading the music model…',
@@ -3495,7 +3497,7 @@
     await loadImageModelStatus();
   }
 
-  var musicPoll = 0, musicPollBusy = false;
+  var musicPoll = 0, musicPollBusy = false, musicSelected = '', musicChoices = [];
 
   function musicNote(text, cls) {
     var n = $('musicNote');
@@ -3555,10 +3557,43 @@
       ]);
       if (authRedirect(results[0]) || authRedirect(results[1])) return;
       var config = results[0].ok ? await results[0].json() : {};
-      var music = config.music_model || {};
-      var dir = music.dir || '';
-      var loaded = !!music.loaded;
+      musicChoices = Array.isArray(config.music_models) ? config.music_models.slice() : [];
+      if (!musicChoices.length) {
+        try {
+          var mr = await fetch('/v1/models', { cache: 'no-store' });
+          if (authRedirect(mr)) return;
+          var mj = mr.ok ? await mr.json() : {};
+          musicChoices = (mj.data || []).filter(function (m) {
+            return m.cwick && m.cwick.kind === 'music';
+          }).map(function (m) {
+            return { id: m.id, dir: m.cwick.root || '', vae_dir: m.cwick.vae_dir || '',
+              backend: m.cwick.backend || '', loaded: !!m.cwick.loaded,
+              complete: m.cwick.complete !== false };
+          });
+        } catch (_) {}
+      }
+      var active = config.music_model || {};
+      if (!musicSelected || !musicChoices.some(function (m) { return m.id === musicSelected; }))
+        musicSelected = (active.id && musicChoices.some(function (m) { return m.id === active.id; }))
+          ? active.id : (musicChoices[0] ? musicChoices[0].id : '');
+      var select = $('musicModelSelect');
+      if (select) {
+        select.replaceChildren();
+        for (var i = 0; i < musicChoices.length; i++) {
+          var m = musicChoices[i];
+          var option = document.createElement('option');
+          option.value = m.id;
+          option.textContent = m.id + (m.loaded ? ' · ' + t('set.musicReady') : '');
+          option.selected = m.id === musicSelected;
+          select.appendChild(option);
+        }
+        select.disabled = !musicChoices.length;
+      }
+      var chosen = musicChoices.filter(function (m) { return m.id === musicSelected; })[0] || active;
+      var dir = chosen.dir || '';
+      var loaded = !!chosen.loaded;
       $('musicDir').textContent = dir || '—';
+      $('musicVaeDir').textContent = chosen.vae_dir || '—';
       $('musicStatePill').textContent = t(loaded ? 'set.musicReady' : 'set.musicIdle');
       $('musicStatePill').classList.toggle('is-ready', loaded);
       var btn = $('musicSwitchBtn');
@@ -3590,13 +3625,17 @@
 
   async function switchMusicModel() {
     var btn = $('musicSwitchBtn');
+    var select = $('musicModelSelect');
+    var chosen = select ? select.value : musicSelected;
+    if (!chosen) { musicNote(t('set.noMusic'), ''); return; }
+    musicSelected = chosen;
     musicNote(t('set.musicSwitching'), '');
     if (btn) btn.disabled = true;
     try {
       var res = await fetch('/v1/models/switch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: 'MiniMax-Music3' })
+        body: JSON.stringify({ model: chosen })
       });
       if (authRedirect(res)) return;
       var j = {};
@@ -3604,7 +3643,7 @@
       var detail = (j.error && j.error.message) || j.detail || ('HTTP ' + res.status);
       if (res.ok) musicNote(t('set.musicOk') + ' (' + detail + ')', 'ok');
       else musicNote(t('set.musicFail') + detail, 'bad');
-      setStatus(res.ok ? 'MiniMax-Music3' : 'HTTP ' + res.status);
+      setStatus(res.ok ? chosen : 'HTTP ' + res.status);
     } catch (e) {
       musicNote(t('set.musicFail') + (e && e.message ? e.message : e), 'bad');
     }
@@ -4169,6 +4208,11 @@
     if (musicBtn) musicBtn.addEventListener('click', switchMusicModel);
     var musicRefreshBtn = $('musicRefreshBtn');
     if (musicRefreshBtn) musicRefreshBtn.addEventListener('click', loadMusicStatus);
+    var musicModelSelect = $('musicModelSelect');
+    if (musicModelSelect) musicModelSelect.addEventListener('change', function () {
+      musicSelected = musicModelSelect.value;
+      loadMusicStatus();
+    });
 
     $('apiSel').addEventListener('change', function () {
       state.prefs.api = normalizeApi(this.value);

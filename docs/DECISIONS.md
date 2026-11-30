@@ -6660,3 +6660,202 @@ artifact, `output/app5-sample-wemm-10s-vocal-r1.wav`, completed one pass with
 **250/250 frames** and scored **100**. Review still noted mild high-frequency
 aliasing, sibilance and harshness on sustained vowels; the aggregate score does
 not erase those listening caveats.
+
+## §133 (2026-11-29) YuE2-3B native pipeline — numerical defects fixed before quality tuning
+
+YuE2-3B runs as a separate backend behind `/v1/generate`: BF16 Mixture-of-Transformers
+weights, FP32 activations, separate AR/NAR caches, midpoint flow matching and an FP32
+Oobleck decoder. The parent and companion decoder share the existing validated
+single-resident switch gate. No pruning, reduced top-k or lowered-weight-precision mode
+is introduced.
+
+Four implementation defects were isolated and fixed:
+
+- RoPE frequencies used `i/128` instead of `(2i)/128`. Correcting the split-half rotary
+  basis moved fixed-prefix K/V correlation from 0.385 to **0.99997697 / 0.99998994** and
+  restored valid ABC generation.
+- `cot:"off"` omitted the empty `<abc></abc>` markers, producing a 35-token prefix instead
+  of 37. Both markers are now always emitted.
+- The decoder ignored stored dilation, overwrote residual inputs in-place through
+  SnakeBeta, applied pre-SnakeBeta only to block 0, and wrote planar samples as interleaved
+  PCM. After correction, every decoder block matches the independent reference at about
+  **0.999999999** correlation; reference-latent waveform correlation is **0.99999999**
+  with RMSE about **2.16e-5**.
+- BF16 activation rounding in the native MoT path caused NAR drift. FP32 activations with
+  unchanged BF16 weights reduced first-velocity RMSE from about 0.098 to **0.01244**;
+  first-velocity correlation is **0.999932**, final-latent correlation **0.999825** and
+  final-latent RMSE **0.02225**.
+
+These are operator/layout corrections, not quality-score workarounds. Exact semantic
+sampling and final App5 acceptance are measured separately; neither retries nor output
+masking are used to hide an early-ending or malformed generation.
+
+## §134 (2026-11-29) YuE2 semantic sampling — current CPU exponential-race path
+
+The semantic sampler now follows the current CPU single-sample `multinomial`
+path: generate one exponential variate for every vocabulary entry, divide each
+probability by its variate, and take the first argmax. It is not inverse-CDF
+sampling. Masked zero-probability entries still consume MT19937 outputs, so a
+top-k/top-p shortlist cannot be used as the RNG domain without advancing over the
+rest of the 184,704-entry vocabulary.
+
+The implementation uses the exact MT19937 initialization/twist/temper sequence,
+`random64=(first<<32)|second`, the low 53 bits for a double uniform, and
+`-log1p(-u)` for exponential noise. Exponential noise and division remain FP32
+even when the caller's historical `cot:"off"` path stores BF16 probabilities.
+The fixed FP32 anchor for `[0.1,0.2,0.7]`, seed 20261129, is
+`[0,2,2,2,0,2,1,2,1,2,1,2,1,2,2,1,1,2,1,2]`; selftests also compare the full
+post-draw MT state and 369,408 consumed 32-bit outputs.
+
+## §135 (2026-11-29) App5 vocal ABC density — fixed at the input contract
+
+The first exact-sampler vocal run scored 34 with clipping/harshness. Replaying the
+same style, lyrics, ABC and seed in the independent reference pipeline also scored
+about 36, so the failure was not a C-only sampler or decoder defect. The ABC
+helper's repeat unit already contained two bars, but the loop treated it as one;
+a 10-second request therefore emitted ten bars and 90 note tokens instead of the
+five-bar, 45-note score used by the accepted reference.
+
+The helper now alternates one-bar vocal and accompaniment cells and uses
+`ceil(seconds/2)` real bars at 120 BPM. The corrected 10-second request contains
+five bars, completes in one pass, scores **99** with vocal presence **0.9994**, and
+writes 480,000 samples with zero full-scale PCM16 samples. No seed reroll, retry,
+output normalization or evaluator change was used.
+
+## §136 (2026-11-29) WeMM prefill convolution — independent channels accepted
+
+The DeltaNet depthwise causal convolution was a serial channel loop and called
+`expf` for every projected element. Channels are independent, so the accepted
+path runs the same scalar expressions on the CPU pool without changing addition
+order or activation precision. The fixed 4004-token probe improved from
+**98.81 s / 40.52 tok/s** to **68.52 s / 58.44 tok/s** with bit-identical top-20
+IDs and logits. Final repeats measured **69.02 s / 58.02 tok/s** and
+**72.47 s / 55.25 tok/s**, also bit-identical.
+
+Several Metal alternatives were measured and rejected: a recurrent DeltaNet
+kernel preserved state in an isolated test but was slower in the full model and
+changed the CPU reduction result; dense output projections did not improve wall
+time and shifted logits; 8-row and single-row GEMV tiles changed top-20 output;
+parallel MoE SwiGLU/scatter and command-buffer spin waiting did not produce a
+stable gain. The accepted decode path remains token-identical at **17.04 tok/s**
+on the 200-step probe. The 80/40 throughput targets remain open.
+
+## §137 (2026-11-29) App5 long-form review — duration text corrected
+
+The generated-audio review prompt hard-coded `10-second` even when the job
+requested a longer track. It now interpolates the requested duration, and vocal
+caption guidance asks for only as many lyric lines as fit the requested time.
+This keeps the evaluator and caption contract aligned for three-minute tests;
+it does not change the quality threshold or scoring rubric.
+
+## §138 (2026-11-30) Long-form YuE2 runtime — bounded NAR chunks and two crash fixes
+
+A 4501-frame NAR chunk made full attention quadratic and pushed a three-minute
+instrumental request past five hours. NAR now uses bounded 256-frame chunks by
+default (`CWICK_YUE2_NAR_CHUNK` overrides the cap), while preserving the complete
+noise draw, sampler budget and midpoint-step count. The 512-frame and 320-frame
+scalar candidates measured about 7.2 and 3.6 seconds per full chunk step, both
+too slow for the 30-minute delivery limit.
+
+The attention dot product now uses four NEON `float64` accumulators. Its shaped
+microbenchmark measured 3.7–4.5x over the scalar loop with zero error on the BF16
+input corpus; a 10-second end-to-end A/B produced a byte-identical WAV and reduced
+NAR from 88.02 to 54.57 seconds. Output accumulation is blocked into 16-channel
+strips without changing the per-channel key order. A 30-second calibration with
+320-frame chunks measured about 2.55 seconds per full-chunk step. The 180-second
+run completed all 480 NAR steps in about 27.8 minutes before reaching the VAE.
+
+Two defects were found only by the long run. A 2.2 MB sampler VLA exceeded the
+music worker's small thread stack; the uniforms and ratios now use thread-local
+heap buffers, with a 64 KB stack regression test. The VAE workspace was sized
+with the required support halo, while tiles retained the larger configured
+halo. An interior tile therefore needed eight more frames than reserved and
+the second tile wrote past the allocation. Capacity now uses
+`max(required_halo, configured_halo)`. A separate Metal no-copy wrapper fault
+remains specific to the strided transposed-convolution output, so that
+upsampling convolution uses CPU FP32 GEMM while the other VAE convolutions stay
+on Metal.
+
+## §139 (2026-11-30) Long-form YuE2 quality — release chunking restored
+
+The 256-frame default in §138 completed in 25.04 minutes but changed the release
+protocol's acoustic chunk length. The 180-second instrumental artifact scored 37
+in WeMM System One, and its spectrogram showed repeated vertical discontinuities
+at the 10.24-second chunk boundaries. The default now follows the release chunk
+formula again; `CWICK_YUE2_NAR_CHUNK` remains an explicit override.
+
+NAR attention uses Accelerate SGEMM with FP32 scores, vForce exponential/softmax,
+and FP32 value accumulation. AR semantic prefill/decode keeps the existing CPU
+path so the codec sampling route is unchanged; the large acoustic prefill uses
+SGEMM. A Metal BF16-probability attention candidate scored 59 on the fixed
+10-second A/B and was removed. The final 10-second A/B scored 100, produced no
+clipped samples, and reduced NAR from 90.47 to 37.95 seconds.
+
+The first full-length run then exposed a libBLAS fault at the 4503-by-9096
+attention shape when AR and NAR keys were passed as offset submatrices. NAR now
+packs both key/value segments into contiguous rows and issues one SGEMM per
+projection. Softmax rows run independently on the CPU pool. The full suite adds
+a 4503-by-9096 finite-output regression for this layout.
+
+The first release-chunk artifact completed in 24.66 minutes but scored 68 in
+WeMM System One. The detailed review found upper-range noise, two transient
+clipping events and low-mid masking. The next conditioning iteration keeps the
+fixed sample, seed and 32 steps, and replaces the Lo-Fi-texture caption with
+explicit clean-production, headroom and low-mid-separation guidance; no DSP
+post-processing is applied.
+
+That conditioning iteration changed to 88 BPM/A minor, completed in 24.68 minutes,
+and increased clipped samples from 8 to 39; WeMM fell to 54. A 60-second calibration
+therefore keeps the original 92 BPM/E-flat-minor metadata, removes lo-fi/noise and
+bright percussion transients, and asks for smooth attacks, low crest factor and
+headroom before another full-length attempt.
+
+The 60-second calibration completed in 339.06 seconds with a -1.78 dBFS peak,
+zero clipped samples and WeMM **99** (clean 0.9886, coherent 0.9972, pleasant
+0.9983). Its detailed Chat text mentioned vocals and clipping despite the
+instrumental job and zero clipped PCM samples; both the text and the objective
+checks are retained rather than silently reconciling them.
+
+The same clean condition at 180 seconds completed in 24.57 minutes with a
+-0.575 dBFS peak, zero clipped samples and WeMM **100** (clean 0.9942, coherent
+0.9965, pleasant 0.9991). Browser autoplay reached 180 seconds and `ended=true`.
+
+The first 60-second vocal calibration kept the helper's 120 BPM/C-major ABC while
+the caption requested 82 BPM/C minor. It scored 40 (clean 0.0680, coherent 0.9644,
+pleasant 0.1657, vocals 0.9998) and clipped ten samples at 27.98 seconds. The next
+calibration uses an 82 BPM/C-minor, 21-bar smooth ABC and a restrained no-belting
+vocal direction.
+
+That key-matched calibration scored 47 (clean 0.1434, coherent 0.9812, pleasant
+0.2778, vocals 0.9997) with six clipped samples. The detailed review also reported
+excessive reverb and low-mid masking. The next calibration removes reverb/delay,
+uses explicit C-minor accidentals and reduces the accompaniment to dry piano,
+rounded bass and a soft kick.
+
+The dry vocal calibration completed in 310.77 seconds with zero clipped samples
+and WeMM **100** (clean 0.9981, coherent 0.9998, pleasant 0.9997, vocals 0.9999).
+The detailed review found clear intelligible vocals, accurate pitch, controlled
+dynamics and no noise or distortion. App5's ABC helper now derives BPM, key and
+bar count from the caption (`ceil(seconds * bpm / 240)`) instead of always using
+120 BPM/C major; the 10-second/120 BPM case still produces five bars.
+
+The first 180-second vocal run completed in 23.37 minutes but scored 21. It
+contained 46 clipped samples, high-frequency crackle/static and near-silent
+10-second sections at 30, 130 and 160 seconds. A 120-second stability calibration
+therefore uses melody-mode CoT, 24 continuous lyric lines, 41 matched ABC bars and
+no arrangement dropouts before another full-length attempt.
+
+The 120-second melody-mode calibration scored 36 with 65 clipped samples and
+late harsh/crackling artifacts. The next calibration removes drums and bass
+entirely, leaving dry vocal and soft piano to test whether accompaniment buildup
+is the cause.
+
+The piano-only calibration scored 49 with 104 clipped samples, so accompaniment
+was not the root cause. A semantic-only probe with the native 9000-token budget then
+ended naturally at 684 tokens (27.4 seconds), matching the onset of the 180-second
+run's near-silent section. The adapter had masked the native end token to force 4501
+frames; generation after that natural ending is the leading cause of the late
+silence/crackle. Long requests remain single-pass and are not assembled from segments.
+With melody-mode CoT and a model-authored score, the same seed and lyrics generated
+4374 semantic tokens (175.0 seconds) in one pass. Long vocals therefore use automatic
+score planning and fail closed if native generation ends before the requested frames.

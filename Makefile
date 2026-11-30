@@ -34,9 +34,10 @@ SRCS = src/util.c src/json.c src/mem.c src/log.c src/logcap.c src/auth.c src/mod
        src/metal_shader.c src/metal_objc.m src/qr.m src/q35_gpu.m src/webui.c src/webui_embed.c \
        src/rt_torch.c src/rt_thinker.c src/rt_audio.c src/rt_dsp.c src/rt_hift.c src/rt_flow.c \
        src/rt_talker.c src/rt_vad.c src/rt_realtime.c src/ws.c \
-       src/models.c src/store.c src/server.c src/jev.c src/hub.c src/music.c src/main.c
+       src/models.c src/store.c src/server.c src/jev.c src/hub.c src/music.c src/yue2.c \
+       src/yue2_text.m src/yue2_model.c src/yue2_vae.c src/main.c
 HDRS = src/cwick.h src/util.h src/json.h src/log.h src/logcap.h src/auth.h src/mem.h \
-       src/metrics.h src/models.h src/store.h src/hub.h src/music.h \
+       src/metrics.h src/models.h src/store.h src/hub.h src/music.h src/yue2.h \
        src/tools.h src/pfx.h src/webui.h src/qr.h src/jev.h \
        src/ds.h src/ds_ops.h src/ds_model.h src/ds_engine.h src/ds_prompt.h src/sample.h \
        src/mm.h src/mm_engine.h src/mm_prompt.h \
@@ -80,9 +81,11 @@ TEST_SRCS = src/util.c src/json.c src/mem.c src/log.c src/logcap.c src/auth.c sr
             src/metal_shader.c src/metal_objc.m src/qr.m src/q35_gpu.m src/webui.c src/webui_embed.c \
             src/rt_torch.c src/rt_thinker.c src/rt_audio.c src/rt_dsp.c src/rt_hift.c src/rt_flow.c \
        src/rt_talker.c src/rt_vad.c src/rt_realtime.c src/ws.c \
-            src/models.c src/store.c src/server.c src/jev.c src/hub.c src/music.c tests/test_cwick.c
+            src/models.c src/store.c src/server.c src/jev.c src/hub.c src/music.c src/yue2.c \
+            src/yue2_text.m src/yue2_model.c src/yue2_vae.c tests/test_cwick.c
 
 test: $(TEST_SRCS) $(HDRS)
+	node --check apps/music/app.js
 	$(CC) $(CFLAGS) -o tests/test_cwick $(TEST_SRCS) $(LDFLAGS)
 	./tests/test_cwick
 
@@ -183,6 +186,30 @@ tools/wemmprobe: tools/wemmprobe.c $(filter-out src/main.c,$(SRCS)) $(HDRS)
 	$(CC) $(CFLAGS) -o tools/wemmprobe tools/wemmprobe.c $(filter-out src/main.c,$(SRCS)) $(LDFLAGS)
 wemmprobe: tools/wemmprobe
 
+# Native YuE2 fixed-prefix logits probe.
+yue2prefillprobe: tools/yue2prefillprobe.c $(filter-out src/main.c,$(SRCS)) $(HDRS)
+	$(CC) $(CFLAGS) -o tools/yue2prefillprobe tools/yue2prefillprobe.c \
+		$(filter-out src/main.c,$(SRCS)) $(LDFLAGS)
+
+# Native YuE2 fixed-token AR step probe.
+yue2stepprobe: tools/yue2stepprobe.c $(filter-out src/main.c,$(SRCS)) $(HDRS)
+	$(CC) $(CFLAGS) -o tools/yue2stepprobe tools/yue2stepprobe.c \
+		$(filter-out src/main.c,$(SRCS)) $(LDFLAGS)
+
+# Native YuE2 stage-by-stage generation probe.
+yue2probe: tools/yue2probe.c $(filter-out src/main.c,$(SRCS)) $(HDRS)
+	$(CC) $(CFLAGS) -o tools/yue2probe tools/yue2probe.c \
+		$(filter-out src/main.c,$(SRCS)) $(LDFLAGS)
+
+# Native YuE2 multi-tile VAE bounds probe.
+yue2vaeprobe: tools/yue2vaeprobe.c $(filter-out src/main.c,$(SRCS)) $(HDRS)
+	$(CC) $(CFLAGS) -o tools/yue2vaeprobe tools/yue2vaeprobe.c \
+		$(filter-out src/main.c,$(SRCS)) $(LDFLAGS)
+
+# YuE2 attention dot-product throughput and numerical error.
+tools/yue2attnbench: tools/yue2attnbench.c
+	$(CC) -O2 -Wall -o $@ tools/yue2attnbench.c
+
 # Native Music3 checkpoint/open/generation probe.
 musicprobe: tools/musicprobe.c $(filter-out src/main.c,$(SRCS)) $(HDRS)
 	$(CC) $(CFLAGS) -o tools/musicprobe tools/musicprobe.c \
@@ -233,10 +260,10 @@ clean:
 	rm -f cwick tests/test_cwick $(EMBED) tools/pf8probe tools/ds_gemvbench
 	rm -f tools/ds_run tools/ds_layertest tools/mm_decodeprobe tools/jevprobe
 	rm -f tools/h3vprobe tools/h3vencprobe tools/h3vmuxprobe tools/h3vgpuprobe
-	rm -f tools/wemmprobe tools/wemmmediaprobe
+	rm -f tools/wemmprobe tools/wemmmediaprobe tools/yue2probe tools/yue2vaeprobe tools/yue2prefillprobe tools/yue2stepprobe tools/yue2attnbench
 	rm -rf /tmp/cwick-test-*
 
-.PHONY: test clean probe h3vprobe h3vencprobe h3vmuxprobe h3vgpuprobe wemmprobe wemmmediaprobe musicprobe bench layercheck mmdecodeprobe jevprobe
+.PHONY: test clean probe h3vprobe h3vencprobe h3vmuxprobe h3vgpuprobe wemmprobe wemmmediaprobe yue2probe yue2vaeprobe yue2prefillprobe yue2stepprobe musicprobe bench layercheck mmdecodeprobe jevprobe
 
 # Drive the MiniMax-M3.1-Flash port on its own (see the header in the source).
 # bf16/fp16 dot-product throughput, one thread. Needs -march because bf16 is an

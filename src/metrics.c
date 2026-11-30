@@ -214,6 +214,11 @@ static _Atomic uint64_t m_music_audio_seconds_bits, m_music_samples, m_music_byt
 static _Atomic uint64_t m_music_prompt_tokens, m_music_frames, m_music_steps;
 static _Atomic uint64_t g_music_phase, g_music_done, g_music_total;
 static _Atomic uint64_t g_music_frac_bits;
+static _Atomic uint64_t m_music_model_completed[2];
+static _Atomic uint64_t m_music_model_succeeded[2];
+static _Atomic uint64_t m_music_model_failed[2];
+static _Atomic uint64_t m_music_model_cancelled[2];
+static _Atomic uint64_t m_music_model_stage_bits[2][14];
 
 static _Atomic uint64_t m_expert_reads;
 static _Atomic uint64_t m_expert_bytes;
@@ -410,7 +415,9 @@ static int music_phase_id(const char *phase) {
     static const char *const names[] = {
         "idle", MUSIC_PHASE_LOAD, MUSIC_PHASE_TOKENIZE, MUSIC_PHASE_REFERENCE,
         MUSIC_PHASE_GLOBAL, MUSIC_PHASE_DEPTH, MUSIC_PHASE_CONDITION,
-        MUSIC_PHASE_FLOW, MUSIC_PHASE_VOCODER, MUSIC_PHASE_WAV, "done", "error"
+        MUSIC_PHASE_FLOW, MUSIC_PHASE_VOCODER, MUSIC_PHASE_WAV,
+        MUSIC_PHASE_ABC, MUSIC_PHASE_SEMANTIC, MUSIC_PHASE_NAR, MUSIC_PHASE_VAE,
+        "done", "error"
     };
     for (int i = 0; i < (int)(sizeof(names) / sizeof(names[0])); i++)
         if (strcmp(phase ? phase : "", names[i]) == 0) return i;
@@ -432,7 +439,10 @@ void cwick_metrics_music_progress(const char *phase, int64_t done, int64_t total
     int id = music_phase_id(phase);
     if (id >= 0) atomic_store_explicit(&g_music_phase, (uint64_t)id,
                                       memory_order_relaxed);
-    if (phase && strcmp(phase, MUSIC_PHASE_FLOW) == 0) {
+    if (phase && (strcmp(phase, MUSIC_PHASE_FLOW) == 0 ||
+                  strcmp(phase, MUSIC_PHASE_SEMANTIC) == 0 ||
+                  strcmp(phase, MUSIC_PHASE_NAR) == 0 ||
+                  strcmp(phase, MUSIC_PHASE_VAE) == 0)) {
         if (done >= 0) atomic_store_explicit(&g_music_done, (uint64_t)done,
                                             memory_order_relaxed);
         if (total >= 0) atomic_store_explicit(&g_music_total, (uint64_t)total,
@@ -450,9 +460,18 @@ void cwick_metrics_music_observe(const music_timing *tim,
                                  cwick_music_outcome outcome) {
     if (!tim) return;
     counter_add(&m_music_completed, 1);
-    if (outcome == CWICK_MUSIC_SUCCEEDED) counter_add(&m_music_succeeded, 1);
-    else if (outcome == CWICK_MUSIC_CANCELLED) counter_add(&m_music_cancelled, 1);
-    else counter_add(&m_music_failed, 1);
+    int backend = tim->backend == MUSIC_BACKEND_YUE2 ? 1 : 0;
+    counter_add(&m_music_model_completed[backend], 1);
+    if (outcome == CWICK_MUSIC_SUCCEEDED) {
+        counter_add(&m_music_succeeded, 1);
+        counter_add(&m_music_model_succeeded[backend], 1);
+    } else if (outcome == CWICK_MUSIC_CANCELLED) {
+        counter_add(&m_music_cancelled, 1);
+        counter_add(&m_music_model_cancelled[backend], 1);
+    } else {
+        counter_add(&m_music_failed, 1);
+        counter_add(&m_music_model_failed[backend], 1);
+    }
     if (tim->ended_early) counter_add(&m_music_ended_early, 1);
     if (tim->ar_attempts > 1)
         counter_add(&m_music_ar_retries, (uint64_t)(tim->ar_attempts - 1));
@@ -468,14 +487,28 @@ void cwick_metrics_music_observe(const music_timing *tim,
     gauge_add(&m_music_vocoder_bits, tim->vocoder_ms / 1000.0);
     gauge_add(&m_music_wav_bits, tim->wav_ms / 1000.0);
     gauge_add(&m_music_total_bits, tim->total_ms / 1000.0);
+    {
+        const double stages[] = {
+            tim->load_ms, tim->tokenize_ms, tim->reference_encode_ms,
+            tim->global_lm_ms, tim->depth_ms, tim->condition_ms,
+            tim->flow_ms, tim->vocoder_ms, tim->wav_ms,
+            tim->abc_ms, tim->semantic_ms, tim->nar_ms, tim->vae_ms,
+            tim->total_ms
+        };
+        for (size_t i = 0; i < sizeof(stages) / sizeof(stages[0]); i++)
+            gauge_add(&m_music_model_stage_bits[backend][i], stages[i] / 1000.0);
+    }
     atomic_store_explicit(&g_music_last_total_bits, d2u(tim->total_ms / 1000.0),
                           memory_order_relaxed);
 
-    double seconds = MUSIC_SAMPLE_RATE > 0
-                   ? (double)tim->audio_samples / (double)MUSIC_SAMPLE_RATE : 0.0;
+    double output_rate = tim->output_rate > 0 ? (double)tim->output_rate : MUSIC_SAMPLE_RATE;
+    double seconds = output_rate > 0.0
+                   ? (double)tim->audio_samples / output_rate : 0.0;
     atomic_store_explicit(&g_music_last_seconds_bits, d2u(seconds),
                           memory_order_relaxed);
-    double requested_seconds = (double)tim->requested_frames / 25.0;
+    double requested_seconds = tim->requested_seconds > 0
+                             ? (double)tim->requested_seconds
+                             : (double)tim->requested_frames / 25.0;
     double duration_ratio = requested_seconds > 0.0 ? seconds / requested_seconds : 0.0;
     atomic_store_explicit(&g_music_last_ratio_bits, d2u(duration_ratio),
                           memory_order_relaxed);
@@ -494,8 +527,11 @@ void cwick_metrics_music_observe(const music_timing *tim,
     atomic_store_explicit(&g_music_done, 0, memory_order_relaxed);
     atomic_store_explicit(&g_music_total, 0, memory_order_relaxed);
     atomic_store_explicit(&g_music_phase,
-                          (uint64_t)(outcome == CWICK_MUSIC_SUCCEEDED ? 10 :
-                                     outcome == CWICK_MUSIC_CANCELLED ? 0 : 11),
+                          (uint64_t)(outcome == CWICK_MUSIC_SUCCEEDED
+                                     ? music_phase_id("done")
+                                     : outcome == CWICK_MUSIC_CANCELLED
+                                       ? music_phase_id("idle")
+                                       : music_phase_id("error")),
                           memory_order_relaxed);
     atomic_store_explicit(&g_music_frac_bits, d2u(outcome == CWICK_MUSIC_SUCCEEDED
                                                   ? 1.0 : 0.0),
@@ -1078,7 +1114,9 @@ char *cwick_metrics_render(size_t *out_len) {
         static const char *const phases[] = {
             "idle", MUSIC_PHASE_LOAD, MUSIC_PHASE_TOKENIZE, MUSIC_PHASE_REFERENCE,
             MUSIC_PHASE_GLOBAL, MUSIC_PHASE_DEPTH, MUSIC_PHASE_CONDITION,
-            MUSIC_PHASE_FLOW, MUSIC_PHASE_VOCODER, MUSIC_PHASE_WAV, "done", "error"
+            MUSIC_PHASE_FLOW, MUSIC_PHASE_VOCODER, MUSIC_PHASE_WAV,
+            MUSIC_PHASE_ABC, MUSIC_PHASE_SEMANTIC, MUSIC_PHASE_NAR, MUSIC_PHASE_VAE,
+            "done", "error"
         };
         uint64_t id = atomic_load_explicit(&g_music_phase, memory_order_relaxed);
         emit_help_type(&b, "cwick:music_phase_info",
@@ -1105,6 +1143,37 @@ char *cwick_metrics_render(size_t *out_len) {
     emit_counter(&b, "cwick:music_steps_total",
                  "Flow steps performed by finished music jobs.",
                  atomic_load_explicit(&m_music_steps, memory_order_relaxed));
+    emit_help_type(&b, "cwick:music_model_jobs_total",
+                   "Terminal music jobs by model and outcome.", "counter");
+    {
+        static const char *const models[] = {MUSIC_SERVED_ID, MUSIC_YUE2_ID};
+        for (int m = 0; m < 2; m++) {
+            buf_addf(&b, "cwick:music_model_jobs_total{model=\"%s\",outcome=\"completed\"} %llu\n",
+                     models[m], (unsigned long long)atomic_load_explicit(&m_music_model_completed[m], memory_order_relaxed));
+            buf_addf(&b, "cwick:music_model_jobs_total{model=\"%s\",outcome=\"succeeded\"} %llu\n",
+                     models[m], (unsigned long long)atomic_load_explicit(&m_music_model_succeeded[m], memory_order_relaxed));
+            buf_addf(&b, "cwick:music_model_jobs_total{model=\"%s\",outcome=\"failed\"} %llu\n",
+                     models[m], (unsigned long long)atomic_load_explicit(&m_music_model_failed[m], memory_order_relaxed));
+            buf_addf(&b, "cwick:music_model_jobs_total{model=\"%s\",outcome=\"cancelled\"} %llu\n",
+                     models[m], (unsigned long long)atomic_load_explicit(&m_music_model_cancelled[m], memory_order_relaxed));
+        }
+    }
+    emit_help_type(&b, "cwick:music_model_stage_seconds_total",
+                   "Wall seconds accumulated per music model and pipeline stage.",
+                   "counter");
+    {
+        static const char *const stages[] = {
+            "load", "tokenize", "reference_encode", "global_lm", "depth",
+            "condition", "flow", "vocoder", "wav", "abc", "semantic",
+            "nar", "vae", "total"
+        };
+        static const char *const models[] = {MUSIC_SERVED_ID, MUSIC_YUE2_ID};
+        for (int m = 0; m < 2; m++)
+            for (size_t s = 0; s < sizeof(stages) / sizeof(stages[0]); s++)
+                buf_addf(&b, "cwick:music_model_stage_seconds_total{model=\"%s\",stage=\"%s\"} %.6g\n",
+                         models[m], stages[s],
+                         gauge_get(&m_music_model_stage_bits[m][s]));
+    }
 
     /* ---- gauges ---- */
     uint64_t used = atomic_load_explicit(&g_expert_used, memory_order_relaxed);

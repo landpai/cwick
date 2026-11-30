@@ -266,11 +266,21 @@ prefill 之前被移出队列。详见 [SERVER.zh-CN.md](SERVER.zh-CN.md)。
 生成槽位之前应答，所以一个 400 GiB 的下载不会挡住聊天请求。
 
 App5（`apps/music/`）是建立在两条常驻路径上的 H5 客户端。WeMM 把主题或上传的参考音频
-展开成按时长设计的 Structured Caption，带人声模式还会生成原创歌词。随后 MiniMax-Music3
-通过 `/v1/generate` 生成曲目。由于常驻槽位只有一个，应用在写描述、生成与回评之间显式
-切换模型。生成完成后切回 WeMM：System One 从生成音频读取 clean、coherent、pleasant
-概率，chat 请求提供书面质量摘要与修正建议。回评失败不影响成品；应用建议只更新
-caption，再次生成必须手动提交。
+展开成按时长设计的 Structured Caption，带人声模式还会生成原创歌词。随后由所选的
+MiniMax-Music3 或 YuE2-3B 后端通过 `/v1/generate` 生成曲目。由于常驻槽位只有一个，
+应用在写描述、生成与回评之间显式切换模型。YuE2 带人声任务附带显式 ABC，纯音乐任务
+使用 `cot:"off"`。生成完成后切回 WeMM：System One 从生成音频读取 clean、coherent、
+pleasant 概率，带人声任务还要求可听人声存在；chat 请求提供书面质量摘要与修正建议。
+回评失败不影响成品；应用建议只更新 caption，再次生成必须手动提交。
+
+YuE2 管线分为 `yue2_text.m`（tokenizer、阶段掩码与请求局部采样）、`yue2_model.c`
+（28 层 MoT、独立 AR/NAR 分支与 midpoint flow matching）和 `yue2_vae.c`（FP32 Oobleck
+decoder）。`yue2.c` 负责阶段编排、精确时长裁剪与 WAV 输出。父 checkpoint 保持 BF16，
+激活与配套 decoder 保持 FP32。AR 与 NAR 使用独立 cache；每个声学 chunk 先重新 prefill
+一份 AR cache，再进行双向 NAR attention。NAR 遵循发布协议 chunk 尺寸公式，FP32 attention 使用连续 Accelerate K/V 行与并行
+softmax 行。每首歌曲使用单次语义生成与单次声学生成，适配器不拼接分别生成的片段。
+长人声使用 melody 模式自动写谱；若原生生成提前结束，则明确拒绝，不屏蔽 EOS 强行续写。
+seed 与步数不变，不施加降噪、限幅或归一化。
 
 ## 工具（沿用 checkpoint 协议，而非自创协议）
 

@@ -153,6 +153,21 @@ int main(int argc, char **argv) {
             for (int v = 1; v < model.cfg.vocab_size; v++)
                 if (model.logits[v] > model.logits[next]) next = v;
             printf("decode %d %d %.9g\n", k, next, model.logits[next]);
+            if (getenv("WEMM_PROBE_DECODE_TOP10")) {
+                int top[10];
+                for (int j = 0; j < 10; j++) {
+                    top[j] = -1;
+                    float best = -INFINITY;
+                    for (int v = 0; v < model.cfg.vocab_size; v++) {
+                        int seen = 0;
+                        for (int q = 0; q < j; q++) if (top[q] == v) seen = 1;
+                        if (!seen && model.logits[v] > best) {
+                            best = model.logits[v]; top[j] = v;
+                        }
+                    }
+                    printf("decode_top10 %d %d %d %.9g\n", k, j, top[j], best);
+                }
+            }
         }
         double decode_ms = (double)(cwick_prof_ns() - decode_start) / 1e6;
         fprintf(stderr, "decode_steps=%d decode_ms=%.3f decode_toks=%.3f\n",

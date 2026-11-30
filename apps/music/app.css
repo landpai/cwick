@@ -24,6 +24,8 @@ h1 { margin: 0; font-size: clamp(24px, 3vw, 36px); letter-spacing: -.04em; }
 h1 span { color: var(--accent-2); font-size: .38em; letter-spacing: .18em; vertical-align: middle; margin-left: 8px; }
 .title p { margin: 5px 0 0; color: var(--muted); font-size: 13px; }
 .head-actions { display: flex; align-items: center; gap: 10px; }
+.music-model-picker { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.music-model-picker select { width: auto; min-width: 150px; padding: 7px 28px 7px 10px; }
 .pill { border: 1px solid var(--line); border-radius: 999px; padding: 7px 11px; color: var(--muted); font-size: 12px; white-space: nowrap; }
 .pill.ready { color: var(--accent-2); border-color: #285c51; background: #10251f; }
 .pill.busy { color: #ffd479; border-color: #66522b; background: #2a2213; }

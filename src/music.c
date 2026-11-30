@@ -1,5 +1,5 @@
-/* Native MiniMax-Music3 inference. Weights remain in read-only mappings; the
- * only derived weight data are per-channel weight-norm scale vectors. */
+/* Music backend facade and native MiniMax-Music3 inference. YuE2 dispatch keeps
+ * its MoT, sampler and FP32 decoder in separate modules. */
 #include "music.h"
 
 #include <Accelerate/Accelerate.h>
@@ -220,6 +220,9 @@ typedef struct {
 
 struct music_model {
     char *root;
+    char *vae_root;
+    int backend;
+    yue2_pipeline *yue2;
     pthread_mutex_t lock;
     bool ready;
     double load_ms;
@@ -781,6 +784,14 @@ static void music_conv_free(music_conv *c) {
 
 void music_model_close(music_model *m) {
     if (!m) return;
+    if (m->backend == MUSIC_BACKEND_YUE2) {
+        yue2_pipeline_close(m->yue2);
+        pthread_mutex_destroy(&m->lock);
+        free(m->vae_root);
+        free(m->root);
+        free(m);
+        return;
+    }
     /* The Metal device and queue are process-wide; hot swaps release only views. */
     if (m->gpu_adopted) h3v_gpu_views_release();
     if (m->dav) {
@@ -830,9 +841,79 @@ void music_model_close(music_model *m) {
 }
 
 const char *music_model_dir(const music_model *m) { return m ? m->root : NULL; }
+const char *music_model_vae_dir(const music_model *m) { return m ? m->vae_root : NULL; }
+const char *music_model_id(const music_model *m) {
+    return m ? (m->backend == MUSIC_BACKEND_YUE2 ? MUSIC_YUE2_ID : MUSIC_SERVED_ID) : NULL;
+}
+int music_model_backend(const music_model *m) { return m ? m->backend : -1; }
 bool music_model_ready(const music_model *m) { return m && m->ready; }
 
+static bool music_root_is_yue2(const char *root) {
+    char *path = music_join(root, "config.json");
+    if (!path) return false;
+    char *text = NULL;
+    size_t len = 0;
+    bool yue2 = false;
+    if (cwick_read_file(path, &text, &len) == 0) {
+        cwick_error err;
+        cwick_error_clear(&err);
+        json_value *j = cwick_json_parse(text, len, &err);
+        if (j) {
+            const char *type = cwick_json_str(cwick_json_get(j, "model_type"));
+            yue2 = type && strcmp(type, "yue2") == 0;
+            cwick_json_free(j);
+        }
+    }
+    free(text);
+    free(path);
+    return yue2;
+}
+
+static char *music_yue2_vae_root(const char *root, const char *explicit_root) {
+    if (explicit_root && *explicit_root) return cwick_strdup(explicit_root);
+    const char *env = getenv("CWICK_YUE2_VAE");
+    if (env && *env) return cwick_strdup(env);
+    return music_join(root, "../YuE2-Vae");
+}
+
+static music_model *music_model_open_minimax(const char *root, cwick_error *err);
+
+music_model *music_model_open_ex(const char *root, const char *vae_root,
+                                 cwick_error *err) {
+    cwick_error_clear(err);
+    if (!root || !*root) {
+        cwick_error_set(err, CWICK_ERR_ARGUMENT, "music model root is empty");
+        return NULL;
+    }
+    if (music_root_is_yue2(root)) {
+        char *vae = music_yue2_vae_root(root, vae_root);
+        if (!vae) {
+            cwick_error_set(err, CWICK_ERR_MEMORY, "out of memory resolving YuE2 VAE");
+            return NULL;
+        }
+        music_model *m = cwick_xmalloc(sizeof(*m));
+        memset(m, 0, sizeof(*m));
+        m->root = cwick_strdup(root);
+        m->vae_root = vae;
+        m->backend = MUSIC_BACKEND_YUE2;
+        pthread_mutex_init(&m->lock, NULL);
+        if (!yue2_pipeline_open(&m->yue2, root, vae, err)) {
+            music_model_close(m);
+            return NULL;
+        }
+        m->load_ms = yue2_pipeline_load_ms(m->yue2);
+        m->ready = true;
+        CWICK_INFO("music", "YuE2 model ready: load %.0f ms, VAE %s", m->load_ms, vae);
+        return m;
+    }
+    return music_model_open_minimax(root, err);
+}
+
 music_model *music_model_open(const char *root, cwick_error *err) {
+    return music_model_open_ex(root, NULL, err);
+}
+
+static music_model *music_model_open_minimax(const char *root, cwick_error *err) {
     cwick_error_clear(err);
     if (!root || !*root) {
         cwick_error_set(err, CWICK_ERR_ARGUMENT, "music model root is empty");
@@ -3216,6 +3297,102 @@ bool music_vocoder_probe(music_model *m, const float *latent, int64_t frames,
     return true;
 }
 
+typedef struct {
+    const music_request *request;
+} music_yue2_progress;
+
+static void music_yue2_progress_fn(void *ctx, const char *phase,
+                                   int64_t done, int64_t total, double frac) {
+    music_yue2_progress *p = (music_yue2_progress *)ctx;
+    if (p->request->progress)
+        p->request->progress(p->request->progress_ctx, phase, done, total, frac);
+}
+
+static yue2_sampling music_yue2_default_sampling(float temperature, float top_p,
+                                                 int top_k, float repetition,
+                                                 int window, int min_tokens,
+                                                 int max_tokens) {
+    yue2_sampling s;
+    memset(&s, 0, sizeof(s));
+    s.temperature = temperature;
+    s.top_p = top_p;
+    s.top_k = top_k;
+    s.repetition_penalty = repetition;
+    s.penalty_window = window;
+    s.min_tokens = min_tokens;
+    s.max_tokens = max_tokens;
+    return s;
+}
+
+static bool music_generate_yue2(music_model *m, const music_request *req,
+                                unsigned char **out_wav, size_t *out_len,
+                                music_timing *tim, cwick_error *err) {
+    if (req->task != MUSIC_TASK_GENERATE) {
+        cwick_error_set(err, CWICK_ERR_ARGUMENT, "YuE2 does not implement audio cover jobs");
+        return false;
+    }
+    if (req->seconds < 0 || req->seconds > MUSIC_MAX_SECONDS ||
+        req->steps < 1 || req->steps > 100 || !isfinite(req->cfg_scale) ||
+        req->cfg_scale < 0.0f || req->cfg_scale > 20.0f) {
+        cwick_error_set(err, CWICK_ERR_ARGUMENT, "invalid YuE2 duration, ODE steps, or CFG");
+        return false;
+    }
+    yue2_pipeline_request yreq;
+    memset(&yreq, 0, sizeof(yreq));
+    yreq.style = req->style ? req->style : req->prompt;
+    yreq.lyrics = req->lyrics;
+    yreq.abc = req->abc;
+    yreq.cot = req->cot;
+    yreq.seed = req->seed;
+    yreq.cfg_scale = req->cfg_scale;
+    yreq.steps = req->steps;
+    yreq.seconds = req->seconds;
+    yreq.instrumental = req->instrumental;
+    yreq.abc_sampling = req->abc_sampling;
+    yreq.semantic_sampling = req->semantic_sampling;
+    if (yreq.abc_sampling.max_tokens <= 0)
+        yreq.abc_sampling = music_yue2_default_sampling(0.7f, 0.9f, 30, 1.005f, 100, 32, 4096);
+    if (yreq.semantic_sampling.max_tokens <= 0)
+        yreq.semantic_sampling = music_yue2_default_sampling(1.0f, 0.95f, 100, 1.2f, 50, 200, 9000);
+    music_yue2_progress progress = {req};
+    yreq.progress = music_yue2_progress_fn;
+    yreq.progress_ctx = &progress;
+    yreq.cancel = req->cancel;
+    yue2_timing yt;
+    memset(&yt, 0, sizeof(yt));
+    pthread_mutex_lock(&m->lock);
+    bool ok = yue2_pipeline_generate(m->yue2, &yreq, out_wav, out_len, &yt, err);
+    pthread_mutex_unlock(&m->lock);
+    if (ok && tim) {
+        memset(tim, 0, sizeof(*tim));
+        tim->total_ms = yt.total_ms;
+        tim->load_ms = yt.load_ms;
+        tim->tokenize_ms = yt.tokenize_ms;
+        tim->abc_ms = yt.abc_ms;
+        tim->semantic_ms = yt.semantic_ms;
+        tim->nar_ms = yt.nar_ms;
+        tim->vae_ms = yt.vae_ms;
+        tim->wav_ms = yt.wav_ms;
+        tim->prompt_tokens = yt.prompt_tokens;
+        tim->abc_tokens = yt.abc_tokens;
+        tim->semantic_tokens = yt.semantic_tokens;
+        tim->frames = yt.frames;
+        tim->requested_frames = yt.requested_frames;
+        tim->requested_seconds = req->seconds;
+        tim->output_samples = yt.output_samples;
+        tim->output_rate = yt.output_rate;
+        tim->abc_truncated = yt.abc_truncated;
+        tim->semantic_truncated = yt.semantic_truncated;
+        tim->cropped = yt.cropped;
+        tim->ar_attempts = 1;
+        tim->flow_steps = req->steps;
+        tim->audio_samples = yt.output_samples;
+        tim->output_bytes = yt.output_bytes;
+        tim->backend = MUSIC_BACKEND_YUE2;
+    }
+    return ok;
+}
+
 bool music_generate(music_model *m, const music_request *req,
                     unsigned char **out_wav, size_t *out_len,
                     music_timing *tim, cwick_error *err) {
@@ -3226,6 +3403,8 @@ bool music_generate(music_model *m, const music_request *req,
         cwick_error_set(err, CWICK_ERR_ARGUMENT, "invalid music generation arguments");
         return false;
     }
+    if (m->backend == MUSIC_BACKEND_YUE2)
+        return music_generate_yue2(m, req, out_wav, out_len, tim, err);
     if (req->task != MUSIC_TASK_GENERATE && req->task != MUSIC_TASK_COVER) {
         cwick_error_set(err, CWICK_ERR_ARGUMENT, "unknown music task");
         return false;
@@ -3258,6 +3437,8 @@ bool music_generate(music_model *m, const music_request *req,
     memset(&t, 0, sizeof(t));
     t.load_ms = m->load_ms;
     t.cover = req->task == MUSIC_TASK_COVER;
+    t.backend = MUSIC_BACKEND_MINIMAX;
+    t.output_rate = MUSIC_SAMPLE_RATE;
     double started = music_ms();
     uint32_t *prompt_ids = NULL;
     int64_t prompt_n = 0, n_frames = 0, reference_n = 0;
@@ -3270,6 +3451,7 @@ bool music_generate(music_model *m, const music_request *req,
     unsigned char *wav = NULL;
     size_t wav_len = 0;
     const int output_seconds = req->seconds;
+    t.requested_seconds = output_seconds;
     int generate_seconds = req->seconds;
     const char *extend = getenv("CWICK_MUSIC_SHORT_EXTEND");
     if (!t.cover && output_seconds <= 15 &&

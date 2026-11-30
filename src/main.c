@@ -377,7 +377,7 @@ static int run_serve(const char *root, const char *host, int port,
                      const char *image_dir,
                      const char *video_dir,
                      const char *rt_dir,
-                     const char *music_dir,
+                     const char *const *music_dirs, int music_dirs_n,
                      const char *spine, int verbose, int trace, int web,
                      int jev, const char *password,
                      const char *const *models_dirs, int models_dirs_n,
@@ -433,7 +433,7 @@ static int run_serve(const char *root, const char *host, int port,
                           "resident model (ws /v1/realtime); text endpoints "
                           "answer 503 until a switch to a text id", realtime_dir);
     } else if (realtime_dir || (image_dir && *image_dir) ||
-               (video_dir && *video_dir) || (music_dir && *music_dir)) {
+               (video_dir && *video_dir) || music_dirs_n > 0) {
         CWICK_INFO("init", "root %s is the resident text model; --rt/--img/--videos/--music "
                           "register realtime, image, video and music pipelines for "
                           "hot-switch (POST /v1/models/switch), not loaded at startup", root);
@@ -467,7 +467,9 @@ static int run_serve(const char *root, const char *host, int port,
     sopts.image_dir = image_dir;
     sopts.video_dir = video_dir;
     sopts.realtime_dir = realtime_dir;
-    sopts.music_dir = music_dir;
+    sopts.music_dir = music_dirs_n > 0 ? music_dirs[0] : NULL;
+    for (int i = 0; i < music_dirs_n; i++) sopts.music_dirs[i] = music_dirs[i];
+    sopts.music_dirs_n = music_dirs_n;
     sopts.startup_root = speech ? NULL : root;
     sopts.verbose = verbose;
     sopts.trace = trace;
@@ -1320,10 +1322,11 @@ static void usage(void) {
            "                 The video model is switched to at runtime from\n"
            "                 POST /v1/models/switch (id MiniMax-H3); switching\n"
            "                 releases the previous resident pipeline first.\n"
-           "  --music DIR    register the MiniMax-Music3 modular checkpoint and\n"
-           "                 expose async POST/GET /v1/generate plus\n"
-           "                 GET /v1/generate/{id}/content (32 kHz stereo WAV).\n"
-           "                 CWICK_MUSIC_MODEL sets the same value for launchers.\n"
+           "  --music DIR    register a music checkpoint (repeatable, max 2):\n"
+           "                 MiniMax-Music3 or YuE2-3B. Expose async POST/GET\n"
+           "                 /v1/generate plus GET /v1/generate/{id}/content.\n"
+           "                 CWICK_MUSIC_MODEL supplies the first default.\n"
+           "                 YuE2's VAE comes from CWICK_YUE2_VAE or ../YuE2-Vae.\n"
            "                 It is opened lazily and hot switching releases the\n"
            "                 previous text/image/video/realtime/music model.\n"
            "\n"
@@ -1599,8 +1602,12 @@ int main(int argc, char **argv) {
         const char *video_dir = getenv("CWICK_VIDEO_MODEL");
         /* --rt wins over the environment variable, same rationale as --img. */
         const char *rt_dir = getenv("CWICK_REALTIME_MODEL");
-        /* --music registers the lazy MiniMax-Music3 pipeline. */
-        const char *music_dir = getenv("CWICK_MUSIC_MODEL");
+        /* --music is repeatable: Music3 first, then YuE2. The environment
+         * variable remains the first default for existing launchers. */
+        const char *music_dirs[2];
+        int music_dirs_n = 0;
+        const char *music_env = getenv("CWICK_MUSIC_MODEL");
+        if (music_env && *music_env) music_dirs[music_dirs_n++] = music_env;
         bool verbose = false, trace = false;
         bool allow_swap = false;
         /* CWICK_WEB=1 turns the UI on for everyone who starts the same
@@ -1670,8 +1677,17 @@ int main(int argc, char **argv) {
             else if (strcmp(argv[i], "--rt") == 0 ||
                      strcmp(argv[i], "--realtime") == 0)
                 rt_dir = need_arg(&i, argc, argv, "--rt");
-            else if (strcmp(argv[i], "--music") == 0)
-                music_dir = need_arg(&i, argc, argv, "--music");
+            else if (strcmp(argv[i], "--music") == 0) {
+                const char *dir = need_arg(&i, argc, argv, "--music");
+                if (music_dirs_n >= 2) {
+                    fprintf(stderr, "cwick serve: at most 2 --music targets\n");
+                    return 2;
+                }
+                /* An explicit target supersedes CWICK_MUSIC_MODEL as the first
+                 * default, while a second --music appends the other backend. */
+                if (music_dirs_n == 1 && music_dirs[0] == music_env) music_dirs_n = 0;
+                music_dirs[music_dirs_n++] = dir;
+            }
             else if (strcmp(argv[i], "--prefix-cache-gib") == 0) {
                 if (!parse_i64(need_arg(&i, argc, argv, "--prefix-cache-gib"),
                                1, 4096, &prefix_cache_gib)) {
@@ -1788,7 +1804,7 @@ int main(int argc, char **argv) {
         int rc;
         rc = run_serve(root, host, port, max_tokens, max_context,
                        prefix_cache_dir, prefix_cache_gib, image_dir, video_dir,
-                       rt_dir, music_dir,
+                       rt_dir, music_dirs, music_dirs_n,
                        spine, verbose, trace, web, jev, password,
                        models_dirs, models_dirs_n, store_path,
                        api_key, api_key_secret, warmup, &ran);

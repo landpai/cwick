@@ -1,10 +1,9 @@
-/* h3v_gpu.h — Metal path for the video transformer and the visual VAE.
+/* h3v_gpu.h — Metal path for text, video generation and the visual VAE.
  *
- * The two compute stages have different checkpoint dtypes: the DiT stores BF16
- * weights and the VAE stores F32. Both are exposed as `out = x @ W^T` with the
- * activation and result in FP32, so one small set of kernels covers them. The
- * attention kernel uses the same tiled flash form for the DiT's 128-wide heads
- * and the decoder's 64-wide heads.
+ * The video DiT and WeMM text backbone store BF16 weights; the VAE stores F32.
+ * They are exposed as `out = x @ W^T` with FP32 accumulation, so one small set
+ * of projection kernels covers them. The attention kernel uses the same tiled
+ * flash form for the DiT's 128-wide heads and the decoder's 64-wide heads.
  *
  * Every entry point returns 0 when the shape or the policy does not suit the
  * GPU, and the caller then takes its existing CPU path. Nothing here is
@@ -52,8 +51,8 @@ typedef struct {
     int rows, k, cols, lda, ldc;
 } h3v_gpu_bf16_item;
 
-/* Independent BF16 GEMMs in one command buffer. Every item must use the same
- * BF16 pipeline; activation/result strides remain per-item. */
+/* Independent BF16 GEMMs in one command buffer. Small row counts use the
+ * 16-row pipeline; compatible adjacent pairs share one fused dispatch. */
 int h3v_gpu_gemm_bf16_batch(const h3v_gpu_bf16_item *items, int n);
 
 /* Fused QKV projection from the release layout: weight rows are grouped per

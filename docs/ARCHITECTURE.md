@@ -303,13 +303,26 @@ generation slot, so a 400 GiB download never blocks a chat request.
 
 App5 (`apps/music/`) is an H5 client over two resident paths. WeMM expands a topic or
 analyzes uploaded reference audio into a duration-aware Structured Caption and, in vocal
-mode, original lyrics. MiniMax-Music3 then generates the track through `/v1/generate`.
-Because the resident slot is single, the app switches models explicitly between captioning,
-generation and review. After generation it switches back to WeMM: System One reads clean,
-coherent and pleasant probabilities from the generated audio, and a chat request supplies
-a written quality summary and correction suggestion. Review failure leaves the generated
-artifact available; applying a suggestion updates the caption but requires a manual new
-submission.
+mode, original lyrics. The selected MiniMax-Music3 or YuE2-3B backend then generates the
+track through `/v1/generate`. Because the resident slot is single, the app switches models
+explicitly between captioning, generation and review. YuE2 vocal jobs carry explicit ABC;
+instrumental jobs use `cot:"off"`. After generation it switches back to WeMM: System One
+reads clean, coherent and pleasant probabilities from the generated audio, and vocal jobs
+also require audible-vocal presence. A chat request supplies a written quality summary and
+correction suggestion. Review failure leaves the generated artifact available; applying a
+suggestion updates the caption but requires a manual new submission.
+
+The YuE2 pipeline is split into `yue2_text.m` (tokenizer, phase masks and request-local
+sampling), `yue2_model.c` (28-layer MoT with separate AR/NAR branches and midpoint flow
+matching) and `yue2_vae.c` (FP32 Oobleck decoder). `yue2.c` owns the stage orchestration,
+exact-duration crop and WAV delivery. The parent checkpoint remains BF16; activations and
+the companion decoder remain FP32. AR and NAR use separate caches, and each acoustic chunk
+prefills a fresh AR cache before bidirectional NAR attention. NAR follows the release
+chunk-size formula; its FP32 attention uses contiguous Accelerate K/V rows and parallel
+softmax rows. Each requested song is generated in one semantic pass and one acoustic
+pass; the adapter never concatenates separately generated segments. Long vocals use
+melody-mode automatic score planning and reject an early native end instead of forcing
+tokens past EOS. Seed and step count stay fixed, with no noise reduction, limiting or normalization.
 
 ## Tools (checkpoint protocol, not an invented one)
 

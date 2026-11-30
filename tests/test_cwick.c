@@ -811,7 +811,7 @@ static void test_server(void) {
     server_arg sa = { eng, port, NULL };
     pthread_t th;
     pthread_create(&th, NULL, server_thread, &sa);
-    usleep(300 * 1000); /* let the listener come up */
+    usleep(1000 * 1000); /* let the listener come up */
 
     char out[65536];
     /* /v1/models */
@@ -5409,6 +5409,9 @@ static void test_webui(void) {
           strstr((const char *)musicjs->data, "QUALITY_TARGET = 90") != NULL &&
           strstr((const char *)musicjs->data, "wavObjectiveStats") != NULL &&
           strstr((const char *)musicjs->data, "Do not invent defects") != NULL &&
+          strstr((const char *)musicjs->data, "${seconds}-second") != NULL &&
+          strstr((const char *)musicjs->data, "within ${seconds} seconds") != NULL &&
+          strstr((const char *)musicjs->data, "Listen to this 10-second") == NULL &&
           strstr((const char *)musicjs->data, "systemOneQuality") != NULL &&
           strstr((const char *)musicjs->data, "postJson('/v1/systemone'") != NULL &&
           strstr((const char *)musicjs->data, "probabilities: quality.probabilities") != NULL &&
@@ -5460,6 +5463,25 @@ static void test_webui(void) {
           musicdir && musicdir->len == musichtml->len &&
           memcmp(musicdir->data, musichtml->data, musichtml->len) == 0,
           "webui: the music app has progress, playback, download and a dir alias");
+    CHECK(musicjs &&
+          strstr((const char *)musicjs->data, "const YUE2_ID") != NULL &&
+          strstr((const char *)musicjs->data, "c.kind === 'music'") != NULL,
+          "webui: the music app reads the YuE2 model catalog");
+    CHECK(musicjs &&
+          strstr((const char *)musicjs->data, "function yue2VocalAbc") != NULL &&
+          strstr((const char *)musicjs->data, "Math.ceil(seconds * bpm / 240)") != NULL &&
+          strstr((const char *)musicjs->data, "K:${note}") != NULL &&
+          strstr((const char *)musicjs->data, "if (yue2 && vocal && seconds <= 60) payload.abc = yue2VocalAbc(seconds, style)") != NULL,
+          "webui: the music app sends key- and BPM-matched ABC for YuE2 vocals");
+    CHECK(musicjs &&
+          strstr((const char *)musicjs->data, "cot: yue2 ?") != NULL &&
+          strstr((const char *)musicjs->data, "job.backend === 'yue2'") != NULL &&
+          strstr((const char *)musicjs->data, "vocalPresence === null") != NULL,
+          "webui: the music app switches YuE2 and requires audible vocals for vocal jobs");
+    CHECK(musichtml &&
+          strstr((const char *)musichtml->data, "id=\"musicModel\"") != NULL &&
+          strstr((const char *)musichtml->data, "YuE2-3B") != NULL,
+          "webui: the music app exposes the YuE2 model selector");
 
     const cwick_webui_blob *login = cwick_webui_lookup("/login");
     const cwick_webui_blob *login2 = cwick_webui_lookup("/login.html");
@@ -6618,6 +6640,10 @@ static void test_h3v_video(void) {
 }
 
 static void test_music_contract(void) {
+    CHECK(yue2_sampler_selftest(), "yue2: MT19937 exponential race, masks, penalties and top-p boundaries");
+    CHECK(yue2_model_selftest(), "yue2: MoT norm, RoPE, GQA and midpoint invariants");
+    CHECK(yue2_pipeline_selftest(), "yue2: WAV writer invariants");
+    CHECK(yue2_vae_selftest(), "yue2: VAE length, SnakeBeta and weight-norm invariants");
     CHECK(music_conv_selftest(), "music: strided convolution places every kernel tap correctly");
     CHECK(music_latent_frames_selftest(), "music: zero AR offset maps to zero latent offset");
     CHECK(music_audio_valid_selftest(), "music: non-finite and digital-silence output are rejected");
@@ -6663,6 +6689,31 @@ static void test_music_contract(void) {
     char id[128];
     CHECK(!cwick_model_dir_probe(root, id, sizeof(id)), "music: pipeline is not misclassified as text");
 
+    snprintf(path, sizeof(path), "%s/YuE2-3B", root);
+    CHECK(cwick_mkdir_p(path) == 0, "yue2: parent checkpoint directory exists");
+    snprintf(path, sizeof(path), "%s/YuE2-Vae", root);
+    CHECK(cwick_mkdir_p(path) == 0, "yue2: companion decoder directory exists");
+    snprintf(path, sizeof(path), "%s/YuE2-3B/config.json", root);
+    const char *yue2_config = "{\"model_type\":\"yue2\"}";
+    CHECK(cwick_write_file(path, yue2_config, strlen(yue2_config)) == 0,
+          "yue2: parent config written");
+    snprintf(path, sizeof(path), "%s/YuE2-3B", root);
+    CHECK(cwick_model_music_manifest(path), "yue2: model_type selects the music manifest path");
+    CHECK(!cwick_model_music_complete(path), "yue2: missing checkpoint or companion files are incomplete");
+    CHECK(!cwick_model_dir_probe(path, id, sizeof(id)), "yue2: music is not misclassified as text");
+    static const char *const yue2_files[] = {
+        "YuE2-3B/model.safetensors", "YuE2-3B/qwen.tiktoken",
+        "YuE2-3B/yue2_generation_config.json", "YuE2-Vae/config.json",
+        "YuE2-Vae/model.safetensors"
+    };
+    for (size_t i = 0; i < sizeof(yue2_files) / sizeof(yue2_files[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", root, yue2_files[i]);
+        CHECK(cwick_write_file(path, "w", 1) == 0, "yue2: required checkpoint or companion file exists");
+    }
+    snprintf(path, sizeof(path), "%s/YuE2-3B", root);
+    CHECK(cwick_model_music_complete(path), "yue2: parent plus sibling decoder form a complete model");
+    CHECK(strcmp(MUSIC_YUE2_ID, "YuE2-3B") == 0, "yue2: served model id is stable");
+
     music_timing tim;
     memset(&tim, 0, sizeof(tim));
     tim.total_ms = 1234.0;
@@ -6691,6 +6742,34 @@ static void test_music_contract(void) {
           strstr(metrics, "cwick:music_last_frames 25") &&
           strstr(metrics, "cwick:music_last_requested_frames 100"),
           "music: full-chain stage, output, early-stop and vocal-mode metrics are exported");
+    free(metrics);
+
+    music_timing yue_tim;
+    memset(&yue_tim, 0, sizeof(yue_tim));
+    yue_tim.total_ms = 4321.0;
+    yue_tim.abc_ms = 12.0;
+    yue_tim.semantic_ms = 34.0;
+    yue_tim.nar_ms = 56.0;
+    yue_tim.vae_ms = 78.0;
+    yue_tim.audio_samples = 10 * YUE2_VAE_RATE;
+    yue_tim.output_rate = YUE2_VAE_RATE;
+    yue_tim.frames = 251;
+    yue_tim.requested_frames = 251;
+    yue_tim.requested_seconds = 10;
+    yue_tim.semantic_tokens = 251;
+    yue_tim.semantic_truncated = 1;
+    yue_tim.cropped = 1;
+    yue_tim.backend = MUSIC_BACKEND_YUE2;
+    cwick_metrics_music_observe(&yue_tim, CWICK_MUSIC_SUCCEEDED);
+    metrics = cwick_metrics_render(&metrics_len);
+    CHECK(metrics &&
+          strstr(metrics, "cwick:music_model_jobs_total{model=\"YuE2-3B\",outcome=\"succeeded\"} 1") &&
+          strstr(metrics, "cwick:music_model_stage_seconds_total{model=\"YuE2-3B\",stage=\"semantic\"} 0.034") &&
+          strstr(metrics, "cwick:music_model_stage_seconds_total{model=\"YuE2-3B\",stage=\"nar\"} 0.056") &&
+          strstr(metrics, "cwick:music_model_stage_seconds_total{model=\"YuE2-3B\",stage=\"vae\"} 0.078") &&
+          strstr(metrics, "cwick:music_last_output_seconds 10") &&
+          strstr(metrics, "cwick:music_last_duration_ratio 1"),
+          "music: YuE2 model-labelled stages and native output duration are exported");
     free(metrics);
 }
 

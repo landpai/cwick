@@ -106,11 +106,11 @@ static int wemm_gpu_prefill_enabled(void) {
  * command can still have written individual outputs. Callers must rerun the
  * complete group on the CPU before consuming any of those outputs. */
 static int wemm_gpu_batch(const h3v_gpu_bf16_item *items, int n) {
-    if (n <= 0 || n > 64) return 0;
+    if (n <= 0 || n > 64 || !h3v_gpu_on()) return 0;
     if (h3v_gpu_gemm_bf16_batch(items, n)) return 1;
     static atomic_int warned = 0;
     if (!atomic_exchange(&warned, 1))
-        CWICK_INFO("wemm", "Metal prefill batch failed; using CPU for the group");
+        CWICK_INFO("wemm", "Metal batch failed; using CPU for the group");
     return 0;
 }
 
@@ -120,7 +120,8 @@ static double wemm_prof_ms(void) {
     return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6;
 }
 
-static double p_gemm, p_delta, p_attn, p_moe, p_act, p_head;
+static double p_gemm, p_delta, p_delta_conv, p_delta_prep, p_delta_rec;
+static double p_attn, p_moe, p_act, p_head;
 
 /* Plain Qwen3.5 RMSNorm weights are offsets from one. */
 static void wemm_rms(float *out, const float *in, int n, const float *w,
@@ -1115,6 +1116,30 @@ static void wemm_rec_heads(void *argp, int64_t vh0, int64_t vh1) {
     free(tmp);
 }
 
+typedef struct {
+    wemm_model *m;
+    const wemm_layer *L;
+    int l, n, qkv, taps;
+} wemm_conv_arg;
+
+static void wemm_conv_channels(void *argp, int64_t ch0, int64_t ch1) {
+    wemm_conv_arg *a = (wemm_conv_arg *)argp;
+    wemm_model *m = a->m;
+    const float *state = m->conv_state[a->l];
+    for (int64_t ch = ch0; ch < ch1; ch++) {
+        for (int t = 0; t < a->n; t++) {
+            float acc = 0.0f;
+            for (int k = 0; k < a->taps; k++) {
+                int src = t + k - (a->taps - 1);
+                float x = src >= 0 ? m->mix[(size_t)src * a->qkv + ch]
+                                   : state[(size_t)(src + a->taps - 1) * a->qkv + ch];
+                acc += a->L->lin.conv[(size_t)k * a->qkv + ch] * x;
+            }
+            m->up[(size_t)t * a->qkv + ch] = wemm_silu(acc);
+        }
+    }
+}
+
 static void wemm_linear(wemm_model *m, int l, int n, int decode) {
     const wemm_config *c = &m->cfg;
     const wemm_layer *L = &m->layers[l];
@@ -1160,18 +1185,9 @@ static void wemm_linear(wemm_model *m, int l, int n, int decode) {
 
     float *st = m->conv_state[l];
     int taps = c->conv_kernel;
-    for (int ch = 0; ch < qkv; ch++) {
-        for (int t = 0; t < n; t++) {
-            float acc = 0.0f;
-            for (int k = 0; k < taps; k++) {
-                int src = t + k - (taps - 1);
-                float x = src >= 0 ? m->mix[(size_t)src * qkv + ch]
-                                   : st[(size_t)(src + taps - 1) * qkv + ch];
-                acc += L->lin.conv[(size_t)k * qkv + ch] * x;
-            }
-            m->up[(size_t)t * qkv + ch] = wemm_silu(acc);
-        }
-    }
+    wemm_conv_arg ca = {m, L, l, n, qkv, taps};
+    if (n > 1) cwick_pool_for_items(qkv, &ca, wemm_conv_channels);
+    else wemm_conv_channels(&ca, 0, qkv);
     int keep = taps - 1 - n;
     if (keep > 0) {
         for (int j = 0; j < keep; j++)
@@ -1186,6 +1202,11 @@ static void wemm_linear(wemm_model *m, int l, int n, int decode) {
     if (n >= taps - 1)
         memcpy(st, m->mix + (size_t)(n - (taps - 1)) * qkv,
                (size_t)(taps - 1) * qkv * sizeof(float));
+    if (wemm_prof_on()) {
+        double elapsed = wemm_prof_ms() - t0;
+        p_delta_conv += elapsed; p_delta += elapsed;
+    }
+    t0 = wemm_prof_on() ? wemm_prof_ms() : 0.0;
 
     float qscale = 1.0f / sqrtf((float)c->lin_k_dim);
     for (int t = 0; t < n; t++) {
@@ -1198,10 +1219,18 @@ static void wemm_linear(wemm_model *m, int l, int n, int decode) {
             for (int i = 0; i < c->lin_k_dim; i++) q[i] *= qscale;
         }
     }
+    if (wemm_prof_on()) {
+        double elapsed = wemm_prof_ms() - t0;
+        p_delta_prep += elapsed; p_delta += elapsed;
+    }
+    t0 = wemm_prof_on() ? wemm_prof_ms() : 0.0;
     wemm_rec_arg ra = {m, L, l, n, c->lin_v_heads, c->lin_k_dim,
                        c->lin_v_dim, kd, vd, qkv};
     cwick_pool_for_items(c->lin_v_heads, &ra, wemm_rec_heads);
-    if (wemm_prof_on()) p_delta += wemm_prof_ms() - t0;
+    if (wemm_prof_on()) {
+        double elapsed = wemm_prof_ms() - t0;
+        p_delta_rec += elapsed; p_delta += elapsed;
+    }
     t0 = wemm_prof_on() ? wemm_prof_ms() : 0.0;
     cwick_gemm_bf16(m->down, n, vd, c->dim, m->lin_o, L->lin.o);
     if (wemm_prof_on()) p_gemm += wemm_prof_ms() - t0;
@@ -1896,7 +1925,8 @@ static int wemm_forward_chunk(wemm_model *m, const int32_t *ids, int n,
     int64_t *hp = cwick_xmalloc((size_t)n * sizeof(int64_t));
     int64_t *wp = cwick_xmalloc((size_t)n * sizeof(int64_t));
     wemm_rope_positions(m, pos, n, grid, tp, hp, wp);
-    p_gemm = p_delta = p_attn = p_moe = p_act = p_head = 0.0;
+    p_gemm = p_delta = p_delta_conv = p_delta_prep = p_delta_rec = 0.0;
+    p_attn = p_moe = p_act = p_head = 0.0;
     double all0 = wemm_prof_on() ? wemm_prof_ms() : 0.0;
     for (int t = 0; t < n; t++) {
         if (ids[t] < 0 || ids[t] >= c->vocab_size) {
@@ -1960,9 +1990,10 @@ static int wemm_forward_chunk(wemm_model *m, const int32_t *ids, int n,
         p_head = wemm_prof_ms() - t0;
         double total = wemm_prof_ms() - all0;
         CWICK_INFO("wemmprof", "chunk n=%d pos=%lld total %.0f ms — "
-                   "gemm %.0f, delta %.0f, attention %.0f, moe %.0f, "
-                   "head %.0f ms", n, (long long)pos, total, p_gemm, p_delta,
-                   p_attn, p_moe, p_head);
+                   "gemm %.0f, delta %.0f (conv %.0f prep %.0f rec %.0f), "
+                   "attention %.0f, moe %.0f, head %.0f ms", n,
+                   (long long)pos, total, p_gemm, p_delta, p_delta_conv,
+                   p_delta_prep, p_delta_rec, p_attn, p_moe, p_head);
     }
     free(tp); free(hp); free(wp);
     return 0;

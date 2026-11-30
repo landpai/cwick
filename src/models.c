@@ -220,15 +220,65 @@ static void basename_of(const char *path, char *out, size_t cap) {
     snprintf(out, cap, "%s", name);
 }
 
+static bool model_config_type_is(const char *dir, const char *want) {
+    char p[MAX_PATH];
+    if (snprintf(p, sizeof(p), "%s/config.json", dir) >= (int)sizeof(p)) return false;
+    char *text = read_small_file(p, 1u << 20);
+    if (!text) return false;
+    cwick_error err;
+    cwick_error_clear(&err);
+    json_value *j = cwick_json_parse(text, strlen(text), &err);
+    free(text);
+    const char *mt = j ? cwick_json_str(cwick_json_get(j, "model_type")) : NULL;
+    bool ok = mt && strcmp(mt, want) == 0;
+    cwick_json_free(j);
+    return ok;
+}
+
+/* Resolve the companion decoder without opening weights. This must agree with
+ * the facade's open_ex path: explicit environment, then the sibling VAE. */
+static bool yue2_vae_complete(const char *dir, char *out, size_t cap) {
+    const char *env = getenv("CWICK_YUE2_VAE");
+    char sibling[MAX_PATH];
+    if (!env || !*env) {
+        snprintf(sibling, sizeof(sibling), "%s", dir);
+        char *slash = strrchr(sibling, '/');
+        if (!slash || slash == sibling) return false;
+        *slash = '\0';
+        size_t n = strlen(sibling);
+        if (snprintf(sibling + n, sizeof(sibling) - n, "/YuE2-Vae") >=
+            (int)(sizeof(sibling) - n)) return false;
+        env = sibling;
+    }
+    char cfg[MAX_PATH], weights[MAX_PATH];
+    bool ok = snprintf(cfg, sizeof(cfg), "%s/config.json", env) < (int)sizeof(cfg) &&
+              snprintf(weights, sizeof(weights), "%s/model.safetensors", env) <
+                  (int)sizeof(weights) && file_readable(cfg) && file_readable(weights);
+    if (ok && out && cap) snprintf(out, cap, "%s", env);
+    return ok;
+}
+
 bool cwick_model_music_manifest(const char *dir) {
     if (!dir || !*dir) return false;
     char p[MAX_PATH];
-    return snprintf(p, sizeof(p), "%s/modular_model_index.json", dir) <
-               (int)sizeof(p) && file_readable(p);
+    if (snprintf(p, sizeof(p), "%s/modular_model_index.json", dir) <
+            (int)sizeof(p) && file_readable(p)) return true;
+    return model_config_type_is(dir, "yue2");
 }
 
 bool cwick_model_music_complete(const char *dir) {
     if (!cwick_model_music_manifest(dir)) return false;
+    if (model_config_type_is(dir, "yue2")) {
+        static const char *const files[] = {
+            "model.safetensors", "qwen.tiktoken", "yue2_generation_config.json"
+        };
+        for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+            char p[MAX_PATH];
+            if (snprintf(p, sizeof(p), "%s/%s", dir, files[i]) >= (int)sizeof(p) ||
+                !file_readable(p)) return false;
+        }
+        return yue2_vae_complete(dir, NULL, 0);
+    }
     static const char *const files[] = {
         "language_model/model.safetensors.index.json",
         "rvq_depth_decoder/diffusion_pytorch_model.safetensors",
@@ -252,6 +302,9 @@ bool cwick_model_dir_probe(const char *dir, char *id_out, size_t id_cap) {
     /* Music is advertised through its dedicated fixed id and --music option.
      * Scanning it as text would create a second, unsupported catalog row. */
     if (cwick_model_music_manifest(dir)) return false;
+    /* The companion decoder is not a standalone text checkpoint or switch
+     * target; it is resolved and reported with its YuE2 parent instead. */
+    if (model_config_type_is(dir, "yue2_vae")) return false;
 
     char cfg[MAX_PATH];
     if (snprintf(cfg, sizeof(cfg), "%s/config.json", dir) >= (int)sizeof(cfg))

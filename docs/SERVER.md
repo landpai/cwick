@@ -71,9 +71,11 @@ OpenAI API.
   `CWICK_H3V_REF_EDGE=N` encodes the image at its own short edge rather than the
   generated canvas. See `docs/DECISIONS.md` §94, §97, §101–§103.
 - `POST|GET /v1/generate` (and `/generate`), `GET /v1/generate/{id}`,
-  `GET /v1/generate/{id}/content`, `GET /v1/generate/record-generation?id=…`,
-  `POST /v1/generate/upload-cover` — MiniMax-Music3 generation and cover jobs;
-  requires `--music DIR` or `CWICK_MUSIC_MODEL`. See **Music3 generation** below.
+  `GET /v1/generate/{id}/content`, `GET /v1/generate/record-generation?id=…` —
+  MiniMax-Music3 generation/cover or YuE2-3B
+  instrumental/vocal jobs; requires one or two `--music DIR` targets (or
+  `CWICK_MUSIC_MODEL`). See **Music generation** below.
+- `POST /v1/generate/upload-cover` — MiniMax-Music3 cover alias only.
 - `GET /v1/realtime?model=Sophon-Realtime-32B-Tag` — WebSocket upgrade for
   full-duplex speech; requires `--rt DIR` and an active switch to that id.
   Audio goes in as base64 PCM16 `input_audio_buffer.append` events and comes
@@ -433,13 +435,17 @@ verified. `metadata` and `service_tier` are accepted and ignored, and
 did, for every endpoint). `anthropic-version` is read and ignored: there is one
 implementation and it is not versioned by the protocol.
 
-## Music3 generation
+## Music generation
 
-`POST /v1/generate` (also `/generate`) accepts a MiniMax-Music3 job and returns immediately.
-The model must be configured with `--music DIR` or `CWICK_MUSIC_MODEL`; the first valid
-request releases the previous resident pipeline and loads Music3. A second concurrent
+`POST /v1/generate` (also `/generate`) accepts MiniMax-Music3 or YuE2-3B jobs and returns immediately.
+Configure one or two targets with repeatable `--music DIR` (or `CWICK_MUSIC_MODEL`). The first valid
+request releases the previous resident pipeline and loads the selected backend. A second concurrent
 submission is refused rather than loading another model. The job id is available as both
 `data.taskId` and `data.id`; the same response also carries the local job fields.
+
+`GET /v1/config` reports `music_models[]` with `id`, `dir`, `vae_dir`, `backend`, `loaded` and
+`complete`, plus the active `music_model`. `POST /v1/models/switch` accepts either served id and
+validates the complete checkpoint before evicting the current pipeline.
 
 | field | behaviour / default |
 |---|---|
@@ -476,11 +482,45 @@ request fields, `stage_history`, `timing`, output metadata and `content_url`).
 it is not ready. stdout logs load, tokenize, reference encode, global LM, depth, condition,
 flow, vocoder and WAV phases.
 
+### YuE2-3B generation
+
+YuE2 uses `model:"YuE2-3B"`. Its companion FP32 decoder is resolved from
+`CWICK_YUE2_VAE` or the sibling `../YuE2-Vae`; both parent and decoder must be
+complete before switching. The common fields `style`/`prompt`, `lyrics`, `title`,
+`duration`/`seconds`, `steps`, `seed`, `instrumental` and `cfg_scale` are
+supported, with these backend-specific rules:
+
+| field | behaviour / default |
+|---|---|
+| `model` | `YuE2-3B` |
+| `style` / `prompt` | music tags or caption; at most 4000 bytes for `style`, 65536 for `prompt`; one is required |
+| `lyrics` | sung text; requests without sung text are treated as instrumental |
+| `instrumental` | boolean, default `false`; inferred as `true` when lyrics contain no sung text |
+| `duration` / `seconds` | integer 0–360; a positive value fixes the semantic frame budget and final crop. Zero leaves the native token budget |
+| `steps` | integer 1–100, default 32 midpoint ODE steps |
+| `seed` | integer 0–9007199254740991, default 0 |
+| `cfg_scale` | 0–20; zero/omission selects 1.01 for `cot:"off"`, otherwise 1.0 |
+| `cot` | `full` (default), `melody` or `off` |
+| `abc` | optional explicit ABC notation; otherwise the selected CoT mode plans it |
+| `abc_sampling` | optional object: `temperature` 0–5 (0.7), `top_p` 0–1 (0.9), `top_k` 0–10000 (30), `repetition_penalty` 0–5 (1.005), `penalty_window` 1–32768 (100), `min_tokens`/`max_tokens` 0–32768 (32/4096) |
+| `semantic_sampling` | same keys; defaults 1.0, 0.95, 100, 1.2, 50, 200/9000. A positive duration overrides its min/max token budget |
+
+Unknown sampling keys fail closed. Music3-only cover references, `ar_cfg`,
+`ar_top_k`, `audioWeight`, `temperature` and `top_k` are rejected for YuE2.
+The output is 48 kHz, 16-bit stereo WAV. Job details include `abc_ms`,
+`semantic_ms`, `nar_ms`, `vae_ms`, token/frame/sample counts and truncation/crop
+flags. stdout reports load, tokenize, ABC, semantic, NAR, VAE and WAV; metrics
+use `cwick:music_model_jobs_total{model="YuE2-3B",...}` and matching stage
+counters.
+
 ### App5 / music behavior
 
-The bundled App5 has separate **vocal** and **instrumental** modes. A topic can be expanded
-into a duration-aware English Structured Caption; vocal mode also writes and validates
-lyrics, while instrumental mode requires `Vocals: None` and submits section-only lyrics.
+The bundled App5 has separate **vocal** and **instrumental** modes and a music-model
+selector for MiniMax-Music3 / YuE2-3B. A topic can be expanded into a duration-aware
+English Structured Caption; vocal mode also writes and validates lyrics, while
+instrumental mode requires `Vocals: None` and submits section-only lyrics. YuE2 vocal
+jobs include explicit ABC with vocal notes from the start; instrumental jobs use
+`cot:"off"`.
 An uploaded source audio is analyzed by WeMM into a new caption (and original vocal lyrics
 when selected), preserving mood/timbre/rhythm rather than claiming to transcribe or separate
 the source. This analysis step does not submit a music job; the user confirms and starts
@@ -489,8 +529,9 @@ generation manually.
 After generation, App5 switches back to the text/multimodal model and automatically reviews
 the audio. System One receives the generated WAV in `audios` and returns three `noul`
 probabilities — clean, coherent and pleasant — whose mean is shown as a 0–100 score against
-a 90-point target. A separate WeMM chat request supplies issues, summary and an actionable
-suggestion. The artifact remains playable/downloadable if review fails. When source audio
+a 90-point target. Vocal jobs also require a vocal-presence probability of at least
+0.5, so a high aggregate score cannot accept an instrumental artifact. A separate WeMM
+chat request supplies issues, summary and an actionable suggestion. The artifact remains playable/downloadable if review fails. When source audio
 exists and the score is below target, the correction action rewrites the caption using the
 review suggestion; it does not automatically submit another generation.
 

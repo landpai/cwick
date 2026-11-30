@@ -8,15 +8,15 @@
 
 ## 1. 项目是什么
 
-CWICK 在 Apple Silicon Mac 上实现了 **十个 checkpoint**：六个文本/多模态模型
+CWICK 在 Apple Silicon Mac 上实现了 **十一个 checkpoint**：六个文本/多模态模型
 （GLM-5.3-flash、DeepSeek-V4.1-Flash-1017、MiniMax-M3.1-Flash、Qwen3.5-9B、
-Inkling-2-Mini、WeMM-Video-35BA3B）和四条生成/语音管线（MiniMax-H3-Image、
-MiniMax-H3、MiniMax-Music3、Sophon-Realtime-32B-Tag）。一个 C 二进制按发布原样读
+Inkling-2-Mini、WeMM-Video-35BA3B）和五条生成/语音管线（MiniMax-H3-Image、
+MiniMax-H3、MiniMax-Music3、YuE2-3B、Sophon-Realtime-32B-Tag）。一个 C 二进制按发布原样读
 checkpoint，不在运行时转换、不剪枝，内置 OpenAI 兼容服务端、单页控制台、模型库和五个
 H5 应用。
 大型文本模型的权重留在 SSD 上流式读，稠密及较小的多模态模型整份常驻。
 
-**十个 checkpoint 同一时刻只常驻一个模型。** 文本/多模态 checkpoint 整份运行：
+**十一个 checkpoint 同一时刻只常驻一个模型。** 文本/多模态 checkpoint 整份运行：
 不剪枝、不降 top-k、不降精度。常驻模型可通过 OpenAI 兼容 API 使用；启用 `--jev` 后还可
 调用 `POST /v1/systemone`，从一次 prefill 的分布里读出类型化决策，不做 decode。图像、
 视频、音乐和语音管线共用同一常驻槽位，加载前先释放前一个模型。
@@ -91,8 +91,9 @@ WeMM 数据汇总在第 3 节。
     和 System One。
   - 生成/语音：MiniMax-H3-Image（`h3*.c/.m`，`/v1/images/generations` 与
     `/v1/images/edits`）、MiniMax-H3（`h3v*.c/.m`，`/v1/videos`）、MiniMax-Music3
-    （`music.c`，`/v1/generate`）、Sophon-Realtime-32B-Tag（`rt_*.c`，`/v1/realtime`）。
-    它们与六个文本/多模态后端共用同一单常驻槽位。
+    （`music.c`，`/v1/generate`）、YuE2-3B（`yue2*.c/.m`，`/v1/generate`）、
+    Sophon-Realtime-32B-Tag（`rt_*.c`，`/v1/realtime`）。它们与六个文本/多模态后端
+    共用同一单常驻槽位。
   接一个新 checkpoint = 新加载器 + 所需反量化 + 新 prompt 或请求契约 + 新内核，
   **不是改一个 config**。
 - **质量铁律**：top-k 取 checkpoint 自己的 `num_experts_per_token`，专家不剪、
@@ -106,9 +107,9 @@ WeMM 数据汇总在第 3 节。
 
 ### ✅ 已落地
 
-- 十个 checkpoint 已端到端接通：六个文本/多模态后端（GLM、DeepSeek、MiniMax-M3.1、
+- 十一个 checkpoint 已端到端接通：六个文本/多模态后端（GLM、DeepSeek、MiniMax-M3.1、
   Qwen3.5-9B、Inkling-2-Mini、WeMM-Video-35BA3B）加 MiniMax-H3-Image、MiniMax-H3、
-  MiniMax-Music3、Sophon-Realtime-32B-Tag。都走 `/v1/models` 和同一套校验后切换路径，
+  MiniMax-Music3、YuE2-3B、Sophon-Realtime-32B-Tag。都走 `/v1/models` 和同一套校验后切换路径，
   同一时刻只常驻一个。DeepSeek 在已验证链路中逐位一致；GLM 走 `doctor` 结构校验
   （见 `docs/PRECISION*.md`）。
 - Inkling-2-Mini 走 Metal：完整循环模型与视觉塔常驻并 wired，Chat Completions、
@@ -129,13 +130,27 @@ WeMM 数据汇总在第 3 节。
 - 内置 Web 输入区支持多张本地图片、多个音频和视频，使用有容量上限的 IndexedDB
   保存 blob，并按顺序在 Chat Completions、Responses、Anthropic Messages 中回放。
   System One 接收有序媒体数组，也可提交带问题和选项的仅含图片选择题。
-- MiniMax-Music3 与 App5（`apps/music/`）支持纯音乐和带人声生成。源音频先由 WeMM
-  生成时长感知的 Structured Caption，随后单常驻槽位切到 Music3。两种模式均有已验收
-  的 10 s 产物；生成音频交给 WeMM System One 质量门禁（clean / coherent / pleasant，
-  目标 90 分）回评，建议只用于改写描述，不自动重生成。RVQ depth active-row QKV
-  workspace bug 已修复：残差流保留八 codebook stride，打包 QKV/MLP workspace 使用
-  `B*n`；旧布局会让前六个 residual codebook 读到零 V。一致性为 hidden 0.9999915 /
-  logits 0.9999950。
+- MiniMax-Music3、YuE2-3B 与 App5（`apps/music/`）支持纯音乐和带人声生成。源音频先由
+  WeMM 生成时长感知的 Structured Caption，随后单常驻槽位切到所选音乐模型。Music3 的
+  两种模式均有已验收的 10 s 产物；固定样本 YuE2 10 s 纯音乐为 100 分，带人声为 99 分
+  （人声存在概率 0.9994）。生成音频交给 WeMM System One 质量门禁（clean /
+  coherent / pleasant，目标 90 分）回评，建议只用于改写描述，不自动重生成。带人声任务
+  还必须通过可听人声存在性检查。RVQ depth active-row QKV workspace bug 已修复：残差流
+  保留八 codebook stride，打包 QKV/MLP workspace 使用 `B*n`；旧布局会让前六个 residual
+  codebook 读到零 V。一致性为 hidden 0.9999915 / logits 0.9999950。
+- YuE2-3B（`yue2*.c/.m`）保持 BF16 MoT 权重与 FP32 激活/VAE，AR 与双向 NAR 使用独立
+  cache，输出精确时长的 48 kHz stereo WAV。NAR 遵循发布协议 chunk 公式，使用连续
+  K/V 行与并行 softmax 的 FP32 Accelerate attention；固定 10 秒纯音乐复测耗时
+  57.56 秒、回评 100 分。干净低 crest 的 180 秒纯音乐耗时 24.57 分钟、削波样本
+  0、回评 100 分。干声 60 秒人声校准回评 100 分、人声存在概率 0.9999；ABC helper
+  从描述解析 BPM、调性与小节数。长人声请求使用单次语义生成与单次声学生成。
+  原生语义探针在 684 个 token（27.4 秒）自然结束；为凑满 180 秒强制继续生成会
+  产生后段静音与裂纹。改为让 melody 模式自动写谱后，单次语义生成可达 4374 个
+  token（175.0 秒）；长人声使用该路径，若模型提前结束则明确失败，不继续伪造 token。
+  最终单次 180 秒人声耗时 24.81 分钟、削顶 0，WeMM 100 分、人声存在概率 0.9999；
+  详细回评指出结尾硬切，尾奏时机仍在迭代。
+  配套 decoder 从 `CWICK_YUE2_VAE` 或 `../YuE2-Vae` 解析；
+  两个音乐目标都由 `/v1/config` 列出，并共用校验后单常驻切换闸门。
 - Realtime 语音（`--rt`，`Sophon-Realtime-32B-Tag`）：WebSocket `/v1/realtime`，
   音频前端 + 64 层 thinker + talker/flow/HiFT，流式 PCM16 回复并逐轮给耗时；
   Metal 实机端到端验证（53 个音频 delta / 10.44 s 非静音语音，热轮 prefill
@@ -274,7 +289,7 @@ src/
   moe.c            路由 + 专家 GEMV/GEMM
   sample.c         采样（t<=0 argmax；top_k → top_p → 抽样，HF 顺序）
   pfx.c            前缀缓存快照（磁盘 KV checkpoint）
-  models.c         十个 checkpoint 的模型发现 + 对外别名
+  models.c         十一个 checkpoint 的模型发现 + 对外别名
   tokenizer.c      BPE；log.c 日志；logcap.c 环形缓冲（/v1/logs）
   mem.c / pool.c   内存与 NEON 线程池；prof.c 分相计时（CWICK_PROFILE=1）
   metal*.c/.m      Metal 内核与零拷贝 arena
@@ -286,6 +301,7 @@ src/
   h3*.c/.m         MiniMax-H3-Image 管线
   h3v*.c/.m        MiniMax-H3 视频管线与 MP4 封装
   music.c/.h       MiniMax-Music3 global/depth LM、flow DiT 与 Flow-VAE
+  yue2*.c/.h/.m    YuE2-3B tokenizer/sampler、MoT AR/NAR、flow matching 与 Oobleck VAE
   rt_*.c/.h        Sophon 实时音频前端、thinker、talker、flow 与 HiFT
   jev.c            决策端点：按家族选 prompt 语法、字母读出、请求内共享前缀
   hub.c            模型库：可续传下载（libcurl）+ 目录检索

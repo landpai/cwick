@@ -11,16 +11,16 @@ Deep documentation lives in `docs/`, where every page has an English `X.md` and 
 
 ## 1. What this is
 
-CWICK implements **ten checkpoints** on Apple Silicon Macs: six text/multimodal models
+CWICK implements **eleven checkpoints** on Apple Silicon Macs: six text/multimodal models
 (GLM-5.3-flash, DeepSeek-V4.1-Flash-1017, MiniMax-M3.1-Flash, Qwen3.5-9B,
-Inkling-2-Mini and WeMM-Video-35BA3B) and four generation/speech pipelines
-(MiniMax-H3-Image, MiniMax-H3, MiniMax-Music3 and Sophon-Realtime-32B-Tag). One C
+Inkling-2-Mini and WeMM-Video-35BA3B) and five generation/speech pipelines
+(MiniMax-H3-Image, MiniMax-H3, MiniMax-Music3, YuE2-3B and Sophon-Realtime-32B-Tag). One C
 binary reads its checkpoints without runtime conversion or pruning, with an
 OpenAI-compatible server, a single-page console, a model library and five H5 apps.
 The large text models keep their weights on the SSD and stream them; the dense and
 smaller multimodal models are resident.
 
-**One model is resident at a time across all ten checkpoints.** Text/multimodal
+**One model is resident at a time across all eleven checkpoints.** Text/multimodal
 checkpoints run whole: no pruning, no reduced top-k and no lowered precision. The
 resident model is reachable through the OpenAI-compatible APIs and, with `--jev`,
 `POST /v1/systemone`, which reads a typed decision from one prefill's distribution
@@ -110,8 +110,9 @@ recorded in `docs/PERF.md`; the WeMM figures are summarized in §3.
     Responses, Anthropic Messages and System One.
   - Generation/speech: MiniMax-H3-Image (`h3*.c/.m`, `/v1/images/generations` and
     `/v1/images/edits`), MiniMax-H3 (`h3v*.c/.m`, `/v1/videos`), MiniMax-Music3
-    (`music.c`, `/v1/generate`) and Sophon-Realtime-32B-Tag (`rt_*.c`,
-    `/v1/realtime`). They occupy the same single resident slot as the six backends.
+    (`music.c`, `/v1/generate`), YuE2-3B (`yue2*.c/.m`, `/v1/generate`) and
+    Sophon-Realtime-32B-Tag (`rt_*.c`, `/v1/realtime`). They occupy the same single
+    resident slot as the six backends.
   Supporting a new checkpoint means a new loader + any required dequantisation + a
   new prompt or request contract + new kernels. **It is not a config change.**
 - **Quality rules are non-negotiable**: top-k comes from the checkpoint's own
@@ -128,9 +129,9 @@ recorded in `docs/PERF.md`; the WeMM figures are summarized in §3.
 
 ### ✅ Landed
 
-- Ten checkpoints are wired end to end: six text/multimodal backends (GLM, DeepSeek,
+- Eleven checkpoints are wired end to end: six text/multimodal backends (GLM, DeepSeek,
   MiniMax-M3.1, Qwen3.5-9B, Inkling-2-Mini and WeMM-Video-35BA3B) plus MiniMax-H3-Image,
-  MiniMax-H3, MiniMax-Music3 and Sophon-Realtime-32B-Tag. All use `/v1/models` and the
+  MiniMax-H3, MiniMax-Music3, YuE2-3B and Sophon-Realtime-32B-Tag. All use `/v1/models` and the
   same validated switch path; only one is resident at a time. DeepSeek is bit-exact
   across the verified chain; GLM gets a structural check from `doctor` (see
   `docs/PRECISION*.md`).
@@ -155,15 +156,33 @@ recorded in `docs/PERF.md`; the WeMM figures are summarized in §3.
   bounded blobs in IndexedDB, and replays them in order through Chat Completions,
   Responses and Anthropic Messages. System One accepts ordered media arrays and
   image-only choices with a question and option list.
-- MiniMax-Music3 and App5 (`apps/music/`) support instrumental and vocal generation.
-  Source audio is captioned by WeMM into duration-aware Structured Captions before the
-  single resident slot switches to Music3. Accepted 10 s artifacts exist for both modes;
-  generated audio is reviewed by a WeMM System One quality gate (clean / coherent /
-  pleasant, target 90), and review suggestions can rewrite the caption without an
-  automatic regeneration. The RVQ depth active-row QKV workspace bug is fixed: the
-  residual stream keeps its eight-codebook stride while packed QKV/MLP workspaces use
-  `B*n`; the old layout read zero V for the first six residual codebooks. Parity is
-  hidden 0.9999915 / logits 0.9999950.
+- MiniMax-Music3, YuE2-3B and App5 (`apps/music/`) support instrumental and vocal
+  generation. Source audio is captioned by WeMM into duration-aware Structured Captions
+  before the single resident slot switches to the selected music model. Accepted 10 s
+  Music3 artifacts exist for both modes; fixed-sample YuE2 10 s artifacts score 100
+  instrumental and 99 vocal (vocal presence 0.9994). Generated audio is reviewed by a WeMM
+  System One quality gate (clean / coherent / pleasant, target 90), and review suggestions can rewrite
+  the caption without an automatic regeneration. Vocal jobs also require audible-vocal
+  presence. The RVQ depth active-row QKV workspace bug is fixed: the residual stream keeps
+  its eight-codebook stride while packed QKV/MLP workspaces use `B*n`; the old layout read
+  zero V for the first six residual codebooks. Parity is hidden 0.9999915 / logits 0.9999950.
+- YuE2-3B (`yue2*.c/.m`) keeps BF16 MoT weights and FP32 activations/VAE, uses separate
+  AR and bidirectional NAR caches, and emits exact-duration 48 kHz stereo WAV. NAR
+  follows the release chunk formula and uses FP32 Accelerate attention with contiguous
+  K/V rows and parallel softmax; the fixed 10 s instrumental rerun took 57.56 s and
+  scored 100. The clean low-crest 180 s instrumental run took 24.57 min, produced
+  zero clipped samples and scored 100. The dry 60-second vocal calibration scored
+  100 with vocal presence 0.9999; its ABC helper derives BPM, key and bar count from
+  the caption. Long vocal requests use one semantic and one acoustic generation pass.
+  A native semantic probe ended at 684 tokens (27.4 s); forcing the remaining tokens
+  to reach 180 s produced the observed late silence/crackle. Letting melody-mode CoT
+  author its own score produced 4374 tokens (175.0 s) in one pass, so long vocals use
+  that path and fail closed if the model ends before the requested frame count. The
+  resulting single-pass 180 s vocal run took 24.81 min, had zero clipped samples and
+  scored WeMM 100 with vocal presence 0.9999; its detailed review found a final hard
+  cut, so outro timing remains under iteration.
+  Its companion decoder resolves from `CWICK_YUE2_VAE` or `../YuE2-Vae`; both music targets are listed by `/v1/config`
+  and share the validated single-resident switch gate.
 - Realtime speech (`--rt`, `Sophon-Realtime-32B-Tag`): WebSocket `/v1/realtime`,
   audio frontend + 64-layer thinker + talker/flow/HiFT, streaming PCM16 replies
   and per-turn timing, verified end to end on Metal (53 audio deltas / 10.44 s
@@ -333,7 +352,7 @@ src/
   moe.c            routing + expert GEMV/GEMM
   sample.c         sampling (t<=0 argmax; top_k → top_p → draw, HF order)
   pfx.c            prefix-cache snapshots (KV checkpoints on disk)
-  models.c         model discovery + served aliases for all ten checkpoints
+  models.c         model discovery + served aliases for all eleven checkpoints
   tokenizer.c      BPE; log.c logging; logcap.c the ring behind /v1/logs
   mem.c / pool.c   memory and the NEON thread pool; prof.c phase timing (CWICK_PROFILE=1)
   metal*.c/.m      Metal kernels and the zero-copy arena
@@ -345,6 +364,7 @@ src/
   h3*.c/.m         MiniMax-H3-Image pipeline
   h3v*.c/.m        MiniMax-H3 video pipeline and MP4 muxing
   music.c/.h       MiniMax-Music3 global/depth LM, flow DiT and Flow-VAE
+  yue2*.c/.h/.m    YuE2-3B tokenizer/sampler, MoT AR/NAR, flow matching and Oobleck VAE
   rt_*.c/.h        Sophon realtime audio frontend, thinker, talker, flow and HiFT
   jev.c            decision endpoint: per-family prompt grammar, letter readout,
                    in-request shared prefix

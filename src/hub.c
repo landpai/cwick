@@ -550,6 +550,23 @@ static void dir_stats(const char *dir, int64_t *bytes, int *files,
     closedir(d);
 }
 
+static bool model_config_type_is(const char *dir, const char *want) {
+    char path[HUB_PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s/config.json", dir) >= (int)sizeof(path))
+        return false;
+    char *text = NULL;
+    size_t n = 0;
+    if (cwick_read_file(path, &text, &n) != 0 || !text) return false;
+    cwick_error err;
+    cwick_error_clear(&err);
+    json_value *j = cwick_json_parse(text, n, &err);
+    free(text);
+    const char *mt = j ? cwick_json_str(cwick_json_get(j, "model_type")) : NULL;
+    bool ok = mt && strcmp(mt, want) == 0;
+    cwick_json_free(j);
+    return ok;
+}
+
 static void append_local_one(hbuf *out, const char *dir, const char *name,
                             const char *repo, bool *first) {
     int64_t bytes = 0, partial_bytes = 0;
@@ -562,7 +579,8 @@ static void append_local_one(hbuf *out, const char *dir, const char *name,
     bool image = !has_config && h3_pipeline_manifest(dir);
     bool video = !has_config && !image && h3v_pipeline_manifest(dir);
     bool music = !image && !video && cwick_model_music_manifest(dir);
-    bool complete = checkpoint_ready(dir, files, partials);
+    bool complete = music ? cwick_model_music_complete(dir)
+                          : checkpoint_ready(dir, files, partials);
     /* "Downloaded" and "loadable" are different facts: the library happily
      * fetches any repository, but only architectures with kernels can become
      * resident. Say so in the inventory instead of leaving the switch button
@@ -595,7 +613,24 @@ static void append_local_one(hbuf *out, const char *dir, const char *name,
         hb_json_str(out, H3V_SERVED_ID);
     } else if (music) {
         hb_puts(out, ",\"served_id\":");
-        hb_json_str(out, MUSIC_SERVED_ID);
+        hb_json_str(out, model_config_type_is(dir, "yue2") ? MUSIC_YUE2_ID : MUSIC_SERVED_ID);
+        if (model_config_type_is(dir, "yue2")) {
+            const char *vae = getenv("CWICK_YUE2_VAE");
+            char sibling[HUB_PATH_MAX];
+            if (!vae || !*vae) {
+                snprintf(sibling, sizeof(sibling), "%s", dir);
+                char *slash = strrchr(sibling, '/');
+                if (slash && slash != sibling) {
+                    *slash = '\0';
+                    size_t used = strlen(sibling);
+                    if (snprintf(sibling + used, sizeof(sibling) - used,
+                                 "/YuE2-Vae") < (int)(sizeof(sibling) - used))
+                        vae = sibling;
+                }
+            }
+            hb_puts(out, ",\"vae_dir\":");
+            hb_json_str(out, vae ? vae : "");
+        }
     }
     if (!supported) {
         hb_puts(out, ",\"unsupported_reason\":");
@@ -622,6 +657,7 @@ static bool pipeline_manifest(const char *dir) {
  * Anything else at the first level is an owner container, and its children
  * are the checkpoints. */
 static bool looks_like_checkpoint(const char *dir) {
+    if (model_config_type_is(dir, "yue2_vae")) return false;
     char p[HUB_PATH_MAX];
     snprintf(p, sizeof(p), "%s/config.json", dir);
     if (cwick_file_exists(p)) return true;

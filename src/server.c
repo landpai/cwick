@@ -183,6 +183,15 @@ typedef struct {
     char *lyrics;
     char *title;
     char *style;
+    char model[64];
+    char backend[16];
+    char cot[16];
+    char *abc;
+    char *abc_sampling_json;
+    char *semantic_sampling_json;
+    yue2_sampling abc_sampling;
+    yue2_sampling semantic_sampling;
+    int output_rate;
     music_task task;
     int seconds;
     uint64_t seed;
@@ -247,7 +256,9 @@ typedef struct {
      * atomically with lazy opening so no second POST can slip into the gap
      * between music_model_open() and worker startup. */
     music_model *music;
-    char music_dir[CWICK_MODEL_ROOT_MAX];
+    char music_dir[CWICK_MODEL_ROOT_MAX];       /* active target, if loaded */
+    char music_dirs[2][CWICK_MODEL_ROOT_MAX];  /* configured/discovered targets */
+    int music_dirs_n;
     music_book mbook;
     pthread_mutex_t music_start_lock;
     int music_busy;
@@ -6414,6 +6425,70 @@ static char *json_str_alloc(const char *s) {
     return cwick_json_stringify(s ? s : "");
 }
 
+/* Music target metadata is read without opening weights. Completeness and the
+ * resolved VAE are checked before any resident model is evicted. */
+static const char *srv_music_target_id(server_ctx *srv, int idx) {
+    if (idx < 0 || idx >= srv->music_dirs_n) return "";
+    char path[CWICK_MODEL_ROOT_MAX + 32];
+    snprintf(path, sizeof(path), "%s/config.json", srv->music_dirs[idx]);
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        char text[65537];
+        size_t n = fread(text, 1, sizeof(text) - 1, f);
+        fclose(f);
+        text[n] = '\0';
+        cwick_error e;
+        cwick_error_clear(&e);
+        json_value *j = cwick_json_parse(text, n, &e);
+        const char *mt = j ? cwick_json_str(cwick_json_get(j, "model_type")) : NULL;
+        bool yue2 = mt && strcmp(mt, "yue2") == 0;
+        cwick_json_free(j);
+        if (yue2) return MUSIC_YUE2_ID;
+    }
+    return MUSIC_SERVED_ID;
+}
+
+static const char *srv_music_vae_dir(server_ctx *srv, int idx) {
+    static __thread char path[CWICK_MODEL_ROOT_MAX];
+    if (idx < 0 || idx >= srv->music_dirs_n ||
+        strcmp(srv_music_target_id(srv, idx), MUSIC_YUE2_ID) != 0) return "";
+    const char *vae = getenv("CWICK_YUE2_VAE");
+    if (vae && *vae) return vae;
+    snprintf(path, sizeof(path), "%s", srv->music_dirs[idx]);
+    char *slash = strrchr(path, '/');
+    if (!slash || slash == path) return "";
+    *slash = '\0';
+    size_t used = strlen(path);
+    if (snprintf(path + used, sizeof(path) - used, "/YuE2-Vae") >=
+        (int)(sizeof(path) - used)) return "";
+    return path;
+}
+
+static int srv_music_target_find(server_ctx *srv, const char *id) {
+    for (int i = 0; i < srv->music_dirs_n; i++)
+        if (strcmp(srv_music_target_id(srv, i), id) == 0) return i;
+    return -1;
+}
+
+static int srv_music_target_add(server_ctx *srv, const char *dir) {
+    if (!dir || !*dir || srv->music_dirs_n >= 2) return -1;
+    for (int i = 0; i < srv->music_dirs_n; i++)
+        if (strcmp(srv->music_dirs[i], dir) == 0) return i;
+    int idx = srv->music_dirs_n;
+    int n = snprintf(srv->music_dirs[idx], sizeof(srv->music_dirs[idx]), "%s", dir);
+    if (n < 0 || (size_t)n >= sizeof(srv->music_dirs[idx])) {
+        srv->music_dirs[idx][0] = '\0';
+        return -1;
+    }
+    srv->music_dirs_n++;
+    return idx;
+}
+
+static const char *srv_music_backend_name(server_ctx *srv, int idx) {
+    return strcmp(srv_music_target_id(srv, idx), MUSIC_YUE2_ID) == 0
+               ? "yue2" : "music3";
+}
+
 static const char *status_text_for(int code) {
     switch (code) {
         case 200: return "OK";
@@ -6438,7 +6513,7 @@ static const cwick_model_entry *resident_entry(server_ctx *srv) {
                                    : (srv->rt ? srv->realtime_dir
                                       : (srv->h3 ? srv->image_dir
                                          : (srv->vid ? srv->video_dir
-                                            : (srv->music ? srv->music_dir : NULL))));
+                                            : (srv->music ? music_model_dir(srv->music) : NULL))));
     if (!root) return NULL;
     for (size_t i = 0; i < srv->catalog.n; i++) {
         if (strcmp(srv->catalog.v[i].root, root) == 0) return &srv->catalog.v[i];
@@ -6463,7 +6538,7 @@ static const char *resident_served_name(server_ctx *srv) {
     if (srv->rt) return rt_realtime_model(srv->rt);
     if (srv->h3) return H3_SERVED_ID;
     if (srv->vid) return H3V_SERVED_ID;
-    if (srv->music) return MUSIC_SERVED_ID;
+    if (srv->music) return music_model_id(srv->music);
     const cwick_model_spec *spec =
         srv->eng[0] ? cwick_engine_spec(srv->eng[0]) : NULL;
     return spec ? spec->model_type : "";
@@ -6489,7 +6564,7 @@ static void srv_publish_nontext_gauges(server_ctx *srv) {
         mi.model = H3V_SERVED_ID;
         mi.spine = "bf16";
     } else if (srv->music) {
-        mi.model = MUSIC_SERVED_ID;
+        mi.model = music_model_id(srv->music);
         mi.spine = "bf16";
         mi.max_context = MUSIC_MAX_PROMPT_TOKENS;
     } else {
@@ -6540,22 +6615,30 @@ static char *video_model_entry_json(server_ctx *srv) {
     return b.p;
 }
 
-/* MiniMax-Music3 is a modular pipeline with a fixed served id. It is emitted
- * separately from the text catalog, which deliberately skips its manifest. */
-static char *music_model_entry_json(server_ctx *srv) {
-    if (!srv->music_dir[0]) return NULL;
-    char *jid = json_str_alloc(MUSIC_SERVED_ID);
-    char *jroot = json_str_alloc(srv->music_dir);
+/* Music targets are emitted separately from the text catalog. There is only
+ * one music pointer, so exactly one entry can report loaded=true. */
+static char *music_model_entry_json(server_ctx *srv, int idx) {
+    if (idx < 0 || idx >= srv->music_dirs_n) return NULL;
+    const char *id = srv_music_target_id(srv, idx);
+    const char *vae = srv_music_vae_dir(srv, idx);
+    bool loaded = srv->music && strcmp(music_model_id(srv->music), id) == 0;
+    bool complete = cwick_model_music_complete(srv->music_dirs[idx]);
+    char *jid = json_str_alloc(id);
+    char *jroot = json_str_alloc(srv->music_dirs[idx]);
+    char *jvae = json_str_alloc(vae);
+    char *jbackend = json_str_alloc(srv_music_backend_name(srv, idx));
     srv_buf b = {0};
     if (jid && jroot)
         sbuf_putf(&b,
                   "{\"id\":%s,\"object\":\"model\",\"created\":%lld,"
                   "\"owned_by\":\"cwick\",\"cwick\":{\"root\":%s,"
-                  "\"loaded\":%s,\"supported\":true,\"kind\":\"music\"}}",
+                  "\"loaded\":%s,\"supported\":%s,\"complete\":%s,"
+                  "\"kind\":\"music\",\"backend\":%s,\"vae_dir\":%s}}",
                   jid, (long long)now_unix(), jroot,
-                  srv->music ? "true" : "false");
-    free(jid);
-    free(jroot);
+                  loaded ? "true" : "false", complete ? "true" : "false",
+                  complete ? "true" : "false", jbackend ? jbackend : "\"music3\"",
+                  jvae ? jvae : "\"\"");
+    free(jid); free(jroot); free(jvae); free(jbackend);
     return b.p;
 }
 
@@ -6604,8 +6687,9 @@ static char *models_json(server_ctx *srv) {
         free(vid);
         any = true;
     }
-    char *music = music_model_entry_json(srv);
-    if (music) {
+    for (int i = 0; i < srv->music_dirs_n; i++) {
+        char *music = music_model_entry_json(srv, i);
+        if (!music) continue;
         if (any) sbuf_puts(&b, ",");
         sbuf_puts(&b, music);
         free(music);
@@ -6634,8 +6718,9 @@ static char *model_json_one(server_ctx *srv, const char *id) {
         pthread_mutex_unlock(&srv->gen_lock);
         return vid;
     }
-    if (strcmp(id, MUSIC_SERVED_ID) == 0 && srv->music_dir[0]) {
-        char *music = music_model_entry_json(srv);
+    int music_idx = srv_music_target_find(srv, id);
+    if (music_idx >= 0) {
+        char *music = music_model_entry_json(srv, music_idx);
         pthread_mutex_unlock(&srv->gen_lock);
         return music;
     }
@@ -6692,7 +6777,7 @@ static char *config_json(server_ctx *srv) {
                               : (srv->rt ? srv->realtime_dir
                                  : (srv->h3 ? srv->image_dir
                                     : (srv->vid ? srv->video_dir
-                                       : (srv->music ? srv->music_dir : "")))));
+                                       : (srv->music ? music_model_dir(srv->music) : "")))));
     char *jid = json_str_alloc(id);
     char *jroot = json_str_alloc(root);
     char *jhost = json_str_alloc(srv->host);
@@ -6700,7 +6785,31 @@ static char *config_json(server_ctx *srv) {
     char *jcat = json_str_alloc(srv->hub ? cwick_hub_endpoint(srv->hub) : "");
     char *jimg = json_str_alloc(srv->image_dir);
     char *jvid = json_str_alloc(srv->video_dir);
-    char *jmusic = json_str_alloc(srv->music_dir);
+    srv_buf music_models = {0};
+    sbuf_puts(&music_models, "[");
+    for (int i = 0; i < srv->music_dirs_n; i++) {
+        const char *mid = srv_music_target_id(srv, i);
+        const char *mvae = srv_music_vae_dir(srv, i);
+        bool mloaded = srv->music && strcmp(music_model_id(srv->music), mid) == 0;
+        char *jmid = json_str_alloc(mid);
+        char *jmdir = json_str_alloc(srv->music_dirs[i]);
+        char *jmvae = json_str_alloc(mvae);
+        char *jmbackend = json_str_alloc(srv_music_backend_name(srv, i));
+        sbuf_putf(&music_models,
+                  "%s{\"id\":%s,\"dir\":%s,\"vae_dir\":%s,\"backend\":%s,"
+                  "\"loaded\":%s,\"complete\":%s}",
+                  i ? "," : "", jmid ? jmid : "\"\"", jmdir ? jmdir : "\"\"",
+                  jmvae ? jmvae : "\"\"", jmbackend ? jmbackend : "\"music3\"",
+                  mloaded ? "true" : "false",
+                  cwick_model_music_complete(srv->music_dirs[i]) ? "true" : "false");
+        free(jmid); free(jmdir); free(jmvae); free(jmbackend);
+    }
+    sbuf_puts(&music_models, "]");
+    int active_music = srv->music ? srv_music_target_find(srv, music_model_id(srv->music)) : -1;
+    if (active_music < 0 && srv->music_dirs_n > 0) active_music = 0;
+    char *jmusic = json_str_alloc(active_music >= 0 ? srv->music_dirs[active_music] : "");
+    char *jmusic_id = json_str_alloc(active_music >= 0 ? srv_music_target_id(srv, active_music) : "");
+    char *jmusic_vae = json_str_alloc(active_music >= 0 ? srv_music_vae_dir(srv, active_music) : "");
     srv_buf b = {0};
     sbuf_putf(&b,
               "{\"model\":%s,\"model_root\":%s,\"host\":%s,\"port\":%d,"
@@ -6711,7 +6820,8 @@ static char *config_json(server_ctx *srv) {
               "\"prefix_cache\":{\"enabled\":%s,\"block_tokens\":%lld},"
               "\"image_model\":{\"dir\":%s,\"loaded\":%s},"
               "\"video_model\":{\"dir\":%s,\"loaded\":%s},"
-              "\"music_model\":{\"dir\":%s,\"loaded\":%s},"
+              "\"music_models\":%s,"
+              "\"music_model\":{\"id\":%s,\"dir\":%s,\"vae_dir\":%s,\"loaded\":%s},"
               "\"log_capture\":%s,\"log_retained\":%zu,"
               "\"model_library\":%s,\"model_catalog\":%s,"
               "\"models_dirs\":[",
@@ -6725,11 +6835,13 @@ static char *config_json(server_ctx *srv) {
               srv->pfx ? "true" : "false", (long long)srv->pfx_block,
               jimg ? jimg : "\"\"", srv->h3 ? "true" : "false",
               jvid ? jvid : "\"\"", srv->vid ? "true" : "false",
-              jmusic ? jmusic : "\"\"", srv->music ? "true" : "false",
+              music_models.p ? music_models.p : "[]",
+              jmusic_id ? jmusic_id : "\"\"", jmusic ? jmusic : "\"\"",
+              jmusic_vae ? jmusic_vae : "\"\"", srv->music ? "true" : "false",
               cwick_logcap_active() ? "true" : "false", cwick_logcap_lines(),
               jlib ? jlib : "\"\"", jcat ? jcat : "\"\"");
     free(jid); free(jroot); free(jhost); free(jlib); free(jcat); free(jimg);
-    free(jvid); free(jmusic);
+    free(jvid); free(jmusic); free(jmusic_id); free(jmusic_vae); free(music_models.p);
     for (int i = 0; i < srv->models_dirs_n; i++) {
         char *jd = json_str_alloc(srv->models_dirs[i]);
         sbuf_putf(&b, "%s%s", i ? "," : "", jd ? jd : "\"\"");
@@ -6780,7 +6892,7 @@ static bool path_is_resident(server_ctx *srv, const char *root) {
     pthread_mutex_lock(&srv->gen_lock);
     const cwick_model_entry *cur = resident_entry(srv);
     bool same = cur && strcmp(cur->root, root) == 0;
-    if (srv->music && strcmp(srv->music_dir, root) == 0) same = true;
+    if (srv->music && strcmp(music_model_dir(srv->music), root) == 0) same = true;
     if (srv->h3 && strcmp(srv->image_dir, root) == 0) same = true;
     if (srv->vid && strcmp(srv->video_dir, root) == 0) same = true;
     pthread_mutex_unlock(&srv->gen_lock);
@@ -7005,8 +7117,21 @@ static void srv_release_video_model(server_ctx *srv) {
  * model when this close runs. */
 static void srv_release_music_model(server_ctx *srv) {
     if (!srv->music) return;
+    char old[64];
+    snprintf(old, sizeof(old), "%s", music_model_id(srv->music));
+    /* YuE2 may adopt mapped Metal buffers. Views must die before the facade
+     * unmaps its weights; arenas and allocator pages must be returned before a
+     * music->music replacement computes its residency budget. */
+    cwick_metal_views_release();
     music_model_close(srv->music);
     srv->music = NULL;
+    srv->music_dir[0] = '\0';
+    cwick_metal_arena_release();
+#if defined(__APPLE__)
+    malloc_zone_pressure_relief(NULL, 0);
+#endif
+    CWICK_INFO("model", "released music model %s: RSS %.2f GiB", old,
+               cwick_gib(cwick_process_rss_bytes()));
     cwick_metrics_set_model_loaded(false);
 }
 
@@ -7121,7 +7246,7 @@ static int srv_switch_model(server_ctx *srv, const cwick_model_entry *target,
     }
     if (srv->music) {
         CWICK_INFO("model", "releasing music model %s before loading %s",
-                   MUSIC_SERVED_ID, served_name(target));
+                   resident_served_name(srv), served_name(target));
         srv_release_music_model(srv);
     }
 
@@ -7364,7 +7489,7 @@ static int srv_switch_image(server_ctx *srv, char *msg, size_t msgcap,
     const char *old = srv->eng[0] ? cwick_engine_model_root(srv->eng[0])
                                   : (srv->rt ? rt_realtime_model(srv->rt)
                                      : (srv->vid ? H3V_SERVED_ID
-                                        : (srv->music ? MUSIC_SERVED_ID : "(none)")));
+                                        : (srv->music ? music_model_id(srv->music) : "(none)")));
     CWICK_INFO("model", "switching to image model %s (%s) — releasing %s first "
                         "(one model at a time)", H3_SERVED_ID, srv->image_dir, old);
     srv_release_text_model(srv);
@@ -7383,7 +7508,7 @@ static int srv_switch_image(server_ctx *srv, char *msg, size_t msgcap,
     }
     if (srv->music) {
         CWICK_INFO("model", "releasing music model %s before loading %s",
-                   MUSIC_SERVED_ID, H3_SERVED_ID);
+                   resident_served_name(srv), H3_SERVED_ID);
         srv_release_music_model(srv);
     }
 
@@ -7453,7 +7578,7 @@ static int srv_switch_realtime(server_ctx *srv, const char *dir, char *msg,
     const char *old = srv->eng[0] ? cwick_engine_model_root(srv->eng[0])
                                   : (srv->h3 ? H3_SERVED_ID
                                      : (srv->vid ? H3V_SERVED_ID
-                                        : (srv->music ? MUSIC_SERVED_ID : "(none)")));
+                                        : (srv->music ? music_model_id(srv->music) : "(none)")));
     CWICK_INFO("model", "switching to realtime model %s — releasing %s first "
                         "(one model at a time)", dir, old);
     srv_release_text_model(srv);
@@ -7472,7 +7597,7 @@ static int srv_switch_realtime(server_ctx *srv, const char *dir, char *msg,
     }
     if (srv->music) {
         CWICK_INFO("model", "releasing music model %s before loading the "
-                            "realtime model", MUSIC_SERVED_ID);
+                            "realtime model", music_model_id(srv->music));
         srv_release_music_model(srv);
     }
 
@@ -7566,7 +7691,7 @@ static int srv_switch_video(server_ctx *srv, char *msg, size_t msgcap,
     const char *old = srv->eng[0] ? cwick_engine_model_root(srv->eng[0])
                                   : (srv->rt ? rt_realtime_model(srv->rt)
                                      : (srv->h3 ? H3_SERVED_ID
-                                        : (srv->music ? MUSIC_SERVED_ID : "(none)")));
+                                        : (srv->music ? music_model_id(srv->music) : "(none)")));
     CWICK_INFO("model", "switching to video model %s (%s) — releasing %s first "
                         "(one model at a time)", H3V_SERVED_ID, srv->video_dir,
                old);
@@ -7583,7 +7708,7 @@ static int srv_switch_video(server_ctx *srv, char *msg, size_t msgcap,
     }
     if (srv->music) {
         CWICK_INFO("model", "releasing music model %s before loading %s",
-                   MUSIC_SERVED_ID, H3V_SERVED_ID);
+                   resident_served_name(srv), H3V_SERVED_ID);
         srv_release_music_model(srv);
     }
 
@@ -7614,48 +7739,53 @@ static int srv_switch_video(server_ctx *srv, char *msg, size_t msgcap,
     return 200;
 }
 
-/* Resolve the fixed served id to a complete checkpoint in the local hub. The
- * caller holds gen_lock so concurrent switches cannot race while filling the
- * configured-directory slot. */
-static int srv_discover_music_dir(server_ctx *srv, char *msg, size_t msgcap) {
-    if (srv->music_dir[0]) return 200;
-    if (!srv->hub) {
-        snprintf(msg, msgcap, "no music directory configured: pass --music DIR "
-                              "or set CWICK_MUSIC_MODEL");
+/* Fill the two target slots from the local library when --music omitted them.
+ * Each backend keeps its own fixed served id; neither is ever a text entry. */
+static int srv_discover_music_dir(server_ctx *srv, const char *id,
+                                 char *msg, size_t msgcap) {
+    int idx = srv_music_target_find(srv, id);
+    if (idx >= 0) return 200;
+    if (srv->music_dirs_n >= 2 || !srv->hub) {
+        snprintf(msg, msgcap, "no %s directory configured: pass --music DIR or "
+                              "download it into the model library", id);
         return 400;
     }
-    char *found = cwick_hub_local_path(srv->hub, MUSIC_SERVED_ID);
+    char *found = cwick_hub_local_path(srv->hub, id);
     if (!found) {
-        snprintf(msg, msgcap, "no music directory configured: pass --music DIR, "
-                              "set CWICK_MUSIC_MODEL, or download "
-                              MUSIC_SERVED_ID " into the model library");
+        snprintf(msg, msgcap, "no %s directory configured: pass --music DIR or "
+                              "download it into the model library", id);
         return 400;
     }
-    int n = snprintf(srv->music_dir, sizeof(srv->music_dir), "%s", found);
+    idx = srv_music_target_add(srv, found);
     free(found);
-    if (n < 0 || (size_t)n >= sizeof(srv->music_dir)) {
-        srv->music_dir[0] = '\0';
-        snprintf(msg, msgcap, "music model directory is too long");
+    if (idx < 0) {
+        snprintf(msg, msgcap, "music model directory is too long or targets are full");
         return 400;
     }
-    CWICK_INFO("model", "discovered music model at %s", srv->music_dir);
+    CWICK_INFO("model", "discovered music model %s at %s", id, srv->music_dirs[idx]);
     return 200;
 }
 
-/* Open MiniMax-Music3 into the one-model slot. `reserve` is used by the async
- * POST: it increments music_busy before clearing `swapping`, closing the race
- * where a second request could switch the freshly opened model away before the
- * first worker had started. */
-static int srv_switch_music(server_ctx *srv, char *msg, size_t msgcap,
+/* Open one configured music backend into the single resident slot. `reserve`
+ * atomically reserves music_busy before an async worker starts. A music->music
+ * swap releases the old facade, Metal views, arenas and allocator pages first. */
+static int srv_switch_music(server_ctx *srv, const char *id, char *msg, size_t msgcap,
                             bool *already, bool reserve) {
     if (already) *already = false;
+    if (strcmp(id, MUSIC_SERVED_ID) != 0 && strcmp(id, MUSIC_YUE2_ID) != 0) {
+        snprintf(msg, msgcap, "unsupported music model '%s'", id);
+        return 400;
+    }
     pthread_mutex_lock(&srv->gen_lock);
-    int discovered = srv_discover_music_dir(srv, msg, msgcap);
+    int discovered = srv_discover_music_dir(srv, id, msg, msgcap);
     if (discovered != 200) {
         pthread_mutex_unlock(&srv->gen_lock);
         return discovered;
     }
-    if (srv->music) {
+    int idx = srv_music_target_find(srv, id);
+    const char *dir = srv->music_dirs[idx];
+    const char *vae = srv_music_vae_dir(srv, idx);
+    if (srv->music && strcmp(music_model_id(srv->music), id) == 0) {
         if (reserve) {
             if (srv->music_busy > 0) {
                 pthread_mutex_unlock(&srv->gen_lock);
@@ -7671,15 +7801,14 @@ static int srv_switch_music(server_ctx *srv, char *msg, size_t msgcap,
         }
         if (already) *already = true;
         pthread_mutex_unlock(&srv->gen_lock);
-        snprintf(msg, msgcap, "music model already loaded from %s", srv->music_dir);
+        snprintf(msg, msgcap, "music model %s already loaded from %s", id, dir);
         return 200;
     }
-    if (!cwick_model_music_complete(srv->music_dir)) {
+    /* Read-only backend completeness, including the companion VAE, happens
+     * before eviction so a broken target cannot take down the resident model. */
+    if (!cwick_model_music_complete(dir)) {
         pthread_mutex_unlock(&srv->gen_lock);
-        snprintf(msg, msgcap, "music checkpoint is incomplete: expected "
-                              "modular_model_index.json and language_model/, "
-                              "transformer/, vocoder/, tokenizer/ under %s",
-                 srv->music_dir);
+        snprintf(msg, msgcap, "music checkpoint %s is incomplete: %s", id, dir);
         return 400;
     }
     char why[256];
@@ -7690,7 +7819,7 @@ static int srv_switch_music(server_ctx *srv, char *msg, size_t msgcap,
     }
     if (!swap_gate_open(srv, why, sizeof(why))) {
         pthread_mutex_unlock(&srv->gen_lock);
-        snprintf(msg, msgcap, "cannot switch to the music model now: %s", why);
+        snprintf(msg, msgcap, "cannot switch to %s now: %s", id, why);
         return 409;
     }
     if (srv->stop_owner && *srv->stop_owner) {
@@ -7702,41 +7831,24 @@ static int srv_switch_music(server_ctx *srv, char *msg, size_t msgcap,
     if (reserve) srv->music_busy++;
     pthread_mutex_unlock(&srv->gen_lock);
 
-    const char *old = srv->eng[0] ? cwick_engine_model_root(srv->eng[0])
-                                  : (srv->rt ? rt_realtime_model(srv->rt)
-                                     : (srv->h3 ? H3_SERVED_ID
-                                        : (srv->vid ? H3V_SERVED_ID
-                                           : "(none)")));
+    const char *old = resident_served_name(srv);
     CWICK_INFO("model", "switching to music model %s (%s) — releasing %s first "
-                        "(one model at a time)", MUSIC_SERVED_ID,
-               srv->music_dir, old);
+                        "(one model at a time)", id, dir, old);
     srv_release_text_model(srv);
-    if (srv->h3) {
-        CWICK_INFO("model", "releasing image model %s before loading %s",
-                   H3_SERVED_ID, MUSIC_SERVED_ID);
-        srv_release_image_model(srv);
-    }
-    if (srv->vid) {
-        CWICK_INFO("model", "releasing video model %s before loading %s",
-                   H3V_SERVED_ID, MUSIC_SERVED_ID);
-        srv_release_video_model(srv);
-    }
-    if (srv->rt) {
-        CWICK_INFO("model", "releasing realtime model %s before loading %s",
-                   rt_realtime_model(srv->rt), MUSIC_SERVED_ID);
-        srv_release_realtime_model(srv);
-    }
+    if (srv->h3) srv_release_image_model(srv);
+    if (srv->vid) srv_release_video_model(srv);
+    if (srv->rt) srv_release_realtime_model(srv);
+    if (srv->music) srv_release_music_model(srv);
 
     cwick_error me;
     cwick_error_clear(&me);
-    music_model *m = music_model_open(srv->music_dir, &me);
+    music_model *m = music_model_open_ex(dir, vae && *vae ? vae : NULL, &me);
     pthread_mutex_lock(&srv->gen_lock);
     if (!m || !music_model_ready(m)) {
         if (m) music_model_close(m);
         if (reserve && srv->music_busy > 0) srv->music_busy--;
-        snprintf(msg, msgcap, "cannot load music model from %s: %s",
-                 srv->music_dir, me.message[0] ? cwick_error_message(&me)
-                                               : "model is not ready");
+        snprintf(msg, msgcap, "cannot load music model %s from %s: %s", id, dir,
+                 me.message[0] ? cwick_error_message(&me) : "model is not ready");
         CWICK_INFO("model", "%s", msg);
         srv->swapping = false;
         pthread_cond_broadcast(&srv->gen_cv);
@@ -7744,15 +7856,15 @@ static int srv_switch_music(server_ctx *srv, char *msg, size_t msgcap,
         return 500;
     }
     srv->music = m;
+    snprintf(srv->music_dir, sizeof(srv->music_dir), "%s", dir);
     srv->swapping = false;
     pthread_cond_broadcast(&srv->gen_cv);
     pthread_mutex_unlock(&srv->gen_lock);
     srv_publish_nontext_gauges(srv);
-    snprintf(msg, msgcap, "music model loaded from %s (%s) — /v1/generate is "
-                          "ready; text/image/video/realtime endpoints need a "
-                          "switch back", srv->music_dir, MUSIC_SERVED_ID);
-    CWICK_INFO("model", "switched to music model %s (%s)", MUSIC_SERVED_ID,
-               srv->music_dir);
+    snprintf(msg, msgcap, "music model %s loaded from %s%s%s — /v1/generate is "
+                          "ready; other endpoints need a switch back", id, dir,
+               vae && *vae ? "; VAE " : "", vae && *vae ? vae : "");
+    CWICK_INFO("model", "switched to music model %s (%s)", id, dir);
     return 200;
 }
 
@@ -9699,6 +9811,65 @@ static bool music_alias_number(json_value *root, const char *const *names,
     return true;
 }
 
+static bool music_sampling_parse(json_value *obj, yue2_sampling *cfg,
+                                 const char *name, char *err, size_t errcap) {
+    if (!obj || obj->kind != JSON_OBJECT) {
+        snprintf(err, errcap, "%s must be an object", name);
+        return false;
+    }
+    static const char *const keys[] = {
+        "temperature", "top_p", "top_k", "repetition_penalty",
+        "penalty_window", "min_tokens", "max_tokens"
+    };
+    for (size_t i = 0; i < obj->count; i++) {
+        bool known = false;
+        for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++)
+            if (strcmp(obj->members[i].key, keys[k]) == 0) known = true;
+        if (!known) {
+            snprintf(err, errcap, "%s.%s is not supported", name, obj->members[i].key);
+            return false;
+        }
+    }
+    struct { const char *key; float *dst; double lo, hi; } nums[] = {
+        {"temperature", &cfg->temperature, 0, 5},
+        {"top_p", &cfg->top_p, 0, 1},
+        {"repetition_penalty", &cfg->repetition_penalty, 0, 5}
+    };
+    for (size_t i = 0; i < sizeof(nums) / sizeof(nums[0]); i++) {
+        json_value *v = cwick_json_get(obj, nums[i].key);
+        if (!v || v->kind == JSON_NULL) continue;
+        if (v->kind != JSON_NUMBER || !isfinite(v->number) ||
+            v->number < nums[i].lo || v->number > nums[i].hi) {
+            snprintf(err, errcap, "%s.%s must be between %.6g and %.6g",
+                     name, nums[i].key, nums[i].lo, nums[i].hi);
+            return false;
+        }
+        *nums[i].dst = (float)v->number;
+    }
+    struct { const char *key; int *dst; int lo, hi; } ints[] = {
+        {"top_k", &cfg->top_k, 0, 10000},
+        {"penalty_window", &cfg->penalty_window, 1, 32768},
+        {"min_tokens", &cfg->min_tokens, 0, 32768},
+        {"max_tokens", &cfg->max_tokens, 0, 32768}
+    };
+    for (size_t i = 0; i < sizeof(ints) / sizeof(ints[0]); i++) {
+        json_value *v = cwick_json_get(obj, ints[i].key);
+        if (!v || v->kind == JSON_NULL) continue;
+        if (v->kind != JSON_NUMBER || !isfinite(v->number) || floor(v->number) != v->number ||
+            v->number < ints[i].lo || v->number > ints[i].hi) {
+            snprintf(err, errcap, "%s.%s must be an integer between %d and %d",
+                     name, ints[i].key, ints[i].lo, ints[i].hi);
+            return false;
+        }
+        *ints[i].dst = (int)v->number;
+    }
+    if (cfg->max_tokens > 0 && cfg->min_tokens > cfg->max_tokens) {
+        snprintf(err, errcap, "%s.min_tokens cannot exceed max_tokens", name);
+        return false;
+    }
+    return true;
+}
+
 static bool music_data_url_base64(const char *s, char *mime, size_t mimecap) {
     const char *comma = strchr(s, ',');
     if (!comma || comma == s + 5) return false;
@@ -9825,6 +9996,10 @@ static double music_phase_progress(const char *phase, double frac) {
     else if (strcmp(phase, MUSIC_PHASE_FLOW) == 0) { base = 0.55; span = 0.35; }
     else if (strcmp(phase, MUSIC_PHASE_VOCODER) == 0) { base = 0.90; span = 0.07; }
     else if (strcmp(phase, MUSIC_PHASE_WAV) == 0) { base = 0.97; span = 0.03; }
+    else if (strcmp(phase, MUSIC_PHASE_ABC) == 0) { base = 0.05; span = 0.20; }
+    else if (strcmp(phase, MUSIC_PHASE_SEMANTIC) == 0) { base = 0.25; span = 0.25; }
+    else if (strcmp(phase, MUSIC_PHASE_NAR) == 0) { base = 0.50; span = 0.25; }
+    else if (strcmp(phase, MUSIC_PHASE_VAE) == 0) { base = 0.75; span = 0.22; }
     if (!isfinite(frac)) frac = 0;
     if (frac < 0) frac = 0;
     if (frac > 1) frac = 1;
@@ -9883,7 +10058,8 @@ static void music_progress(void *p, const char *phase, int64_t done, int64_t tot
         }
         snprintf(j->phase, sizeof(j->phase), "%s", phase);
         j->progress = progress;
-        if (strcmp(phase, MUSIC_PHASE_FLOW) == 0) {
+        if (strcmp(phase, MUSIC_PHASE_FLOW) == 0 ||
+            strcmp(phase, MUSIC_PHASE_NAR) == 0) {
             j->steps_done = done;
             j->steps_total = total;
         }
@@ -9909,12 +10085,18 @@ static void music_job_free_contents(music_job *j) {
     free(j->lyrics);
     free(j->title);
     free(j->style);
+    free(j->abc);
+    free(j->abc_sampling_json);
+    free(j->semantic_sampling_json);
     free(j->reference_audio);
     if (j->wav) music_wav_free(j->wav);
     j->prompt = NULL;
     j->lyrics = NULL;
     j->title = NULL;
     j->style = NULL;
+    j->abc = NULL;
+    j->abc_sampling_json = NULL;
+    j->semantic_sampling_json = NULL;
     j->reference_audio = NULL;
     j->wav = NULL;
 }
@@ -9939,6 +10121,16 @@ static void *music_worker(void *arg) {
     req.top_k = c->srv->mbook.jobs[c->idx].top_k;
     req.ar_top_k = c->srv->mbook.jobs[c->idx].ar_top_k;
     req.audio_weight = c->srv->mbook.jobs[c->idx].audio_weight;
+    req.style = c->srv->mbook.jobs[c->idx].style &&
+                c->srv->mbook.jobs[c->idx].style[0]
+                    ? c->srv->mbook.jobs[c->idx].style : NULL;
+    req.abc = c->srv->mbook.jobs[c->idx].abc;
+    req.cot = strcmp(c->srv->mbook.jobs[c->idx].cot, "off") == 0 ? YUE2_COT_OFF
+             : strcmp(c->srv->mbook.jobs[c->idx].cot, "melody") == 0 ? YUE2_COT_MELODY
+             : YUE2_COT_FULL;
+    req.abc_sampling = c->srv->mbook.jobs[c->idx].abc_sampling;
+    req.semantic_sampling = c->srv->mbook.jobs[c->idx].semantic_sampling;
+    req.instrumental = c->srv->mbook.jobs[c->idx].instrumental;
     req.progress = music_progress;
     req.progress_ctx = c;
     req.cancel = &c->srv->mbook.jobs[c->idx].cancel;
@@ -9947,6 +10139,9 @@ static void *music_worker(void *arg) {
     size_t wav_len = 0;
     music_timing tim;
     memset(&tim, 0, sizeof(tim));
+    tim.backend = strcmp(c->srv->mbook.jobs[c->idx].backend, "yue2") == 0
+                      ? MUSIC_BACKEND_YUE2 : MUSIC_BACKEND_MINIMAX;
+    tim.output_rate = c->srv->mbook.jobs[c->idx].output_rate;
     cwick_error ge;
     cwick_error_clear(&ge);
     bool ok = music_generate(srv->music, &req, &wav, &wav_len, &tim, &ge);
@@ -9960,6 +10155,7 @@ static void *music_worker(void *arg) {
     music_job *j = &srv->mbook.jobs[c->idx];
     if (j->used) {
         j->tim = tim;
+        if (tim.output_rate > 0) j->output_rate = (int)tim.output_rate;
         j->has_tim = true;
         j->completed = (int64_t)time(NULL);
         if (c->stage_idx >= 0) {
@@ -9986,8 +10182,10 @@ static void *music_worker(void *arg) {
                      cancelled ? "music generation cancelled" :
                      (ge.message[0] ? ge.message : "music generation failed"));
         }
-        double output_seconds = MUSIC_SAMPLE_RATE
-                              ? (double)tim.audio_samples / MUSIC_SAMPLE_RATE : 0.0;
+        int output_rate = tim.output_rate > 0 ? (int)tim.output_rate
+                         : (strcmp(j->backend, "yue2") == 0 ? 48000 : MUSIC_SAMPLE_RATE);
+        int64_t output_samples = tim.output_samples > 0 ? tim.output_samples : tim.audio_samples;
+        double output_seconds = output_rate ? (double)output_samples / output_rate : 0.0;
         double duration_ratio = j->seconds > 0 ? output_seconds / j->seconds : 0.0;
         CWICK_INFO("music", "%s job %s %s: %.1f ms, %zu bytes, %.3f s, "
                            "requested=%d s duration_ratio=%.1f%% %lld samples "
@@ -9999,6 +10197,19 @@ static void *music_worker(void *arg) {
                    (long long)tim.audio_samples, tim.load_ms, tim.tokenize_ms,
                    tim.reference_encode_ms, tim.global_lm_ms, tim.depth_ms,
                    tim.condition_ms, tim.flow_ms, tim.vocoder_ms, tim.wav_ms);
+        if (strcmp(j->backend, "yue2") == 0) {
+            CWICK_INFO("music", "%s job %s backend=yue2 model=%s cot=%s "
+                               "abc %.1f ms/%lld tokens semantic %.1f ms/%lld tokens "
+                               "nar %.1f ms vae %.1f ms frames=%lld requested=%lld "
+                               "samples=%lld rate=%d truncated=%d/%d cropped=%d",
+                       req_tag(c->rid), j->id, j->model, j->cot,
+                       tim.abc_ms, (long long)tim.abc_tokens,
+                       tim.semantic_ms, (long long)tim.semantic_tokens,
+                       tim.nar_ms, tim.vae_ms, (long long)tim.frames,
+                       (long long)tim.requested_frames, (long long)output_samples,
+                       output_rate, tim.abc_truncated, tim.semantic_truncated,
+                       tim.cropped);
+        }
     } else if (wav) {
         music_wav_free(wav);
     }
@@ -10031,6 +10242,10 @@ static double music_stage_time_ms(const music_timing *tim, const char *phase) {
     if (strcmp(phase, MUSIC_PHASE_FLOW) == 0) return tim->flow_ms;
     if (strcmp(phase, MUSIC_PHASE_VOCODER) == 0) return tim->vocoder_ms;
     if (strcmp(phase, MUSIC_PHASE_WAV) == 0) return tim->wav_ms;
+    if (strcmp(phase, MUSIC_PHASE_ABC) == 0) return tim->abc_ms;
+    if (strcmp(phase, MUSIC_PHASE_SEMANTIC) == 0) return tim->semantic_ms;
+    if (strcmp(phase, MUSIC_PHASE_NAR) == 0) return tim->nar_ms;
+    if (strcmp(phase, MUSIC_PHASE_VAE) == 0) return tim->vae_ms;
     return 0.0;
 }
 
@@ -10039,46 +10254,67 @@ static char *music_job_json(const music_job *j, bool detail) {
     char *jl = cwick_json_stringify(j->lyrics ? j->lyrics : "");
     char *jt = cwick_json_stringify(j->title ? j->title : "");
     char *js = cwick_json_stringify(j->style ? j->style : "");
+    char *jmodel = cwick_json_stringify(j->model[0] ? j->model : MUSIC_SERVED_ID);
+    char *jbackend = cwick_json_stringify(j->backend[0] ? j->backend : "music3");
+    char *jcot = cwick_json_stringify(j->cot);
+    char *jabc = cwick_json_stringify(j->abc ? j->abc : "");
     char *jphase = cwick_json_stringify(j->phase);
     char *jerr = cwick_json_stringify(j->error);
     char *jid = cwick_json_stringify(j->id);
     srv_buf b = {0};
     sbuf_putf(&b,
               "{\"id\":%s,\"object\":\"music\",\"created_at\":%lld,"
-              "\"request_id\":%llu,\"model\":\"%s\",\"task\":\"%s\","
+              "\"request_id\":%llu,\"model\":%s,\"backend\":%s,\"task\":\"%s\","
               "\"status\":\"%s\",\"phase\":%s,\"progress\":%.6f,"
               "\"progress_percent\":%d,\"steps_done\":%lld,\"steps_total\":%lld,"
               "\"prompt\":%s,\"lyrics\":%s,\"seconds\":%d,\"seed\":%llu,"
-              "\"steps\":%d,\"cfg_scale\":%.6g,\"ar_cfg\":%.6g,\"temperature\":%.6g,"
-              "\"top_k\":%d,\"ar_top_k\":%d,\"audio_weight\":%.6g,"
+              "\"steps\":%d,\"cfg_scale\":%.6g,"
               "\"instrumental\":%s,\"custom_mode\":%s,"
               "\"sample_rate\":%d,\"channels\":%d",
               jid ? jid : "\"\"", (long long)j->created,
-              (unsigned long long)j->request_id, MUSIC_SERVED_ID,
+              (unsigned long long)j->request_id, jmodel ? jmodel : "\"MiniMax-Music3\"",
+              jbackend ? jbackend : "\"music3\"",
               j->task == MUSIC_TASK_COVER ? "cover" : "generate",
               j->status, jphase ? jphase : "\"\"", j->progress,
               (int)(j->progress * 100.0 + 0.5),
               (long long)j->steps_done, (long long)j->steps_total,
               jp ? jp : "\"\"", jl ? jl : "\"\"", j->seconds,
               (unsigned long long)j->seed, j->steps, j->cfg_scale,
-              j->ar_cfg, j->temperature, j->top_k, j->ar_top_k, j->audio_weight,
               j->instrumental ? "true" : "false",
-              j->custom_mode ? "true" : "false", MUSIC_SAMPLE_RATE, MUSIC_CHANNELS);
+              j->custom_mode ? "true" : "false",
+              j->output_rate > 0 ? j->output_rate
+                  : (strcmp(j->backend, "yue2") == 0 ? 48000 : MUSIC_SAMPLE_RATE),
+              MUSIC_CHANNELS);
+    if (strcmp(j->backend, "yue2") == 0) {
+        sbuf_putf(&b, ",\"ar_cfg\":null,\"temperature\":null,\"top_k\":null,"
+                      "\"ar_top_k\":null,\"audio_weight\":null,\"cot\":%s,\"abc\":%s,"
+                      "\"abc_sampling\":%s,\"semantic_sampling\":%s,"
+                      "\"semantic_bounded\":%s",
+                  jcot ? jcot : "\"full\"", jabc ? jabc : "\"\"",
+                  j->abc_sampling_json ? j->abc_sampling_json : "null",
+                  j->semantic_sampling_json ? j->semantic_sampling_json : "null",
+                  j->seconds > 0 ? "true" : "false");
+    } else {
+        sbuf_putf(&b, ",\"ar_cfg\":%.6g,\"temperature\":%.6g,\"top_k\":%d,"
+                      "\"ar_top_k\":%d,\"audio_weight\":%.6g",
+                  j->ar_cfg, j->temperature, j->top_k, j->ar_top_k, j->audio_weight);
+    }
     if (j->title && *j->title) sbuf_putf(&b, ",\"title\":%s", jt ? jt : "\"\"");
     if (j->style && *j->style) sbuf_putf(&b, ",\"style\":%s", js ? js : "\"\"");
     if (j->completed)
         sbuf_putf(&b, ",\"completed_at\":%lld", (long long)j->completed);
     if (j->wav && j->wav_len) {
-        double seconds = MUSIC_SAMPLE_RATE
-                       ? (double)j->tim.audio_samples / MUSIC_SAMPLE_RATE : 0.0;
+        int rate = j->output_rate > 0 ? j->output_rate
+                   : (strcmp(j->backend, "yue2") == 0 ? 48000 : MUSIC_SAMPLE_RATE);
+        int64_t samples = j->tim.output_samples > 0 ? j->tim.output_samples : j->tim.audio_samples;
+        double seconds = rate ? (double)samples / rate : 0.0;
         sbuf_putf(&b,
                   ",\"output_bytes\":%zu,\"duration_seconds\":%.6f,"
                   "\"output\":{\"bytes\":%zu,\"duration_seconds\":%.6f,"
                   "\"sample_rate\":%d,\"channels\":%d,\"samples\":%lld,"
                   "\"format\":\"wav\"},\"content_url\":\"/v1/generate/%s/content\"",
-                  j->wav_len, seconds, j->wav_len, seconds, MUSIC_SAMPLE_RATE,
-                  MUSIC_CHANNELS, (long long)j->tim.audio_samples,
-                  j->id);
+                  j->wav_len, seconds, j->wav_len, seconds, rate,
+                  MUSIC_CHANNELS, (long long)samples, j->id);
     }
     if ((strcmp(j->status, "failed") == 0 ||
          strcmp(j->status, "cancelled") == 0) && j->error[0]) {
@@ -10121,9 +10357,13 @@ static char *music_job_json(const music_job *j, bool detail) {
                       "\"global_lm_ms\":%.3f,\"depth_ms\":%.3f,"
                       "\"condition_ms\":%.3f,\"flow_ms\":%.3f,"
                       "\"vocoder_ms\":%.3f,\"wav_ms\":%.3f,"
-                      "\"prompt_tokens\":%lld,\"frames\":%lld,"
+                      "\"abc_ms\":%.3f,\"semantic_ms\":%.3f,\"nar_ms\":%.3f,"
+                      "\"vae_ms\":%.3f,\"prompt_tokens\":%lld,"
+                      "\"abc_tokens\":%lld,\"semantic_tokens\":%lld,\"frames\":%lld,"
                       "\"requested_frames\":%lld,\"ended_early\":%s,"
                       "\"ar_attempts\":%d,\"flow_steps\":%lld,\"audio_samples\":%lld,"
+                      "\"output_samples\":%lld,\"output_rate\":%lld,"
+                      "\"abc_truncated\":%s,\"semantic_truncated\":%s,\"cropped\":%s,"
                       "\"output_bytes\":%lld,\"cover\":%s}",
                       music_time_safe(j->tim.total_ms), music_time_safe(j->tim.load_ms),
                       music_time_safe(j->tim.tokenize_ms),
@@ -10131,15 +10371,23 @@ static char *music_job_json(const music_job *j, bool detail) {
                       music_time_safe(j->tim.global_lm_ms), music_time_safe(j->tim.depth_ms),
                       music_time_safe(j->tim.condition_ms), music_time_safe(j->tim.flow_ms),
                       music_time_safe(j->tim.vocoder_ms), music_time_safe(j->tim.wav_ms),
-                      (long long)j->tim.prompt_tokens, (long long)j->tim.frames,
-                      (long long)j->tim.requested_frames, j->tim.ended_early ? "true" : "false",
-                      j->tim.ar_attempts,
+                      music_time_safe(j->tim.abc_ms), music_time_safe(j->tim.semantic_ms),
+                      music_time_safe(j->tim.nar_ms), music_time_safe(j->tim.vae_ms),
+                      (long long)j->tim.prompt_tokens,
+                      (long long)j->tim.abc_tokens, (long long)j->tim.semantic_tokens,
+                      (long long)j->tim.frames, (long long)j->tim.requested_frames,
+                      j->tim.ended_early ? "true" : "false", j->tim.ar_attempts,
                       (long long)j->tim.flow_steps, (long long)j->tim.audio_samples,
+                      (long long)j->tim.output_samples, (long long)j->tim.output_rate,
+                      j->tim.abc_truncated ? "true" : "false",
+                      j->tim.semantic_truncated ? "true" : "false",
+                      j->tim.cropped ? "true" : "false",
                       (long long)j->tim.output_bytes, j->tim.cover ? "true" : "false");
         }
     }
     sbuf_puts(&b, "}");
-    free(jp); free(jl); free(jt); free(js); free(jphase); free(jerr); free(jid);
+    free(jp); free(jl); free(jt); free(js); free(jmodel); free(jbackend); free(jcot);
+    free(jabc); free(jphase); free(jerr); free(jid);
     return b.p;
 }
 
@@ -10224,6 +10472,29 @@ static int srv_music_route(server_ctx *srv, int fd, const http_req *req,
             return music_send_error(fd, 400, "request body must be a JSON object");
         }
         char err[256] = "";
+        /* Model is resolved before any other field and before lazy loading:
+         * validation and backend dispatch must never evict the current model. */
+        json_value *modelv = cwick_json_get(root, "model");
+        if (modelv && modelv->kind != JSON_NULL && modelv->kind != JSON_STRING) {
+            cwick_json_free(root);
+            return music_send_error(fd, 400, "model must be a string");
+        }
+        const char *requested_model = modelv && modelv->kind == JSON_STRING
+                                    ? cwick_json_str(modelv) : NULL;
+        const char *selected_model = requested_model && *requested_model
+                                   ? requested_model
+                                   : (srv->music ? music_model_id(srv->music)
+                                      : (srv->music_dirs_n > 0
+                                         ? srv_music_target_id(srv, 0) : MUSIC_SERVED_ID));
+        if (strcmp(selected_model, MUSIC_SERVED_ID) != 0 &&
+            strcmp(selected_model, MUSIC_YUE2_ID) != 0) {
+            cwick_json_free(root);
+            return music_send_error(fd, 400, "unsupported music model");
+        }
+        bool is_yue2 = strcmp(selected_model, MUSIC_YUE2_ID) == 0;
+        char selected_model_buf[64];
+        snprintf(selected_model_buf, sizeof(selected_model_buf), "%s", selected_model);
+        selected_model = selected_model_buf;
         const char *prompt = NULL, *lyrics = NULL, *task_s = NULL, *ref_s = NULL;
         const char *task_id = NULL, *audio_id = NULL;
         const char *const prompt_names[] = {"prompt", "gpt_description_prompt"};
@@ -10243,8 +10514,9 @@ static int srv_music_route(server_ctx *srv, int fd, const http_req *req,
         const char *const task_id_names[] = {"taskId"};
         const char *const audio_id_names[] = {"audioId"};
         const char *style = NULL, *title = NULL;
-        double duration = 20.0, seed_d = 0.0, steps_d = MUSIC_DEFAULT_STEPS;
-        double cfg_d = 1.7, ar_cfg_d = 1.5, temperature_d = 1.0;
+        double duration = is_yue2 ? 0.0 : 15.0, seed_d = 0.0;
+        double steps_d = is_yue2 ? 32.0 : MUSIC_DEFAULT_STEPS;
+        double cfg_d = is_yue2 ? 1.0 : 1.7, ar_cfg_d = 1.5, temperature_d = 1.0;
         double topk_d = 50.0, ar_topk_d = 50.0, audio_weight_d = 0.85;
         bool custom_mode = false, instrumental = false;
         bool valid = true;
@@ -10300,17 +10572,46 @@ static int srv_music_route(server_ctx *srv, int fd, const http_req *req,
                 }
             }
         }
-        json_value *modelv = cwick_json_get(root, "model");
-        if (valid && modelv && modelv->kind != JSON_NULL) {
-            if (modelv->kind != JSON_STRING) {
-                snprintf(err, sizeof(err), "model must be %s", MUSIC_SERVED_ID);
+        const char *cot_s = "full";
+        json_value *cotv = cwick_json_get(root, "cot");
+        if (valid && cotv && cotv->kind != JSON_NULL) {
+            if (cotv->kind != JSON_STRING) {
+                snprintf(err, sizeof(err), "cot must be full, melody, or off");
                 valid = false;
             } else {
-                const char *model = cwick_json_str(modelv);
-                if (model && *model && strcmp(model, MUSIC_SERVED_ID) != 0) {
-                    snprintf(err, sizeof(err), "unsupported music model '%s'", model);
+                cot_s = cwick_json_str(cotv);
+                if (strcmp(cot_s, "full") != 0 && strcmp(cot_s, "melody") != 0 &&
+                    strcmp(cot_s, "off") != 0) {
+                    snprintf(err, sizeof(err), "cot must be full, melody, or off");
                     valid = false;
                 }
+            }
+        }
+        if (is_yue2 && strcmp(cot_s, "off") == 0) cfg_d = 1.01;
+        char cot_buf[16];
+        snprintf(cot_buf, sizeof(cot_buf), "%s", cot_s);
+        cot_s = cot_buf;
+        const char *abc = NULL;
+        valid = valid && music_alias_string(root, (const char *const[]){"abc"}, 1,
+                                             false, &abc, err, sizeof(err));
+        if (valid && abc && strlen(abc) > 65536) {
+            snprintf(err, sizeof(err), "abc is too long (maximum 65536 bytes)");
+            valid = false;
+        }
+        yue2_sampling abc_sampling = {0.7f, 0.9f, 30, 1.005f, 100, 32, 4096};
+        yue2_sampling semantic_sampling = {1.0f, 0.95f, 100, 1.2f, 50, 200, 9000};
+        char *abc_sampling_json = NULL, *semantic_sampling_json = NULL;
+        if (valid && is_yue2) {
+            json_value *as = cwick_json_get(root, "abc_sampling");
+            if (as && as->kind != JSON_NULL) {
+                valid = music_sampling_parse(as, &abc_sampling, "abc_sampling", err, sizeof(err));
+                if (valid) abc_sampling_json = cwick_json_write(as);
+            }
+            json_value *ss = cwick_json_get(root, "semantic_sampling");
+            if (ss && ss->kind != JSON_NULL) {
+                valid = valid && music_sampling_parse(ss, &semantic_sampling,
+                                                       "semantic_sampling", err, sizeof(err));
+                if (valid) semantic_sampling_json = cwick_json_write(ss);
             }
         }
         static const char *const unsupported_fields[] = {
@@ -10326,16 +10627,39 @@ static int srv_music_route(server_ctx *srv, int fd, const http_req *req,
                 valid = false;
             }
         }
-        valid = valid && music_alias_number(root, duration_names, 2, 15.0,
-                                             MUSIC_MIN_SECONDS, MUSIC_MAX_SECONDS,
-                                             true, &duration, err, sizeof(err));
+        if (valid && is_yue2) {
+            static const char *const music3_only[] = {
+                "audio", "reference", "reference_audio", "audio_url", "uploadUrl", "taskId", "audioId",
+                "ar_cfg", "ar_top_k", "audioWeight", "audio_weight", "temperature", "top_k",
+                "cover"
+            };
+            for (size_t i = 0; valid && i < sizeof(music3_only) / sizeof(music3_only[0]); i++) {
+                json_value *v = cwick_json_get(root, music3_only[i]);
+                if (v && v->kind != JSON_NULL) {
+                    snprintf(err, sizeof(err), "%s is a Music3-only control and is not supported by YuE2",
+                             music3_only[i]);
+                    valid = false;
+                }
+            }
+            if (valid && (task_s && strcmp(task_s, "cover") == 0)) {
+                snprintf(err, sizeof(err), "cover is not supported by YuE2");
+                valid = false;
+            }
+        }
+        bool duration_set = cwick_json_get(root, "duration") || cwick_json_get(root, "seconds");
+        valid = valid && music_alias_number(root, duration_names, 2, duration,
+                                             is_yue2 ? (duration_set ? 1.0 : 0.0) : MUSIC_MIN_SECONDS,
+                                             MUSIC_MAX_SECONDS, true,
+                                             &duration, err, sizeof(err));
         valid = valid && music_alias_number(root, seed_names, 1, 0.0, 0.0,
                                              9007199254740991.0, true,
                                              &seed_d, err, sizeof(err));
-        valid = valid && music_alias_number(root, steps_names, 1, MUSIC_DEFAULT_STEPS,
+        valid = valid && music_alias_number(root, steps_names, 1, steps_d,
                                              1.0, 100.0, true,
                                              &steps_d, err, sizeof(err));
-        valid = valid && music_alias_number(root, cfg_names, 1, 1.7, 0.000001, 10.0,
+        valid = valid && music_alias_number(root, cfg_names, 1, cfg_d,
+                                             is_yue2 ? 0.0 : 0.000001,
+                                             is_yue2 ? 20.0 : 10.0,
                                              false, &cfg_d, err, sizeof(err));
         valid = valid && music_alias_number(root, ar_cfg_names, 1, 1.5, 0.000001, 10.0,
                                              false, &ar_cfg_d, err, sizeof(err));
@@ -10359,6 +10683,13 @@ static int srv_music_route(server_ctx *srv, int fd, const http_req *req,
         if (upload_cover) task = MUSIC_TASK_COVER;
         unsigned char *reference = NULL;
         size_t reference_len = 0;
+        if (valid && is_yue2 && duration_set && duration > 0.0) {
+            /* One latent frame is 1920 samples at 48 kHz. The +1 matches the
+             * native pipeline's frame count and makes the delivery crop exact. */
+            int frames = (int)ceil(duration * 48000.0 / 1920.0) + 1;
+            semantic_sampling.min_tokens = frames;
+            semantic_sampling.max_tokens = frames;
+        }
         if (valid && task == MUSIC_TASK_COVER) {
             if (ref_s && (task_id || audio_id)) {
                 snprintf(err, sizeof(err), "uploadUrl/audio and taskId/audioId are mutually exclusive");
@@ -10380,27 +10711,33 @@ static int srv_music_route(server_ctx *srv, int fd, const http_req *req,
         }
         if (!valid) {
             free(reference);
+            free(abc_sampling_json); free(semantic_sampling_json);
             cwick_json_free(root);
             return music_send_error(fd, 400, err);
         }
-        if (valid && !instrumentalv && music_lyrics_are_instrumental(lyrics))
+        if (valid && !is_yue2 && !instrumentalv && music_lyrics_are_instrumental(lyrics))
+            instrumental = true;
+        if (valid && is_yue2 && !music_has_sung_text(lyrics))
             instrumental = true;
         if (valid && !prompt && !style) {
             snprintf(err, sizeof(err), "prompt or style is required");
             valid = false;
         }
-        if (valid && instrumental && music_has_sung_text(lyrics)) {
+        if (valid && !is_yue2 && instrumental && music_has_sung_text(lyrics)) {
             snprintf(err, sizeof(err), "instrumental generation accepts section tags only; remove sung text");
             valid = false;
         }
-        if (valid && !instrumental && !music_has_sung_text(lyrics)) {
+        if (valid && !is_yue2 && !instrumental && !music_has_sung_text(lyrics)) {
             snprintf(err, sizeof(err), "vocal generation requires lyric text; set instrumental=true for pure music");
             valid = false;
         }
         char *prompt_copy = NULL, *lyrics_copy = NULL;
-        char *title_copy = NULL, *style_copy = NULL;
+        char *title_copy = NULL, *style_copy = NULL, *abc_copy = NULL;
         if (valid) {
-            if (custom_mode) {
+            if (is_yue2) {
+                const char *description = prompt && *prompt ? prompt : style;
+                prompt_copy = strdup(description && *description ? description : "music");
+            } else if (custom_mode) {
                 const char *description = style && *style ? style : prompt;
                 prompt_copy = strdup(description && *description ? description : "music");
             } else if (prompt && *prompt && style && *style) {
@@ -10412,15 +10749,40 @@ static int srv_music_route(server_ctx *srv, int fd, const http_req *req,
                 const char *description = prompt && *prompt ? prompt : style;
                 prompt_copy = strdup(description && *description ? description : "music");
             }
-            lyrics_copy = strdup(instrumental
-                                     ? (lyrics && *lyrics ? lyrics : "[Instrumental]")
-                                     : lyrics);
+            lyrics_copy = strdup(lyrics && *lyrics ? lyrics
+                                     : (instrumental ? "[Instrumental]" : ""));
             title_copy = strdup(title ? title : "");
             style_copy = strdup(style ? style : "");
+            abc_copy = strdup(abc ? abc : "");
+            if (is_yue2) {
+                free(abc_sampling_json);
+                free(semantic_sampling_json);
+                srv_buf abc_effective = {0};
+                sbuf_putf(&abc_effective,
+                          "{\"temperature\":%.6g,\"top_p\":%.6g,\"top_k\":%d,"
+                          "\"repetition_penalty\":%.6g,\"penalty_window\":%d,"
+                          "\"min_tokens\":%d,\"max_tokens\":%d}",
+                          abc_sampling.temperature, abc_sampling.top_p,
+                          abc_sampling.top_k, abc_sampling.repetition_penalty,
+                          abc_sampling.penalty_window, abc_sampling.min_tokens,
+                          abc_sampling.max_tokens);
+                abc_sampling_json = abc_effective.p;
+                srv_buf effective = {0};
+                sbuf_putf(&effective,
+                          "{\"temperature\":%.6g,\"top_p\":%.6g,\"top_k\":%d,"
+                          "\"repetition_penalty\":%.6g,\"penalty_window\":%d,"
+                          "\"min_tokens\":%d,\"max_tokens\":%d}",
+                          semantic_sampling.temperature, semantic_sampling.top_p,
+                          semantic_sampling.top_k, semantic_sampling.repetition_penalty,
+                          semantic_sampling.penalty_window, semantic_sampling.min_tokens,
+                          semantic_sampling.max_tokens);
+                semantic_sampling_json = effective.p;
+            }
         }
         cwick_json_free(root);
-        if (!valid || !prompt_copy || !lyrics_copy || !title_copy || !style_copy) {
-            free(prompt_copy); free(lyrics_copy); free(title_copy); free(style_copy); free(reference);
+        if (!valid || !prompt_copy || !lyrics_copy || !title_copy || !style_copy || !abc_copy) {
+            free(prompt_copy); free(lyrics_copy); free(title_copy); free(style_copy);
+            free(abc_copy); free(abc_sampling_json); free(semantic_sampling_json); free(reference);
             return music_send_error(fd, valid ? 500 : 400,
                                      valid ? "out of memory accepting music job" : err);
         }
@@ -10436,10 +10798,11 @@ static int srv_music_route(server_ctx *srv, int fd, const http_req *req,
         bool already = false;
         char smsg[512] = "";
         if (!stopping)
-            status = srv_switch_music(srv, smsg, sizeof(smsg), &already, true);
+            status = srv_switch_music(srv, selected_model, smsg, sizeof(smsg), &already, true);
         if (stopping || status != 200) {
             pthread_mutex_unlock(&srv->music_start_lock);
-            free(prompt_copy); free(lyrics_copy); free(title_copy); free(style_copy); free(reference);
+            free(prompt_copy); free(lyrics_copy); free(title_copy); free(style_copy);
+            free(abc_copy); free(abc_sampling_json); free(semantic_sampling_json); free(reference);
             return music_send_error(fd, status == 409 ? 429 : status,
                                      status == 409 ? "music worker is busy" :
                                      (stopping ? "server is shutting down" : smsg));
@@ -10468,7 +10831,8 @@ static int srv_music_route(server_ctx *srv, int fd, const http_req *req,
             pthread_cond_broadcast(&srv->gen_cv);
             pthread_mutex_unlock(&srv->gen_lock);
             pthread_mutex_unlock(&srv->music_start_lock);
-            free(prompt_copy); free(lyrics_copy); free(title_copy); free(style_copy); free(reference);
+            free(prompt_copy); free(lyrics_copy); free(title_copy); free(style_copy);
+            free(abc_copy); free(abc_sampling_json); free(semantic_sampling_json); free(reference);
             return music_send_error(fd, 429, "music job history is full; retry shortly");
         }
 
@@ -10492,6 +10856,15 @@ static int srv_music_route(server_ctx *srv, int fd, const http_req *req,
         j->lyrics = lyrics_copy;
         j->title = title_copy;
         j->style = style_copy;
+        snprintf(j->model, sizeof(j->model), "%s", selected_model);
+        snprintf(j->backend, sizeof(j->backend), "%s", is_yue2 ? "yue2" : "music3");
+        snprintf(j->cot, sizeof(j->cot), "%s", is_yue2 ? cot_s : "off");
+        j->abc = abc_copy;
+        j->abc_sampling_json = abc_sampling_json;
+        j->semantic_sampling_json = semantic_sampling_json;
+        j->abc_sampling = abc_sampling;
+        j->semantic_sampling = semantic_sampling;
+        j->output_rate = is_yue2 ? 48000 : MUSIC_SAMPLE_RATE;
         j->task = task;
         j->seconds = (int)duration;
         j->seed = (uint64_t)seed_d;
@@ -10512,7 +10885,7 @@ static int srv_music_route(server_ctx *srv, int fd, const http_req *req,
         atomic_init(&j->cancel, 0);
         music_lyric_stats lyric_stats;
         music_lyric_stats_measure(j->lyrics, j->seconds, &lyric_stats);
-        bool dense_lyrics = !j->instrumental &&
+        bool dense_lyrics = !is_yue2 && !j->instrumental &&
                             lyric_stats.units_per_second > MUSIC_LYRIC_MAX_RATE;
         if (dense_lyrics)
             CWICK_INFO("music", "%s dense lyrics: %lld sung units in %d s (%.2f/s); "
@@ -10555,11 +10928,11 @@ static int srv_music_route(server_ctx *srv, int fd, const http_req *req,
         free(job_json);
         cwick_metrics_music_accept(task == MUSIC_TASK_COVER, instrumental);
         if (dense_lyrics) cwick_metrics_music_dense_lyrics();
-        CWICK_INFO("music", "%s accepted job %s task=%s mode=%s seconds=%d steps=%d "
+        CWICK_INFO("music", "%s accepted job %s model=%s backend=%s cot=%s task=%s mode=%s seconds=%d steps=%d "
                               "caption_bytes=%zu lyric_bytes=%zu lyric_units=%lld "
                               "lyric_rate=%.2f/s dense=%s sung_text=%s seed=%llu cfg=%.3g "
                               "ar_cfg=%.3g ar_topk=%d temp=%.3g topk=%d",
-                   req_tag(rid), j->id,
+                   req_tag(rid), j->id, j->model, j->backend, j->cot,
                    task == MUSIC_TASK_COVER ? "cover" : "generate",
                    instrumental ? "instrumental" : "vocal",
                    j->seconds, j->steps, strlen(j->prompt), strlen(j->lyrics),
@@ -11047,17 +11420,17 @@ static void handle_client(server_ctx *srv, int fd, uint64_t rid) {
             DONE(vst);
         }
 
-        if (strcmp(wanted, MUSIC_SERVED_ID) == 0) {
+        if (strcmp(wanted, MUSIC_SERVED_ID) == 0 || strcmp(wanted, MUSIC_YUE2_ID) == 0) {
             char msg[512];
             bool already = false;
-            int mst = srv_switch_music(srv, msg, sizeof(msg), &already, false);
+            int mst = srv_switch_music(srv, wanted, msg, sizeof(msg), &already, false);
             char *jmsg = json_str_alloc(msg);
             char body[1024];
             snprintf(body, sizeof(body),
                      "{\"status\":%s,\"model\":\"%s\",\"detail\":%s}",
                      mst != 200 ? "\"error\"" :
                        (already ? "\"already_resident\"" : "\"switched\""),
-                     MUSIC_SERVED_ID, jmsg ? jmsg : "\"\"");
+                     wanted, jmsg ? jmsg : "\"\"");
             free(jmsg);
             http_response(fd, mst, status_text_for(mst),
                           "application/json; charset=utf-8", body, false);
@@ -11925,12 +12298,14 @@ cwick_status cwick_server_run(cwick_engine *eng, const cwick_server_options *opt
         }
     }
     {
-        const char *dir = (opt && opt->music_dir && *opt->music_dir)
-                        ? opt->music_dir : getenv("CWICK_MUSIC_MODEL");
-        if (dir && *dir) {
-            snprintf(srv.music_dir, sizeof(srv.music_dir), "%s", dir);
-            CWICK_INFO("init", "music %s registered: POST /v1/generate loads it "
-                       "on first use (one model at a time)", dir);
+        if (opt->music_dirs_n == 0 && opt->music_dir && *opt->music_dir)
+            srv_music_target_add(&srv, opt->music_dir);
+        for (int i = 0; i < opt->music_dirs_n && i < 2; i++) {
+            const char *dir = opt->music_dirs[i];
+            if (!dir || !*dir) continue;
+            srv_music_target_add(&srv, dir);
+            CWICK_INFO("init", "music target registered: %s (POST /v1/generate "
+                       "loads it on first use; one model at a time)", dir);
         }
     }
     {
@@ -12141,9 +12516,12 @@ cwick_status cwick_server_run(cwick_engine *eng, const cwick_server_options *opt
         /* A downloaded music pipeline has no config.json for the text scanner.
          * Resolve its fixed served id once so /v1/models and /v1/config advertise
          * it even before the first lazy open; the weights remain unloaded. */
-        if (!srv.music_dir[0]) {
+        if (srv.music_dirs_n < 2) {
             char music_msg[256];
-            (void)srv_discover_music_dir(&srv, music_msg, sizeof(music_msg));
+            if (srv_music_target_find(&srv, MUSIC_SERVED_ID) < 0)
+                (void)srv_discover_music_dir(&srv, MUSIC_SERVED_ID, music_msg, sizeof(music_msg));
+            if (srv.music_dirs_n < 2 && srv_music_target_find(&srv, MUSIC_YUE2_ID) < 0)
+                (void)srv_discover_music_dir(&srv, MUSIC_YUE2_ID, music_msg, sizeof(music_msg));
         }
         if (srv.hub && srv.models_dirs_n < 8) {
             bool have = false;
@@ -12593,7 +12971,7 @@ cwick_status cwick_server_run(cwick_engine *eng, const cwick_server_options *opt
      * is resident, once. */
     if (srv.h3) { h3_model_close(srv.h3); srv.h3 = NULL; }
     if (srv.rt) { rt_realtime_close(srv.rt); srv.rt = NULL; }
-    if (srv.music) { music_model_close(srv.music); srv.music = NULL; }
+    if (srv.music) srv_release_music_model(&srv);
     if (srv.tok) { cwick_tokenizer_free(srv.tok); srv.tok = NULL; }
     pthread_mutex_destroy(&srv.mbook.lock);
     pthread_mutex_destroy(&srv.music_start_lock);

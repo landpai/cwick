@@ -1467,7 +1467,8 @@ seconds except where a rate is stated.
 | audio Messages | audio; prompt 4024 | **198.38 s** | 27.72 s | 14.38 s | `/v1/messages` |
 | video Chat | video; prompt 3276 | **168.85 s** | 29.32 s | 12.36 s | `/v1/chat/completions` |
 | mixed Chat | image+audio+video; 3 attachments / 8270 media tokens | **374.27 s** | 34.43 s | 13.45 s | ordered multimodal turn |
-| grouped decode | short probe, 200 steps | — | — | **17.30 tok/s** | prior 15.33 tok/s; token-identical |
+| grouped decode | short probe, 200 steps | — | — | **17.04 tok/s** | 200 tokens and top-10 IDs identical |
+| fixed prefill | 4004-token prompt | — | **55.25 / 58.02 tok/s** | — | top-20 IDs and logits bit-identical |
 
 The **80 tok/s prefill and 40 tok/s decode targets remain unmet**. A 256-token
 prefill chunk reached **46.43 tok/s** but was **rejected for correctness** and is
@@ -1476,6 +1477,113 @@ not the enabled path.
 The long-context prefill bottleneck was a serial head-by-head sweep in the
 full-attention layers. Independent query heads now run in parallel while each
 head retains the exact dot-product accumulation order; the accepted path keeps
-the correctness-checked chunk size. Grouped decode likewise preserves the
-single-token output tokens while improving the short 200-step probe from 15.33
-to 17.30 tok/s.
+the correctness-checked chunk size. DeltaNet's depthwise causal convolution now
+runs by independent channel on the CPU pool. On the fixed 4004-token probe this
+reduced prefill from **98.81 s / 40.52 tok/s** to **68.52 s / 58.44 tok/s**;
+two final repeats measured **69.02 s / 58.02 tok/s** and **72.47 s / 55.25 tok/s**,
+with bit-identical top-20 IDs and logits. Grouped decode preserves all 200 output
+tokens and top-10 IDs; the final run measured **17.04 tok/s**.
+
+## YuE2-3B correctness and stage accounting (2026-11-29)
+
+YuE2-3B is measured with `--backend metal`, BF16 model weights, FP32 activations
+and the FP32 companion decoder. One codec frame is 1920 samples at 48 kHz
+(40 ms); the native decoder emits `1920*T - 64` samples. A 10.000 s delivery
+therefore uses 251 frames and crops 481,856 samples to 480,000.
+
+| check | measured result |
+|---|---|
+| fixed-prefix AR K / V correlation | **0.99997697 / 0.99998994** |
+| first NAR velocity correlation / RMSE | **0.999932 / 0.01244** |
+| final NAR latent correlation / RMSE | **0.999825 / 0.02225** |
+| reference-latent VAE waveform correlation / RMSE | **0.99999999 / 2.16e-5** |
+| every VAE decoder block activation correlation | approximately **0.999999999** |
+
+The parent checkpoint uses the shared memory-fit planner: when weights and
+workspace fit the host's `--mem-fraction` ceiling (80% by default), they are
+faulted and wired; otherwise the safetensors mapping remains SSD demand-paged.
+The decoder checks its weights and tiled workspace against the same ceiling and
+refuses an over-budget decode rather than silently lowering precision. Load and
+stage logs report the actual resident/wired decision.
+
+stdout and job timing separate load, tokenize, ABC, semantic, NAR, VAE and WAV.
+`/v1/metrics` exports `cwick:music_model_jobs_total` and
+`cwick:music_model_stage_seconds_total` with `model="YuE2-3B"`; output duration
+uses the native 48 kHz rate and requested duration, not the uncropped frame
+count.
+
+Fixed-sample App5 run (`input/sample.mp3`, WeMM caption/review, seed 20261129,
+10 s, 32 midpoint steps, one pass):
+
+| mode | generation wall | load | semantic | NAR | VAE | output | WeMM |
+|---|---:|---:|---:|---:|---:|---|---:|
+| instrumental | **110.70 s** | 3.54 s | 18.06 s | 90.47 s | 2.17 s | 480,000 samples / 48 kHz stereo | **100** |
+| vocal | **121.34 s** | 3.47 s | 10.29 s | 108.94 s | 2.11 s | 480,000 samples / 48 kHz stereo | **99**, vocals 0.9994 |
+
+A 2026-11-30 instrumental rerun with the same prompt, seed and 32 steps used
+FP32 Accelerate attention: **57.56 s total**, 17.67 s semantic, **37.95 s NAR**,
+1.94 s VAE, zero clipped samples and WeMM **100**.
+
+The 180-second instrumental run with the release chunk formula completed in
+**1479.73 s (24.66 min)**: 3.41 s load, 443.94 s semantic, **1001.54 s NAR**,
+34.23 s VAE and exact 8,640,000-sample output. WeMM scored it **68** (clean
+0.2935, coherent 0.9529, pleasant 0.7869); the detailed review found upper-range
+noise, two transient clipping events and low-mid masking, so it was rejected.
+
+A clean low-crest 60-second calibration (92 BPM, E-flat minor, no lo-fi/noise or
+bright percussion transients) completed in **339.06 s**, measured a **-1.78 dBFS**
+peak with zero clipped samples, and scored WeMM **99**.
+
+The same clean condition at 180 seconds completed in **1474.21 s (24.57 min)**:
+429.99 s semantic, **1010.79 s NAR**, 33.42 s VAE and exact 8,640,000 samples.
+The peak was -0.575 dBFS with zero clipped samples; WeMM scored **100** (clean
+0.9942, coherent 0.9965, pleasant 0.9991).
+
+A dry 60-second vocal calibration (82 BPM, C minor, no reverb/delay, restrained
+no-belting delivery) completed in **310.77 s**, produced zero clipped samples and
+scored WeMM **100**, with vocal presence 0.9999.
+
+The first 180-second vocal run completed in **1402.43 s (23.37 min)** but scored
+**21** (clean 0.0144, coherent 0.5944, pleasant 0.0181, vocals 0.9971). It contained
+46 clipped samples and near-silent sections at 30, 130 and 160 seconds, so it was
+rejected. A native semantic probe ended at 684 tokens (27.4 s), confirming that the
+adapter's forced continuation past EOS caused the late defect.
+
+The corrected single-pass vocal run (`music_12_1`) used melody-mode automatic score
+planning and an extended outro. It completed in **1488.80 s (24.81 min)**: 51.73 s
+ABC, 286.51 s semantic, **1117.09 s NAR**, 33.39 s VAE and exact 8,640,000 samples.
+The peak was -0.541 dBFS with **zero clipped samples** and no near-silent 10-second
+section. WeMM scored **100** (clean 0.9987, coherent 0.9998, pleasant 0.9998,
+vocals 0.9999). The detailed review still found a hard cut at 180 seconds through the
+last lyric, so the artifact was not accepted as final.
+
+A separate 10-minute throughput target was profiled on the same single-pass path.
+One 4910-frame velocity pass took 18.9 s: 11.5 s attention, 1.87 s QKV and 5.39 s
+MLP. MPS FP32 attention passed small-shape parity but drifted by 0.65 mean absolute
+error on real activations; a full-FP32 simdgroup implementation passed parity but took
+1.81 s per attention call. K32/K64 GEMM tiles, direct stores and an FP32 weight cache
+were all slower. Removing repeated finite-value scans saved only 0.4 s per velocity.
+None of those experiments was adopted; the verified baseline remains 24.81 minutes.
+
+A 120-second melody-mode calibration completed in 758.22 seconds but scored 36
+with 65 clipped samples and late harsh/crackling artifacts.
+
+A piano-only 120-second calibration completed in 756.33 seconds but scored 49
+with 104 clipped samples, so removing drums and bass did not fix the long-vocal
+defect.
+
+The first vocal run exposed an input-contract defect: the App5 ABC helper
+repeated a two-bar phrase ten times, producing ten bars for a 10-second request.
+The same over-dense score scored about 36 in the independent reference pipeline.
+The helper now emits one real bar per array entry; the 10-second request has five
+bars. The corrected one-pass artifact scored 99, measured −19.76 dBFS RMS and
+contained zero PCM samples at the digital full-scale limit. The written review
+still notes minor sibilance, low-end muddiness and compression as listening
+caveats; the aggregate score does not remove them.
+
+The parent weights were faulted and wired as 6.76 GiB under the 102.40 GiB
+ceiling; the decoder reported 0.25 GiB weights and 1.44 GiB tiled workspace.
+The host already had 2.92 of 4.00 GiB swap in use and nonzero lifetime compressor
+counters before this server started; cwick ran in no-swap mode and wired its own
+resident weights rather than changing host-wide VM settings. Browser autoplay
+reached `currentTime=10`, `duration=10`, `ended=true` for both artifacts.
