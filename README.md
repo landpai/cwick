@@ -746,7 +746,7 @@ to `./models`; it is in `.gitignore`.
 | GET | `/v1/generate/{id}/content` | complete 16-bit stereo WAV: 32 kHz for Music3, 48 kHz for YuE2 |
 | POST | `/v1/generate/upload-cover` | cover alias accepting local base64/data-URL WAV in `uploadUrl`, or a completed local `taskId` + `audioId` |
 | GET | `/v1/generate/record-generation?id=…` | Suno-style polling alias for a local job |
-| POST | `/v1/videos` | async video job; JSON `prompt`, `size` (`WxH`, 256..2560, multiple of 32), `seconds`, optional `steps` (1–30, 0 = 30) and `image` (base64/data URL reference); only `variant:"Ref2VA"` exists; requires `--videos` / `CWICK_VIDEO_MODEL` |
+| POST | `/v1/videos` | async video job; JSON `prompt`, `size` (`WxH`, 256..2560, multiple of 32), `seconds`, optional `steps` (1–30, 0 = 30), `lora` (bool / model name: arm a few-step adapter; `Pika-H3-Flex-Turbo-LoRA` picks a 2/4/8-step Ref2VA file by `steps`, `TaoMate-R1` pins 3 distilled steps) and `image` (base64/data URL reference); only `variant:"Ref2VA"` exists; requires `--videos` / `CWICK_VIDEO_MODEL` |
 | GET | `/v1/videos/{id}` | poll a job: `status`, `progress`, `phase`, `steps_done`/`steps_total`; when done, a `cwick` object with per-phase timings, `spatial_corr`, `snr_db`, `suspect_noise` |
 | GET | `/v1/videos/{id}/content` | stream the finished mp4 |
 | POST | `/v1/completions` | raw text completion, streaming or not |
@@ -996,7 +996,7 @@ and the full numerical alignment are in [docs/IMAGE.md](docs/IMAGE.md).
 `steps_done` / `steps_total`, and `GET /v1/videos/{id}/content` streams the mp4
 once `status` is `completed`. A job takes JSON `prompt`, `size` (`WxH`, 256..2560
 per axis, multiple of 32), `seconds`, optional `steps` (1–30; 0 keeps the
-30-step schedule) and an optional `image` (base64 or data URL). `MiniMax-H3`
+30-step schedule), optional `lora` (boolean or model-name string — `Pika-H3-Flex-Turbo-LoRA` selects the 2-step draft, 4-step or 8-step HD Ref2VA file from `steps`, while `TaoMate-R1` uses the banked F32 adapter and pins steps to 3; the BF16 deltas run on the Metal GEMM path. Set `CWICK_H3V_LORA` to override the root and `CWICK_H3V_LORA_BANK` for a banked adapter) and an optional `image` (base64 or data URL). Completed jobs echo `lora` and, on stdout, emit a `PERF` line with every stage plus the adapter kind and armed file/bank. `MiniMax-H3`
 uses the **Ref2VA** transformer only: the reference image is folded into the
 text presentation, and the first/last-frame partition is neither probed nor
 accepted — naming it in `variant` gets HTTP 400. The 50-layer DiT (hidden 5376,
@@ -1103,6 +1103,10 @@ mp4 or one spoken reply, not a token rate. All measured on the same M3 Max:
 | MiniMax-H3 | video, 256², 30 steps, metal | ≈2126 s | text 84 + DiT 60–67 s/step ×30 + VAE 64; 102 frames / 4.25 s |
 | MiniMax-H3 | video, 256², 4 steps, metal | 597 s | DiT 441 s; `steps:2..4` is the quick verification clip |
 | MiniMax-H3 | video, 544×960, 30 steps, metal | ≈11678 s | DiT 363–409 s/step — rows grow roughly with canvas² |
+| MiniMax-H3 + TaoMate-R1 | video, 1024², 3 steps, metal, `lora:true` | **4669.4 s** | DiT 3146.3 + video VAE 1378.5 + text 103.6 + refenc/pack 71; bank=cold, corr 0.929, 102 frames; ~10× the DiT budget of 30 steps at this canvas |
+| MiniMax-H3 + Pika | video, 1024², 4 steps, metal, `lora:"Pika-H3-Flex-Turbo-LoRA"` | **5734.8 s** | DiT 4173.8 + video VAE 1449.5 + text 97.7; corr 0.918, WeMM review 98/100 with the fixed objective rubric |
+| MiniMax-H3 + Pika | video, 1024², 4 steps, corrected prompt, metal | **5955.6 s** | DiT 4361.3 + video VAE 1481.7; same rubric scores 99/100, diagnosis: hair melting and slight facial misalignment during push-in |
+| MiniMax-H3 + Pika | video, 1024², 2-step draft, metal | **3282.2 s** | DiT 1811.3 + video VAE 1358.8; `corr=0.197`, stripe noise, review 3/100 — the 2-step file fails the 95-point gate |
 | MiniMax-Music3 | generate, 1 s, 2 steps, metal | 28.60 s | load 4.45 + global LM 12.72 + depth 6.51 + flow 2.33 + vocoder 2.57 |
 | MiniMax-Music3 | generate, 1 s, 2 steps, compact head + grouped QKV | **25.63 s** | load 4.18 + global LM 9.90 + depth 6.62 + flow 2.39 + vocoder 2.50; same-seed WAV byte-identical to the full-head/legacy-QKV A/B |
 | MiniMax-Music3 | `POST /v1/generate`, cold after text→music switch | 54.60 s | same 1 s / 2-step smoke job over HTTP; global LM 30.71 + depth 16.81 |

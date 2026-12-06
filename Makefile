@@ -24,7 +24,7 @@ SRCS = src/util.c src/json.c src/mem.c src/log.c src/logcap.c src/auth.c src/mod
        src/ds_prompt.c src/mm_model.c src/mm_engine.c src/mm_prompt.c \
        src/q35_model.c src/q35_engine.c src/q35_prompt.c src/q35_gpu.c src/q35_shader.c \
        src/h3.c src/h3_gpu.c src/h3_gpu.m \
-       src/h3v.c src/h3v_gpu.c src/h3v_gpu.m src/h3v_vae.c src/h3v_audio.c src/h3v_mp4.m \
+       src/h3v.c src/h3v_lora.c src/h3v_gpu.c src/h3v_gpu.m src/h3v_vae.c src/h3v_audio.c src/h3v_mp4.m \
        src/ik.c src/ik_vision.c src/ik_engine.c src/ik_prompt.c \
        src/wemm_prompt.c src/wemm_media.c src/wemm_model.c src/wemm_engine.c \
        src/wemm_vision.c src/wemm_audio.c src/wemm_decode.m \
@@ -44,7 +44,7 @@ HDRS = src/cwick.h src/util.h src/json.h src/log.h src/logcap.h src/auth.h src/m
        src/q35.h src/q35_engine.h src/q35_prompt.h src/q35_gpu.h src/h3.h src/h3_gpu.h \
        src/ik.h src/ik_engine.h src/ik_prompt.h src/wemm_media.h src/wemm_prompt.h \
        src/wemm.h src/wemm_engine.h src/wemm_vision.h src/wemm_audio.h src/wemm_decode.h \
-       src/h3v.h src/h3v_gpu.h src/h3v_internal.h \
+       src/h3v.h src/h3v_lora.h src/h3v_gpu.h src/h3v_internal.h \
        src/rt_torch.h src/rt_thinker.h src/rt_audio.h src/rt_dsp.h src/rt_hift.h src/rt_flow.h \
        src/rt_talker.h src/rt_vad.h src/rt_realtime.h src/ws.h
 
@@ -71,7 +71,7 @@ TEST_SRCS = src/util.c src/json.c src/mem.c src/log.c src/logcap.c src/auth.c sr
        src/ds_prompt.c src/mm_model.c src/mm_engine.c src/mm_prompt.c \
        src/q35_model.c src/q35_engine.c src/q35_prompt.c src/q35_gpu.c src/q35_shader.c \
             src/h3.c src/h3_gpu.c src/h3_gpu.m \
-            src/h3v.c src/h3v_gpu.c src/h3v_gpu.m src/h3v_vae.c src/h3v_audio.c src/h3v_mp4.m \
+            src/h3v.c src/h3v_lora.c src/h3v_gpu.c src/h3v_gpu.m src/h3v_vae.c src/h3v_audio.c src/h3v_mp4.m \
             src/ik.c src/ik_vision.c src/ik_engine.c src/ik_prompt.c \
        src/wemm_prompt.c src/wemm_media.c src/wemm_model.c src/wemm_engine.c \
        src/wemm_vision.c src/wemm_audio.c src/wemm_decode.m \
@@ -171,9 +171,24 @@ h3vmuxprobe: tools/h3vmuxprobe.c $(filter-out src/main.c,$(SRCS)) $(HDRS)
 	$(CC) $(CFLAGS) -o tools/h3vmuxprobe tools/h3vmuxprobe.c \
 		$(filter-out src/main.c,$(SRCS)) $(LDFLAGS)
 
+# Verify the TaoMate-R1 LoRA loader and activation-side update against the
+# real adapter shards, no base model needed.
+h3vloraprobe: tools/h3vloraprobe.c $(filter-out src/main.c,$(SRCS)) $(HDRS)
+	$(CC) $(CFLAGS) -o tools/h3vloraprobe tools/h3vloraprobe.c \
+		$(filter-out src/main.c,$(SRCS)) $(LDFLAGS)
+
+h3vloraperf: tools/h3vloraperf.c $(filter-out src/main.c,$(SRCS)) $(HDRS)
+	$(CC) $(CFLAGS) -o tools/h3vloraperf tools/h3vloraperf.c \
+		$(filter-out src/main.c,$(SRCS)) $(LDFLAGS)
+
 # Compile the video shader and compare its kernels with CPU loops, no weights.
 h3vgpuprobe: tools/h3vgpuprobe.c $(filter-out src/main.c,$(SRCS)) $(HDRS)
 	$(CC) $(CFLAGS) -o tools/h3vgpuprobe tools/h3vgpuprobe.c \
+		$(filter-out src/main.c,$(SRCS)) $(LDFLAGS)
+
+# Time the production video-DiT attention kernel at the real sequence shape.
+h3vattnbench: tools/h3vattnbench.c $(filter-out src/main.c,$(SRCS)) $(HDRS)
+	$(CC) $(CFLAGS) -o tools/h3vattnbench tools/h3vattnbench.c \
 		$(filter-out src/main.c,$(SRCS)) $(LDFLAGS)
 
 # Native WeMM-Video media-tower probe.
@@ -259,11 +274,11 @@ jevprobe: tools/jevprobe.c $(filter-out src/main.c,$(SRCS)) $(HDRS)
 clean:
 	rm -f cwick tests/test_cwick $(EMBED) tools/pf8probe tools/ds_gemvbench
 	rm -f tools/ds_run tools/ds_layertest tools/mm_decodeprobe tools/jevprobe
-	rm -f tools/h3vprobe tools/h3vencprobe tools/h3vmuxprobe tools/h3vgpuprobe
+	rm -f tools/h3vprobe tools/h3vencprobe tools/h3vmuxprobe tools/h3vgpuprobe tools/h3vattnbench tools/h3vloraprobe tools/h3vloraperf
 	rm -f tools/wemmprobe tools/wemmmediaprobe tools/yue2probe tools/yue2vaeprobe tools/yue2prefillprobe tools/yue2stepprobe tools/yue2attnbench
 	rm -rf /tmp/cwick-test-*
 
-.PHONY: test clean probe h3vprobe h3vencprobe h3vmuxprobe h3vgpuprobe wemmprobe wemmmediaprobe yue2probe yue2vaeprobe yue2prefillprobe yue2stepprobe musicprobe bench layercheck mmdecodeprobe jevprobe
+.PHONY: test clean probe h3vprobe h3vencprobe h3vmuxprobe h3vgpuprobe h3vattnbench h3vloraprobe h3vloraperf wemmprobe wemmmediaprobe yue2probe yue2vaeprobe yue2prefillprobe yue2stepprobe musicprobe bench layercheck mmdecodeprobe jevprobe
 
 # Drive the MiniMax-M3.1-Flash port on its own (see the header in the source).
 # bf16/fp16 dot-product throughput, one thread. Needs -march because bf16 is an

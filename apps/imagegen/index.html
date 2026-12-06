@@ -29,6 +29,10 @@
     <button class="step" data-step="2" role="tab" aria-selected="false">
       <span class="step-n">2</span><span class="step-t">生成视频<small>/v1/videos · 图生视频</small></span>
     </button>
+    <span class="step-line"></span>
+    <button class="step" data-step="3" role="tab" aria-selected="false">
+      <span class="step-n">3</span><span class="step-t">质量回评<small>/v1/systemone · WeMM · 目标 100</small></span>
+    </button>
   </nav>
 
   <!-- ============================ STEP 1 : IMAGE ============================ -->
@@ -185,6 +189,20 @@
           <input type="checkbox" id="useRef" checked>
           <span>把源图作为参考提交给 /v1/videos（image 字段 · 默认 Ref2VA）</span>
         </label>
+        <div class="opts lora-opts">
+          <label class="check">
+            <input type="checkbox" id="useLora" checked>
+            <span>启用 LoRA 加速</span>
+          </label>
+          <label class="field small">
+            <span class="lbl">适配器 <b>lora</b></span>
+            <select id="loraModel">
+              <option value="Pika-H3-Flex-Turbo-LoRA" selected>Pika-H3-Flex-Turbo-LoRA（Ref2VA · 2/4/8 步）</option>
+              <option value="TaoMate-R1">TaoMate-R1（Ref2VA · 3 步蒸馏）</option>
+            </select>
+          </label>
+        </div>
+        <p class="hint" id="loraHint">选择 LoRA 种类：Pika 按步数加载 2/4/8 步的 Ref2VA 融合适配器（BF16 权重在 Metal 上直接做增量）；TaoMate-R1 使用四状态蒸馏 sigma 网格并把步数固定为 3。画布与参考边长按输入图自适应；未找到适配器时回退基础 DiT。各阶段耗时与全链路数据由服务端打印到 stdout，可在日志页查看。</p>
         <p class="hint" id="videoHint">源图以 base64 随请求提交。视频接口默认用 Ref2VA 工作流的图像参考：服务端把它作为一张视觉图编入文本条件（Picture 1），连同视频提示词一起指导生成，不覆盖首帧 latent。可用 CWICK_H3V_REF_PRESENT=0 回退旧条件布局。</p>
 
         <div class="fastbar">
@@ -233,14 +251,19 @@
         <div class="opts steps-opts">
           <label class="field small">
             <span class="lbl">采样步数 <b>steps</b></span>
-            <input type="number" id="vsteps" value="30" min="1" max="30" step="1">
+            <select id="vsteps">
+              <option value="2">2 步 · 草稿</option>
+              <option value="4" selected>4 步 · 标准（推荐）</option>
+              <option value="8">8 步 · 高清</option>
+              <option value="30">30 步 · 基础模型完整质量</option>
+            </select>
           </label>
           <label class="field small">
             <span class="lbl">随机种子 <b>seed</b></span>
             <input type="number" id="vseed" value="42" min="0" step="1">
           </label>
         </div>
-        <p class="hint" id="stepsHint">步数越小越快、细节越粗略：30 步是完整质量，4 步用于本机快速验证。服务端把步数限制在 1–30；留空或 0 用默认值。</p>
+        <p class="hint" id="stepsHint">2/4/8 步分别加载对应融合适配器；30 步为基础模型完整质量（不加载适配器）。步数越小越快、细节越粗略。服务端把步数限制在 1–30。</p>
         <p class="hint" id="sizeHint">尺寸每轴 256–2560（上限为 2K，低于 4K）；配对档位都是 32 的整倍数，扩展档位中非对齐的尺寸由服务端向上取整到 32 的倍数；更大的请求（如 3840×2160）会被拒绝。像素越多细节越好，但 DiT 行数近似平方增长：2560×1440 全 30 步在数小时量级，先用下方「快速验证」档看效果。</p>
 
         <div class="actions">
@@ -285,6 +308,79 @@
             <button id="vclearHistory" class="link" type="button">清除</button>
           </div>
           <div id="vhistoryList" class="history-list"><p class="muted small">还没有生成记录。</p></div>
+        </div>
+      </section>
+
+    </main>
+  </section>
+
+  <!-- ============================ STEP 3 : WEMM QUALITY REVIEW ============================ -->
+  <section class="stage" id="stage3" hidden>
+    <main class="grid">
+      <section class="compose panel">
+        <div class="panel-head">
+          <h2>WeMM 视频质量回评</h2>
+          <span class="pill" id="reviewPill">等待视频</span>
+        </div>
+
+        <p class="hint">回评用多模态模型 <b>WeMM-Video-35BA3B</b> 通过 <code>/v1/systemone</code> 实际观看第二步生成的 mp4（抽帧 + 多模态 prefill），对画面清晰度、动作连贯性、无伪影与整体画质给出概率评分，三项均值 ×100。目标 <b>95 分</b>；未达标时按 WeMM 的改进建议改写视频提示词并重生成，循环迭代直到达标。</p>
+
+        <div class="review-target">
+          <div class="quality-score"><strong id="qScore">—</strong><span>/ 100 · 目标 100</span></div>
+          <div class="qmetas">
+            <span class="mono" id="qRound">第 0 轮</span>
+            <span class="mono" id="qElapsed">—</span>
+          </div>
+        </div>
+
+        <label class="field">
+          <span class="lbl">回评问题（noul 概率，可自定义提示方向）<b>state</b></span>
+          <textarea id="qState" rows="3">The attached short video was generated from a reference photo of a person. Judge only the visible frames: sharpness, natural motion, absence of artifacts, and overall realism. Report concrete defects.</textarea>
+        </label>
+
+        <div class="qcontrols">
+          <label class="check"><input type="checkbox" id="qAuto" checked> <span>未达 95 分时自动按建议改写提示词并迭代（最多 <b id="qMaxLbl">8</b> 轮）</span></label>
+          <div class="qrow">
+            <label class="field compact"><span class="lbl">最大迭代轮数</span><input type="number" id="qMaxRounds" value="8" min="1" max="20" step="1"></label>
+            <label class="field compact"><span class="lbl">每轮间隔（秒）</span><input type="number" id="qGap" value="2" min="0" max="60" step="1"></label>
+          </div>
+        </div>
+
+        <div class="actions">
+          <button id="qReview" class="btn primary" type="button">回评当前视频</button>
+          <button id="qIterate" class="btn" type="button">开始循环迭代</button>
+          <button id="qStop" class="btn" type="button" disabled>停止迭代</button>
+        </div>
+        <p class="hint" id="qNote">请先在第二步生成一个视频；生成完成后会自动带到此处。回评需要 resident 模型为 WeMM-Video-35BA3B（应用会自动热切换）。</p>
+        <p class="quality-error" id="qError" role="alert" hidden></p>
+      </section>
+
+      <section class="result panel">
+        <div class="panel-head">
+          <h2>回评详情与迭代记录</h2>
+          <span class="mono muted" id="qBest">最佳 —</span>
+        </div>
+
+        <div class="qpreview">
+          <video id="qVideo" controls playsinline hidden></video>
+          <div class="empty" id="qEmpty">暂无回评视频</div>
+        </div>
+
+        <div class="quality-block">
+          <h4>发现的问题</h4>
+          <ul class="quality-issues" id="qIssues"><li class="muted">暂无</li></ul>
+        </div>
+        <div class="quality-block">
+          <h4>改进建议</h4>
+          <p id="qSuggestion">暂无</p>
+        </div>
+
+        <div class="section">
+          <div class="panel-head small-head">
+            <h3>迭代历史</h3>
+            <button id="qClearHistory" class="link" type="button">清除</button>
+          </div>
+          <div id="qHistory" class="history-list"><p class="muted small">还没有回评记录。</p></div>
         </div>
       </section>
 

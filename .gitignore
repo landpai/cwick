@@ -140,6 +140,7 @@ Thumbs.db
 *~
 .workbuddy/
 .qoder/
+.taste-skill/
 
 # --- local secrets ---------------------------------------------------------
 .env

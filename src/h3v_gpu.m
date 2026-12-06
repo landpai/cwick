@@ -1017,6 +1017,57 @@ static size_t p_dec_scores_cap;
 static NSMutableArray<id<MTLBuffer>> *g_keep;
 static int g_bad;
 
+/* Metal dispatches -[MTLCommandBuffer didComplete] (and the storage teardown
+ * underneath it) on its own completion queue, asynchronously with respect to
+ * waitUntilCompleted(). Every GEMM below wraps its command buffer and its
+ * scratch MTLBuffers in a local autoreleasepool; if that pool drains before
+ * the completion queue has walked the buffer's resource list, the completion
+ * thread dereferences an Objective-C object that is already gone — SIGSEGV /
+ * objc_msgSend inside IOGPUMetalCommandBufferStorageReset, seen under long
+ * WeMM media prefills (thousands of tiny GEMM submissions). Retain bounded
+ * rings of the most recent buffers so they outlive any in-flight completion.
+ * The slots hold Objective-C objects only: no-copy views do not own the CPU
+ * pages, so this copies no weights, changes no math, and costs one pointer per
+ * slot. CWICK_H3V_CB_GUARD=0 restores the old (unguarded) behaviour for A/B. */
+#define H3VM_CB_RING 64
+#define H3VM_BUF_RING 256
+static id<MTLCommandBuffer> g_cb_ring[H3VM_CB_RING];
+static id<MTLBuffer> g_cb_buf_ring[H3VM_BUF_RING];
+static int g_cb_ring_pos;
+static int g_cb_buf_pos;
+static int g_cb_guard = -1;
+
+static int h3vm_cb_guard(void) {
+    if (g_cb_guard < 0) {
+        const char *e = getenv("CWICK_H3V_CB_GUARD");
+        g_cb_guard = (e && strcmp(e, "0") == 0) ? 0 : 1;
+    }
+    return g_cb_guard;
+}
+
+static void h3vm_retain_cb(id<MTLCommandBuffer> cb) {
+    if (!cb || !h3vm_cb_guard()) return;
+    g_cb_ring[g_cb_ring_pos] = cb;
+    g_cb_ring_pos = (g_cb_ring_pos + 1) % H3VM_CB_RING;
+}
+
+/* Scratch views created by h3vm_wrap(keep=0) are normally autoreleased inside
+ * the caller's pool. Keep a bounded set alive through the completion queue as
+ * well. Cleared together with the adopted weight spans on a model switch so a
+ * stale view over an unmapped shard is never retained. */
+static void h3vm_retain_tmp(id<MTLBuffer> b) {
+    if (!b || !h3vm_cb_guard()) return;
+    g_cb_buf_ring[g_cb_buf_pos] = b;
+    g_cb_buf_pos = (g_cb_buf_pos + 1) % H3VM_BUF_RING;
+}
+
+static void h3vm_cb_ring_clear(void) {
+    for (int i = 0; i < H3VM_CB_RING; i++) g_cb_ring[i] = nil;
+    for (int i = 0; i < H3VM_BUF_RING; i++) g_cb_buf_ring[i] = nil;
+    g_cb_ring_pos = 0;
+    g_cb_buf_pos = 0;
+}
+
 #define H3VM_SPANS 128
 typedef struct {
     const char *base;
@@ -1055,11 +1106,14 @@ static id<MTLBuffer> h3vm_wrap(const void *p, size_t len, NSUInteger *off, int k
                                          deallocator:nil];
     if (!b) return nil;
     if (keep) [g_keep addObject:b];
+    else h3vm_retain_tmp(b);
     *off = lead;
     return b;
 }
 
 void h3vm_views_release(void) {
+    /* Drop the retained scratch views before their CPU pages are unmapped. */
+    h3vm_cb_ring_clear();
     for (int i = 0; i < g_spans; i++) {
         g_span[i].buf = nil;
         g_span[i].base = NULL;
@@ -1151,6 +1205,7 @@ int h3vm_init(void) {
 
 void h3vm_shutdown(void) {
     @autoreleasepool {
+        h3vm_cb_ring_clear();
         p_gemm_bf16 = nil; p_gemm_f32 = nil; p_gemm_qkv = nil;
         p_gemm_bf16_small = nil; p_gemm_bf16_small_pair = nil;
         p_attn128 = nil; p_attn64 = nil;
@@ -1210,6 +1265,7 @@ static int h3vm_gemm(const float *a, const void *w, float *c,
         [e dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(H3VM_TG, 1, 1)];
         [e endEncoding];
         [cb commit];
+        h3vm_retain_cb(cb);
         [cb waitUntilCompleted];
         int ok = [cb status] == MTLCommandBufferStatusCompleted;
         ba = nil; bc = nil;
@@ -1283,6 +1339,7 @@ int h3vm_gemm_bf16_batch(const h3v_gpu_bf16_item *items, int n) {
         }
         [e endEncoding];
         [cb commit];
+        h3vm_retain_cb(cb);
         [cb waitUntilCompleted];
         int ok = [cb status] == MTLCommandBufferStatusCompleted && !cb.error;
         if (!ok)
@@ -1298,6 +1355,13 @@ int h3vm_gemm_bf16(const float *a, const void *w, float *c,
                      rows <= 16 ? p_gemm_bf16_small : p_gemm_bf16, 1, -1, 0, 0);
 }
 
+/* LoRA's second GEMM adds into the base projection already in C. */
+int h3vm_gemm_bf16_accum(const float *a, const void *w, float *c,
+                         int rows, int k, int cols, int lda, int ldc) {
+    return h3vm_gemm(a, w, c, rows, k, cols, cols, lda, ldc,
+                     rows <= 16 ? p_gemm_bf16_small : p_gemm_bf16, 1, -1, 0, 1);
+}
+
 int h3vm_gemm_bf16_qkv(const float *a, const void *w, float *c,
                        int rows, int k, int cols, int wrows, int lda, int ldc,
                        int part, int hd) {
@@ -1305,9 +1369,9 @@ int h3vm_gemm_bf16_qkv(const float *a, const void *w, float *c,
                      p_gemm_qkv, 1, part, hd, 0);
 }
 
-int h3vm_gemm_bf16_qkv3(const float *a, const void *w, float *q, float *k,
-                        float *v, int rows, int inner, int cols, int wrows,
-                        int lda, int ldc, int hd) {
+static int h3vm_gemm_qkv3_impl(const float *a, const void *w, float *q, float *k,
+                               float *v, int rows, int inner, int cols, int wrows,
+                               int lda, int ldc, int hd, int accum) {
     if (!g_dev || !p_gemm_qkv) return 0;
     @autoreleasepool {
         NSUInteger ao = 0, wo = 0, qo = 0, ko = 0, vo = 0;
@@ -1337,7 +1401,7 @@ int h3vm_gemm_bf16_qkv3(const float *a, const void *w, float *q, float *k,
         MTLSize grid = MTLSizeMake((NSUInteger)((cols + 63) / 64),
                                    (NSUInteger)((rows + 63) / 64), 1);
         for (int p = 0; p < 3; p++) {
-            h3vm_args ar = {rows, inner, cols, lda, ldc, (int64_t)wo, p, hd, 0};
+            h3vm_args ar = {rows, inner, cols, lda, ldc, (int64_t)wo, p, hd, accum};
             [e setComputePipelineState:p_gemm_qkv];
             [e setBuffer:ba offset:ao atIndex:0];
             [e setBuffer:bw offset:0 atIndex:1];
@@ -1347,9 +1411,24 @@ int h3vm_gemm_bf16_qkv3(const float *a, const void *w, float *q, float *k,
         }
         [e endEncoding];
         [cb commit];
+        h3vm_retain_cb(cb);
         [cb waitUntilCompleted];
         return [cb status] == MTLCommandBufferStatusCompleted && !cb.error;
     }
+}
+
+int h3vm_gemm_bf16_qkv3(const float *a, const void *w, float *q, float *k,
+                        float *v, int rows, int inner, int cols, int wrows,
+                        int lda, int ldc, int hd) {
+    return h3vm_gemm_qkv3_impl(a, w, q, k, v, rows, inner, cols, wrows,
+                               lda, ldc, hd, 0);
+}
+
+int h3vm_gemm_bf16_qkv3_accum(const float *a, const void *w, float *q, float *k,
+                              float *v, int rows, int inner, int cols, int wrows,
+                              int lda, int ldc, int hd) {
+    return h3vm_gemm_qkv3_impl(a, w, q, k, v, rows, inner, cols, wrows,
+                               lda, ldc, hd, 1);
 }
 
 int h3vm_gemm_f32(const float *a, const float *w, float *c,
@@ -1391,6 +1470,7 @@ int h3vm_swiglu(float *x, int64_t n, int64_t half, int legacy) {
         [e dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [e endEncoding];
         [cb commit];
+        h3vm_retain_cb(cb);
         [cb waitUntilCompleted];
         return [cb status] == MTLCommandBufferStatusCompleted && !cb.error;
     }
@@ -1427,6 +1507,7 @@ int h3vm_qk_prep(float *q, float *k, const float *wq, const float *wk,
         [e dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [e endEncoding];
         [cb commit];
+        h3vm_retain_cb(cb);
         [cb waitUntilCompleted];
         return [cb status] == MTLCommandBufferStatusCompleted && !cb.error;
     }
@@ -1439,7 +1520,15 @@ int h3vm_attention(const float *q, const float *k, const float *v, float *o,
     if (twopass < 0) {
         const char *online = getenv("CWICK_H3V_ATTN_ONLINE");
         const char *legacy = getenv("CWICK_H3V_ATTN_TWOPASS");
-        twopass = !(online && *online && strcmp(online, "0") != 0);
+        /* Single-operator probes (tools/h3vgpuprobe) showed a small worst-case
+         * error for online attention, but at full video depth the error
+         * compounds: with online as default a 256²/4-step run scored
+         * corr=0.044 (striped noise), while the two-pass path on the same
+         * binary, canvas, seed and prompt scored corr=0.917. Correctness wins
+         * over the ~30% kernel saving, so two-pass is the default again and
+         * online is opt-in via CWICK_H3V_ATTN_ONLINE=1 for further study. */
+        twopass = 1;
+        if (online && *online) twopass = strcmp(online, "1") != 0;
         if (legacy && *legacy) twopass = strcmp(legacy, "0") != 0;
     }
     id<MTLComputePipelineState> pipe = hd == 128
@@ -1469,6 +1558,7 @@ int h3vm_attention(const float *q, const float *k, const float *v, float *o,
         [e dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [e endEncoding];
         [cb commit];
+        h3vm_retain_cb(cb);
         [cb waitUntilCompleted];
         return [cb status] == MTLCommandBufferStatusCompleted;
     }
@@ -1535,6 +1625,7 @@ int h3vm_inkling_decode_attn(const float *q, const float *k, const float *v,
         [e endEncoding];
         const double prof_t1 = prof_time ? h3vm_now_s() : 0.0;
         [cb commit];
+        h3vm_retain_cb(cb);
         [cb waitUntilCompleted];
         if (prof_time)
             fprintf(stderr, "H3VATTN host=%.1fus wait=%.1fus gpu=%.1fus pos=%d\n",
@@ -1603,6 +1694,7 @@ int h3vm_inkling_prefill_attn(const float *q, const float *k, const float *v,
               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [e endEncoding];
         [cb commit];
+        h3vm_retain_cb(cb);
         [cb waitUntilCompleted];
         return [cb status] == MTLCommandBufferStatusCompleted && !cb.error;
     }

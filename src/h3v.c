@@ -26,16 +26,26 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #include "cwick.h"
 #include "h3.h"
 #include "h3v_gpu.h"
+#include "h3v_lora.h"
 #include "h3v_internal.h"
 #include "json.h"
 #include "log.h"
 #include "mem.h"
 #include "metrics.h"
 #include "util.h"
+
+/* Env-gated wall clock for the DiT phase breakdown. Reading it costs nothing
+ * unless CWICK_H3V_DIT_TIMING is set, which keeps the production path unchanged. */
+static double h3v_now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
+}
 
 /* ---- transformer shape (FL2VA/Ref2VA transformer/config.json) -------- */
 #define VD_LAYERS        50
@@ -285,9 +295,44 @@ struct h3v_model {
      * model_index.json `_minimax_h3.sigma_shift_scales` (video 12.0, audio
      * 3.0). Video previously used one hardcoded 12.0 for both streams. */
     float video_shift, audio_shift;
+    /* Optional LoRA adapter for Ref2VA. It belongs to a video generation
+     * request, not to the base model: the same pipeline renders with or
+     * without the adapter in one process. The adapter is opened lazily on the
+     * first request that asks for it and stays resident alongside the DiT.
+     * A banked adapter pins the 3-step sigma grid; a fused few-step adapter
+     * keeps the caller's budget and selects its matching file. */
+    h3v_lora *lora;
+    char lora_root[1024];
+    char lora_bank[16];
+    int lora_steps;             /* budget the resident fused file was opened for */
+    bool lora_on;               /* armed for the current in-flight job only */
     pthread_mutex_t lock;
     bool ready;
 };
+
+/* LoRA-wrapped projections. The adapter is opt-in: with none armed these are
+ * a direct pass-through to the base GEMM, so the 50-block loop keeps one code
+ * path. Each wrapper applies the small activation-side delta right after its
+ * base projection, before the gate/norm that consumes it. */
+static void h3v_gemm_lora(h3v_model *m, float *out, const float *x,
+                          const h3v_mat *w, int64_t n, const char *name) {
+    h3v_gemm(out, x, w, n);
+    if (m->lora_on) h3v_lora_apply(m->lora, out, x, w->cols, name, n);
+}
+
+static void h3v_gemm_s_lora(h3v_model *m, float *out, const float *x,
+                            int64_t xstride, const h3v_mat *w, int64_t n,
+                            const char *name) {
+    h3v_gemm_s(out, x, xstride, w, n);
+    if (m->lora_on) h3v_lora_apply(m->lora, out, x, xstride, name, n);
+}
+
+static void h3v_gemm_qkv_lora(h3v_model *m, float *q, float *k, float *v,
+                              const float *x, const h3v_mat *w, int64_t n,
+                              int64_t heads, int64_t hd, const char *name) {
+    h3v_gemm_qkv(q, k, v, x, w, n, heads, hd);
+    if (m->lora_on) h3v_lora_apply_qkv(m->lora, q, k, v, x, name, n, heads, hd);
+}
 
 static char *h3v_join(const char *a, const char *b) {
     size_t n = strlen(a) + strlen(b) + 2;
@@ -556,9 +601,14 @@ fail:
 
 void h3v_model_close(h3v_model *m) {
     if (!m) return;
+    /* Release the no-copy GPU spans over our shards BEFORE unmapping them.
+     * The h3vm span table is global and shared with every other Metal caller;
+     * leaving stale spans here poisons the next model that adopts weights. */
+    h3v_gpu_views_release();
     if (m->dit_open) cwick_safetensors_close(&m->dit);
     if (m->vae_open) cwick_safetensors_close(&m->vae);
     if (m->avae_open) cwick_safetensors_close(&m->avae);
+    h3v_lora_close(m->lora);
     pthread_mutex_destroy(&m->lock);
     free(m->root); free(m->variant); free(m->te_dir); free(m->tok_dir);
     free(m->dit_dir);
@@ -857,8 +907,14 @@ static bool h3v_refine(h3v_model *m, float *x, int64_t ntext, const float *cos,
 
         for (int64_t r = 0; r < ntext; r++)
             h3v_rmsnorm(tmp + r * D, x + r * D, w1, D, 1e-5f);
+        /* Build the adapter tensor names once for this refiner block. */
+        char lq[192], lo[192], lf1[192], lf2[192];
+        snprintf(lq, sizeof(lq), "token_refiner.blocks.%lld.attn.qkv_proj.weight", (long long)L);
+        snprintf(lo, sizeof(lo), "token_refiner.blocks.%lld.attn.out_proj.weight", (long long)L);
+        snprintf(lf1, sizeof(lf1), "token_refiner.blocks.%lld.mlp.fc1.weight", (long long)L);
+        snprintf(lf2, sizeof(lf2), "token_refiner.blocks.%lld.mlp.fc2.weight", (long long)L);
         if (h3v_legacy_layout()) {
-            h3v_gemm(qkv, tmp, &qw, ntext);
+            h3v_gemm_lora(m, qkv, tmp, &qw, ntext, lq);
             for (int64_t r = 0; r < ntext; r++) {
                 const float *src = qkv + r * 3 * QKV;
                 memcpy(q + r * QKV, src, (size_t)QKV * sizeof(float));
@@ -866,20 +922,20 @@ static bool h3v_refine(h3v_model *m, float *x, int64_t ntext, const float *cos,
                 memcpy(v + r * QKV, src + 2 * QKV, (size_t)QKV * sizeof(float));
             }
         } else {
-            h3v_gemm_qkv(q, k, v, tmp, &qw, ntext, VD_HEADS, VD_HEAD_DIM);
+            h3v_gemm_qkv_lora(m, q, k, v, tmp, &qw, ntext, VD_HEADS, VD_HEAD_DIM, lq);
         }
         h3v_qk_prep(q, ntext, wq, cos, sin, 0);
         h3v_qk_prep(k, ntext, wk, cos, sin, 0);
         h3v_attention(att, q, k, v, ntext, VD_HEADS, VD_HEAD_DIM, QKV);
-        h3v_gemm(o, att, &ow, ntext);
+        h3v_gemm_lora(m, o, att, &ow, ntext, lo);
         for (int64_t i = 0; i < ntext * D; i++) x[i] += o[i];
 
         for (int64_t r = 0; r < ntext; r++)
             h3v_rmsnorm(tmp + r * D, x + r * D, w2, D, 1e-5f);
-        h3v_gemm(hid, tmp, &f1, ntext);
+        h3v_gemm_lora(m, hid, tmp, &f1, ntext, lf1);
         for (int64_t r = 0; r < ntext; r++)
             h3v_swiglu(hid + r * 2 * F, F, F);
-        h3v_gemm_s(o, hid, 2 * F, &f2, ntext);
+        h3v_gemm_s_lora(m, o, hid, 2 * F, &f2, ntext, lf2);
         for (int64_t i = 0; i < ntext * D; i++) x[i] += o[i];
 
         free(w1); free(w2); free(wq); free(wk);
@@ -1172,11 +1228,14 @@ static bool h3v_dit_step(h3v_model *m, const float *cond, int64_t ntext,
     }
 
     const int block_stats = getenv("CWICK_H3V_BLOCKSTATS") != NULL;
+    const int dit_timing = getenv("CWICK_H3V_DIT_TIMING") != NULL;
+    double dtt[9] = {0};
 
     char name[192];
     for (int64_t L = 0; L < VD_LAYERS; L++) {
         const float *mod = mod_all +
             ((L * steps + step) * nts) * VD_ADALN_ROWS;
+        double dt = dit_timing ? h3v_now_ms() : 0.0;
         h3v_mat n1, n2, qw, ow, qn, kn, f1, f2;
         snprintf(name, sizeof(name), "blocks.%lld.norm1.weight", (long long)L);
         if (!h3v_mat_get(&m->dit, name, &n1, err)) goto done;
@@ -1194,6 +1253,13 @@ static bool h3v_dit_step(h3v_model *m, const float *cond, int64_t ntext,
         if (!h3v_mat_get(&m->dit, name, &f1, err)) goto done;
         snprintf(name, sizeof(name), "blocks.%lld.mlp.fc2.weight", (long long)L);
         if (!h3v_mat_get(&m->dit, name, &f2, err)) goto done;
+        /* Adapter tensor names for this block (the same strings with .lora_a
+         * / .lora_b suffixes). */
+        char lq[192], lo[192], lf1[192], lf2[192];
+        snprintf(lq, sizeof(lq), "blocks.%lld.attn.qkv_proj.weight", (long long)L);
+        snprintf(lo, sizeof(lo), "blocks.%lld.attn.out_proj.weight", (long long)L);
+        snprintf(lf1, sizeof(lf1), "blocks.%lld.mlp.fc1.weight", (long long)L);
+        snprintf(lf2, sizeof(lf2), "blocks.%lld.mlp.fc2.weight", (long long)L);
 
         float *w1 = h3v_vec(&n1), *w2 = h3v_vec(&n2);
         float *wq = h3v_vec(&qn), *wk = h3v_vec(&kn);
@@ -1206,8 +1272,9 @@ static bool h3v_dit_step(h3v_model *m, const float *cond, int64_t ntext,
             for (int64_t i = 0; i < D; i++)
                 tmp[r * D + i] = tmp[r * D + i] * (1.0f + sc[i]) + sh[i];
         }
+        if (dit_timing) { double n = h3v_now_ms(); dtt[0] += n - dt; dt = n; }
         if (h3v_legacy_layout()) {
-            h3v_gemm(qkv, tmp, &qw, seq);
+            h3v_gemm_lora(m, qkv, tmp, &qw, seq, lq);
             for (int64_t r = 0; r < seq; r++) {
                 const float *src = qkv + r * 3 * QKV;
                 memcpy(attn + r * QKV, src, (size_t)QKV * sizeof(float));
@@ -1215,19 +1282,22 @@ static bool h3v_dit_step(h3v_model *m, const float *cond, int64_t ntext,
                 memcpy(vbuf + r * QKV, src + 2 * QKV, (size_t)QKV * sizeof(float));
             }
         } else {
-            h3v_gemm_qkv(attn, kbuf, vbuf, tmp, &qw, seq, H, HD);
+            h3v_gemm_qkv_lora(m, attn, kbuf, vbuf, tmp, &qw, seq, H, HD, lq);
         }
+        if (dit_timing) { double n = h3v_now_ms(); dtt[1] += n - dt; dt = n; }
         if (!h3v_gpu_on() || !h3v_gpu_qk() ||
             !h3v_gpu_qk_prep(attn, kbuf, wq, wk, cos, sin, (int)seq,
                              (int)QKV, (int)H, (int)HD, 1, h3v_rope_mode())) {
             h3v_qk_prep(attn, seq, wq, cos, sin, 1);
             h3v_qk_prep(kbuf, seq, wk, cos, sin, 1);
         }
+        if (dit_timing) { double n = h3v_now_ms(); dtt[2] += n - dt; dt = n; }
         h3v_attention(prod, attn, kbuf, vbuf, seq, H, HD, QKV);
+        if (dit_timing) { double n = h3v_now_ms(); dtt[3] += n - dt; dt = n; }
         {
             /* out_proj and the attention gate */
             float *ao = h3v_f32(seq * D);
-            h3v_gemm(ao, prod, &ow, seq);
+            h3v_gemm_lora(m, ao, prod, &ow, seq, lo);
             if (block_stats && (L < 3 || L % 8 == 0 || L + 1 == VD_LAYERS)) {
                 double a2 = 0, t2 = 0, q2 = 0, x2 = 0, ss = 0, sh2 = 0, g2 = 0;
                 for (int64_t i = 0; i < seq * (int64_t)D; i++) {
@@ -1284,6 +1354,7 @@ static bool h3v_dit_step(h3v_model *m, const float *cond, int64_t ntext,
             free(ao);
         }
 
+        if (dit_timing) { double n = h3v_now_ms(); dtt[4] += n - dt; dt = n; }
         /* norm2 -> modulate -> SwiGLU -> gate2 -> residual */
         for (int64_t r = 0; r < seq; r++) {
             const float *sh = mod + H3V_MODROW(r, 3) * D;
@@ -1294,15 +1365,17 @@ static bool h3v_dit_step(h3v_model *m, const float *cond, int64_t ntext,
         }
         /* fc1 emits [gate | value] over 2*F columns; the SwiGLU keeps its
          * result in the first half of each row, so fc2 reads with stride 2*F. */
-        h3v_gemm(gate, tmp, &f1, seq);
+        if (dit_timing) { double n = h3v_now_ms(); dtt[5] += n - dt; dt = n; }
+        h3v_gemm_lora(m, gate, tmp, &f1, seq, lf1);
         {
             if (!h3v_gpu_on() || !h3v_gpu_swiglu_on() ||
                 !h3v_gpu_swiglu(gate, seq * F, F, h3v_legacy_layout())) {
                 for (int64_t r = 0; r < seq; r++)
                     h3v_swiglu(gate + r * 2 * F, F, F);
             }
+            if (dit_timing) { double n = h3v_now_ms(); dtt[6] += n - dt; dt = n; }
             float *mo = h3v_f32(seq * D);
-            h3v_gemm_s(mo, gate, 2 * F, &f2, seq);
+            h3v_gemm_s_lora(m, mo, gate, 2 * F, &f2, seq, lf2);
             {
                 const char *ems = getenv("CWICK_H3V_MLPSCALE");
                 if (ems && *ems) {
@@ -1326,6 +1399,7 @@ static bool h3v_dit_step(h3v_model *m, const float *cond, int64_t ntext,
                 for (int64_t i = 0; i < D; i++)
                     x[r * D + i] += g[i] * mo[r * D + i];
             }
+            if (dit_timing) { double n = h3v_now_ms(); dtt[7] += n - dt; dt = n; }
             free(mo);
         }
         free(w1); free(w2); free(wq); free(wk);
@@ -1339,6 +1413,12 @@ static bool h3v_dit_step(h3v_model *m, const float *cond, int64_t ntext,
         if (step == 0 && L == 0)
             CWICK_INFO("video", "dit block 0 done over %lld rows", (long long)seq);
     }
+
+    if (dit_timing)
+        CWICK_INFO("video", "DIT_TIMING step=%lld rows=%lld norm1=%.0f qkv=%.0f qk=%.0f "
+                   "attn=%.0f out=%.0f norm2=%.0f fc1=%.0f fc2=%.0f ms",
+                   (long long)step, (long long)seq, dtt[0], dtt[1], dtt[2], dtt[3],
+                   dtt[4], dtt[5], dtt[6], dtt[7]);
 
     /* final_layer: norm -> modulate -> split into video and audio velocity. */
     {
@@ -1455,6 +1535,33 @@ static void h3v_sigmas(int steps, float shift, float *sg) {
         double t = 1.0 - (double)i / (double)steps;
         sg[i] = (float)((shift * t) / (1.0 + (shift - 1.0) * t));
     }
+    sg[steps] = 0.0f;
+}
+
+/* TaoMate-R1 is a 3-step distilled adapter: its training schedule keeps only
+ * four sigma states (indices 0,16,33,49) from a 50-step time-shift grid. The
+ * base sampler above would walk a uniform 3-step grid, which lands between
+ * the states the adapter was distilled on and yields a blurry clip. With the
+ * adapter armed, replicate the distilled states so each Euler step goes
+ * exactly from one trained noise level to the next. */
+static void h3v_sigmas_r1(float shift, float *sg) {
+    static const int keep[4] = {0, 16, 33, 49};
+    for (int k = 0; k < 4; k++) {
+        double t = 1.0 - (double)keep[k] / 49.0;
+        sg[k] = (float)((shift * t) / (1.0 + (shift - 1.0) * t));
+    }
+    sg[3] = 0.0f;
+}
+
+/* The fused few-step files were distilled against ComfyUI's `simple`
+ * scheduler, i.e. a linear sigma ladder. Reusing the base shifted grid on a
+ * 2-step budget puts the only intermediate sigma at 0.923 instead of 0.5, so
+ * the second Euler step jumps almost the whole noise range and the decode is
+ * striped noise. Opt-in A/B switch; the base grid stays the default until the
+ * same-size measurement decides. */
+static void h3v_sigmas_simple(int steps, float *sg) {
+    for (int i = 0; i <= steps; i++)
+        sg[i] = (float)(1.0 - (double)i / (double)steps);
     sg[steps] = 0.0f;
 }
 
@@ -1671,7 +1778,7 @@ static unsigned char *h3v_resize_rgb(const unsigned char *src, int sw, int sh,
 static bool h3v_gen_impl(h3v_model *m, const char *prompt, const char *variant,
                          const unsigned char *ref_rgb, int ref_w, int ref_h,
                          int w, int h, int seconds, uint64_t seed,
-                         int steps_override,
+                         int steps_override, bool use_lora,
                          h3v_progress_fn cb, void *cbctx,
                          unsigned char **out, size_t *out_len, h3v_timing *tim,
                          cwick_error *err) {
@@ -1741,6 +1848,9 @@ static bool h3v_gen_impl(h3v_model *m, const char *prompt, const char *variant,
     }
     if (steps_override >= 1 && steps_override <= H3V_SAMPLE_STEPS)
         steps = steps_override;
+    /* A fused few-step adapter keeps the caller's 2/4/8-step budget: its file
+     * is chosen from that budget below. A banked adapter is pinned to three
+     * steps after it is opened, because its four sigma states are fixed. */
     t.frames = frames;
     t.width = cw; t.height = ch;
     t.steps = steps;
@@ -1945,11 +2055,78 @@ static bool h3v_gen_impl(h3v_model *m, const char *prompt, const char *variant,
      * step. If it does not fit under the ceiling, leave it as a lazy mapping
      * and let the kernel stream it from SSD on demand. */
     h3v_apply_residency(&m->dit, "DiT transformer");
+    /* Arm the adapter for this request. Loaded once and reused; a job that
+     * does not ask for it never pays the mmap. A banked adapter keeps its
+     * cold/warm roles; a fused few-step file is selected by the requested
+     * budget and stays resident for later jobs. */
+    m->lora_on = false;
+    if (use_lora) {
+        /* A fused adapter is tied to the budget it was distilled for: the
+         * 2/4/8-step files carry different sigma grids and different deltas.
+         * The first job used to load one file and every later job just reused
+         * it, so a 4-step file stayed armed while the sampler switched to a
+         * 2-step grid — total mismatch, corr 0.000. Reopen when the budget
+         * changes. Banked (directory) adapters are pinned to 3 steps and are
+         * unaffected by this. */
+        if (m->lora && m->lora_steps != steps &&
+            strcmp(h3v_lora_kind(m->lora), "directory") != 0) {
+            h3v_gpu_views_release();
+            h3v_lora_close(m->lora);
+            m->lora = NULL;
+        }
+        if (!m->lora && m->lora_root[0]) {
+            cwick_error le;
+            cwick_error_clear(&le);
+            m->lora = h3v_lora_open_steps(m->lora_root, steps, &le);
+            if (!m->lora) {
+                CWICK_INFO("video", "LoRA adapter unavailable (%s); "
+                           "falling back to base DiT", cwick_error_message(&le));
+            } else {
+                m->lora_steps = steps;
+            }
+        }
+        if (m->lora) {
+            const char *bank = m->lora_bank[0] ? m->lora_bank : "cold";
+            if (!h3v_lora_use_bank(m->lora, bank))
+                h3v_lora_use_bank(m->lora, "cold");
+            m->lora_on = h3v_lora_ready(m->lora);
+            bool banked = strcmp(h3v_lora_kind(m->lora), "directory") == 0;
+            if (m->lora_on && banked && steps != 3) {
+                steps = 3;      /* the bank was distilled on four sigma states */
+                t.steps = steps;
+            } else if (m->lora_on && !banked && steps != 2 && steps != 4 &&
+                       steps != 8) {
+                steps = 4;      /* fused files are trained on 2/4/8 states only */
+                t.steps = steps;
+            }
+            CWICK_INFO("video", "LoRA armed: kind=%s bank=%s, %d-step schedule, "
+                       "variant %s", h3v_lora_kind(m->lora),
+                       h3v_lora_bank(m->lora), steps, resolved);
+        }
+    }
     {
         float sg[H3V_SAMPLE_STEPS + 1], asg[H3V_SAMPLE_STEPS + 1];
         float ts[H3V_SAMPLE_STEPS], ats[H3V_SAMPLE_STEPS];
-        h3v_sigmas(steps, m->video_shift, sg);
-        h3v_sigmas(steps, m->audio_shift, asg);
+        bool banked_lora = m->lora_on &&
+            strcmp(h3v_lora_kind(m->lora), "directory") == 0;
+        if (banked_lora) {
+            h3v_sigmas_r1(m->video_shift, sg);
+            h3v_sigmas_r1(m->audio_shift, asg);
+        } else {
+            const char *esm = getenv("CWICK_H3V_SIGMA");
+            if (esm && strcmp(esm, "simple") == 0) {
+                h3v_sigmas_simple(steps, sg);
+                h3v_sigmas_simple(steps, asg);
+            } else {
+                h3v_sigmas(steps, m->video_shift, sg);
+                h3v_sigmas(steps, m->audio_shift, asg);
+            }
+        }
+        CWICK_INFO("video", "sigma grid=%s steps=%d video[0..1]=%.4f..%.4f",
+                   banked_lora ? "r1" :
+                   ((getenv("CWICK_H3V_SIGMA") &&
+                     strcmp(getenv("CWICK_H3V_SIGMA"), "simple") == 0) ? "simple" : "shifted"),
+                   steps, sg[0], sg[steps > 1 ? 1 : 0]);
         /* Timestep convention. The working image line uses t = 1 - sigma, and
          * the original video sampler did too. A one-step probe at sigma=0.9
          * appeared to favour t=sigma (corr 0.068 -> 0.290 vs -> 0.025), but it
@@ -2291,7 +2468,7 @@ bool h3v_generate(h3v_model *m, const char *prompt, int w, int h, int seconds,
                   unsigned char **out, size_t *out_len, h3v_timing *tim,
                   cwick_error *err) {
     return h3v_gen_impl(m, prompt, NULL, NULL, 0, 0, w, h, seconds, seed,
-                        0, cb, cbctx, out, out_len, tim, err);
+                        0, false, cb, cbctx, out, out_len, tim, err);
 }
 
 bool h3v_generate_i2v(h3v_model *m, const char *prompt,
@@ -2301,7 +2478,7 @@ bool h3v_generate_i2v(h3v_model *m, const char *prompt,
                       unsigned char **out, size_t *out_len, h3v_timing *tim,
                       cwick_error *err) {
     return h3v_gen_impl(m, prompt, NULL, ref_rgb, ref_w, ref_h, w, h, seconds,
-                        seed, 0, cb, cbctx, out, out_len, tim, err);
+                        seed, 0, false, cb, cbctx, out, out_len, tim, err);
 }
 
 bool h3v_generate_variant(h3v_model *m, const char *variant, const char *prompt,
@@ -2311,7 +2488,7 @@ bool h3v_generate_variant(h3v_model *m, const char *variant, const char *prompt,
                           unsigned char **out, size_t *out_len,
                           h3v_timing *tim, cwick_error *err) {
     return h3v_gen_impl(m, prompt, variant, ref_rgb, ref_w, ref_h, w, h,
-                        seconds, seed, 0, cb, cbctx, out, out_len, tim, err);
+                        seconds, seed, 0, false, cb, cbctx, out, out_len, tim, err);
 }
 
 bool h3v_generate_variant_steps(h3v_model *m, const char *variant,
@@ -2322,5 +2499,49 @@ bool h3v_generate_variant_steps(h3v_model *m, const char *variant,
                                 unsigned char **out, size_t *out_len,
                                 h3v_timing *tim, cwick_error *err) {
     return h3v_gen_impl(m, prompt, variant, ref_rgb, ref_w, ref_h, w, h,
-                        seconds, seed, steps, cb, cbctx, out, out_len, tim, err);
+                        seconds, seed, steps, false, cb, cbctx, out, out_len, tim, err);
+}
+
+bool h3v_model_set_lora(h3v_model *m, const char *root, const char *bank) {
+    if (!m) return false;
+    if (bank && *bank && strcmp(bank, "cold") != 0 && strcmp(bank, "warm") != 0 &&
+        strcmp(bank, "fused") != 0) return false;
+    bool change = !root || !m->lora_root[0] || strcmp(root, m->lora_root) != 0;
+    if (root && *root) {
+        if (strlen(root) >= sizeof(m->lora_root)) return false;
+        snprintf(m->lora_root, sizeof(m->lora_root), "%s", root);
+    } else {
+        m->lora_root[0] = 0;
+    }
+    if (change && m->lora) {
+        /* The adapter mapping is registered with Metal as a no-copy span;
+         * drop those spans before unmapping it. */
+        h3v_gpu_views_release();
+        h3v_lora_close(m->lora);
+        m->lora = NULL;
+        m->lora_steps = 0;
+        m->lora_on = false;
+    }
+    snprintf(m->lora_bank, sizeof(m->lora_bank), "%s", bank && *bank ? bank : "cold");
+    return true;
+}
+
+const char *h3v_model_lora_bank(const h3v_model *m) {
+    return m && m->lora_on ? h3v_lora_bank(m->lora) : "none";
+}
+
+const char *h3v_model_lora_kind(const h3v_model *m) {
+    return m && m->lora_on ? h3v_lora_kind(m->lora) : "none";
+}
+
+bool h3v_generate_variant_lora(h3v_model *m, const char *variant,
+                               const char *prompt,
+                               const unsigned char *ref_rgb, int ref_w, int ref_h,
+                               int w, int h, int seconds, uint64_t seed, int steps,
+                               bool use_lora,
+                               h3v_progress_fn cb, void *cbctx,
+                               unsigned char **out, size_t *out_len,
+                               h3v_timing *tim, cwick_error *err) {
+    return h3v_gen_impl(m, prompt, variant, ref_rgb, ref_w, ref_h, w, h,
+                        seconds, seed, steps, use_lora, cb, cbctx, out, out_len, tim, err);
 }

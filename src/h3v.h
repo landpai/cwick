@@ -188,6 +188,33 @@ bool h3v_generate_variant_steps(h3v_model *m, const char *variant,
                                 unsigned char **out, size_t *out_len,
                                 h3v_timing *tim, cwick_error *err);
 
+/* Configure the optional TaoMate-R1 LoRA adapter on an open video model.
+ * `root` is the adapter directory (holds config.json and cold/, warm/); an
+ * empty root disables it. `bank` is "cold" (opening chunk, the default) or
+ * "warm" (continuation chunks). These are process-wide settings for the
+ * model, applied to subsequent generate calls; use h3v_generate_variant_lora
+ * to arm it per job. Returns false only when a non-empty bank is invalid. */
+bool h3v_model_set_lora(h3v_model *m, const char *root, const char *bank);
+
+/* Generation with a per-job LoRA switch. With `use_lora` true the adapter
+ * configured on the model is armed, steps are pinned to 3, and the distilled
+ * 4-state sigma schedule is used. With false this is identical to
+ * h3v_generate_variant_steps. */
+bool h3v_generate_variant_lora(h3v_model *m, const char *variant,
+                               const char *prompt,
+                               const unsigned char *ref_rgb, int ref_w, int ref_h,
+                               int w, int h, int seconds, uint64_t seed, int steps,
+                               bool use_lora,
+                               h3v_progress_fn cb, void *cbctx,
+                               unsigned char **out, size_t *out_len,
+                               h3v_timing *tim, cwick_error *err);
+
+/* Adapter identity of the last armed bank, or "none". For the stdout/job
+ * progress log. */
+const char *h3v_model_lora_bank(const h3v_model *m);
+/* "fused" / "directory" / "none" — which on-disk adapter layout is armed. */
+const char *h3v_model_lora_kind(const h3v_model *m);
+
 void h3v_mp4_free(unsigned char *p);
 
 /* Frame count for a requested duration, already rounded up to whole clips.

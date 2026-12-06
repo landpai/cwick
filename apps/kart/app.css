@@ -3,21 +3,21 @@
  * language matches the other cwick apps (dark panel page, canvas stage on the
  * left, telemetry column on the right). */
 :root {
-  --bg: #070a0f;
-  --panel: #0f141c;
-  --panel-2: #151b25;
-  --line: #202836;
-  --line-soft: #171d27;
-  --text: #e9edf4;
-  --muted: #8a94a6;
-  --faint: #596173;
-  --accent: #56d8ff;
-  --accent-soft: rgba(86, 216, 255, 0.12);
+  --bg: #161c1a;
+  --panel: #1f2725;
+  --panel-2: #242d2a;
+  --line: #38443f;
+  --line-soft: #2a332f;
+  --text: #e3e2da;
+  --muted: #a3aaa2;
+  --faint: #8d9a92;
+  --accent: #c2d8c0;
+  --accent-soft: rgba(194, 216, 192, 0.12);
   --pink: #ff7fd0;
-  --green: #3ddc97;
-  --amber: #f5b95c;
-  --red: #ff6f7d;
-  --violet: #a78bfa;
+  --green: #8fd1a8;
+  --amber: #d9c187;
+  --red: #df938c;
+  --violet: #b9b0d8;
   --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
   --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter",
           "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
@@ -42,7 +42,7 @@ button, select { font: inherit; color: inherit; }
 .head {
   display: flex; align-items: center; gap: 16px;
   padding: 12px 18px; border-bottom: 1px solid var(--line);
-  background: linear-gradient(180deg, #0d1219, #0a0e14);
+  background: linear-gradient(180deg, #141a18, #0c100f);
 }
 .back { color: var(--muted); font-size: 13px; white-space: nowrap; }
 .back:hover { color: var(--text); text-decoration: none; }
@@ -62,7 +62,7 @@ button, select { font: inherit; color: inherit; }
 }
 .screen {
   position: relative; border: 1px solid var(--line); border-radius: 14px;
-  overflow: hidden; background: #04070b; min-height: 0;
+  overflow: hidden; background: #080b0a; min-height: 0;
   box-shadow: 0 18px 50px -30px #000 inset;
 }
 #cv { display: block; width: 100%; height: 100%; }
@@ -102,7 +102,7 @@ button, select { font: inherit; color: inherit; }
 .panel .keys { color: var(--faint); font-size: 12px; margin: 14px 0 0; }
 #btnStart {
   margin-top: 16px; padding: 11px 26px; border: 0; border-radius: 10px;
-  background: linear-gradient(180deg, #63deff, #2ea8d6); color: #04121a;
+  background: linear-gradient(180deg, #63deff, #2ea8d6); color: #0c1a17;
   font-weight: 700; cursor: pointer;
 }
 #btnStart:hover { filter: brightness(1.08); }
@@ -131,14 +131,14 @@ button, select { font: inherit; color: inherit; }
   padding: 6px 12px; border-radius: 8px; cursor: pointer; font-size: 12px;
   border: 1px solid var(--line); background: rgba(10, 14, 20, 0.9); color: var(--muted);
 }
-.ghost:hover { color: var(--text); border-color: #2b3546; }
+.ghost:hover { color: var(--text); border-color: #323d37; }
 .ghost.wide { width: 100%; margin-top: 10px; }
 
 /* ----------------------------------------------------------------- side --- */
 .side {
   display: flex; flex-direction: column; min-height: 0;
   border: 1px solid var(--line); border-radius: 14px; overflow: hidden;
-  background: linear-gradient(180deg, #0e131b, #0b0f16);
+  background: linear-gradient(180deg, #141a17, #101613);
 }
 .side-head {
   display: flex; align-items: flex-start; justify-content: space-between;
@@ -176,7 +176,7 @@ button, select { font: inherit; color: inherit; }
 
 .bars { display: flex; flex-direction: column; gap: 6px; }
 .bar-row { display: grid; grid-template-columns: 46px 1fr 26px; gap: 8px; align-items: center; font-size: 11px; color: var(--muted); }
-.bar { height: 6px; border-radius: 3px; background: #1b2230; overflow: hidden; }
+.bar { height: 6px; border-radius: 3px; background: #232c29; overflow: hidden; }
 .bar i { display: block; height: 100%; border-radius: 3px; transition: width 0.3s; }
 .bar-row b { text-align: right; font-variant-numeric: tabular-nums; color: var(--text); font-weight: 600; }
 
@@ -189,7 +189,7 @@ button, select { font: inherit; color: inherit; }
 .feed { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; min-height: 60px; }
 .feed li {
   font-family: var(--mono); font-size: 11px; line-height: 1.5; color: var(--muted);
-  padding: 6px 8px; border-radius: 7px; background: #0d131b;
+  padding: 6px 8px; border-radius: 7px; background: #131a17;
   border-left: 2px solid var(--line);
 }
 .feed li b { color: var(--text); font-weight: 600; }
@@ -205,8 +205,8 @@ button, select { font: inherit; color: inherit; }
   background: var(--panel); cursor: pointer; font-size: 11.5px; color: var(--muted);
   display: flex; justify-content: space-between; gap: 8px;
 }
-.games li:hover { border-color: #2a3444; }
-.games li.on { border-color: rgba(86, 216, 255, 0.45); background: #101a24; }
+.games li:hover { border-color: #303b35; }
+.games li.on { border-color: rgba(86, 216, 255, 0.45); background: #18201d; }
 .games li b { color: var(--text); font-weight: 600; }
 .games li span { font-variant-numeric: tabular-nums; }
 
@@ -268,10 +268,34 @@ button, select { font: inherit; color: inherit; }
 .share-link { display: flex; align-items: center; gap: 8px; width: 100%; }
 .share-link code { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
   white-space: nowrap; text-align: left; font-size: 10.5px; padding: 7px 9px;
-  border: 1px solid var(--line-soft); border-radius: 8px; background: #080b11;
-  color: #c3cede; }
+  border: 1px solid var(--line-soft); border-radius: 8px; background: #0e1311;
+  color: #d0ddd4; }
 .share-note { margin: 0; color: var(--faint); font-size: 10.5px; line-height: 1.6; }
 .share-note.bad { color: var(--amber); }
 /* the header is a flex row without wrap: the button keeps its width and the
  * title gives way, which is what keeps it on one line at 900-1100 px */
 #share { flex: 0 0 auto; white-space: nowrap; }
+
+/* ---- Obsidian precision pass (shared polish) ---- */
+* { scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+*::-webkit-scrollbar { width: 8px; height: 8px; }
+*::-webkit-scrollbar-track { background: transparent; }
+*::-webkit-scrollbar-thumb {
+  background: var(--line); border-radius: 99px;
+  border: 2px solid transparent; background-clip: padding-box;
+}
+*::-webkit-scrollbar-thumb:hover { background: var(--faint); background-clip: padding-box; }
+button:focus-visible, a:focus-visible, input:focus-visible,
+select:focus-visible, textarea:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}
+.mono, .card-value, .pill { font-variant-numeric: tabular-nums; }
+
+/* ---- Layout pass: shared content grid (no DOM/JS changes) ---- */
+:root { --app-max: 1320px; --app-gutter: 26px; --app-gap: 18px; }
+.app { max-width: var(--app-max); margin-inline: auto; padding-inline: var(--app-gutter); }
+.grid, .layout, .body { gap: var(--app-gap); }
+@media (max-width: 900px) {
+  :root { --app-gutter: 16px; --app-gap: 12px; }
+  .app { padding-inline: var(--app-gutter); }
+}

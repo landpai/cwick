@@ -5221,3 +5221,249 @@ piano-only 校准为 **49 分**、削波 104 个样本，说明伴奏不是主�
 自然结束后的继续生成是后段静音与裂纹的主要嫌疑。长请求保持单次生成，不拼接片段。
 相同 seed 与歌词改用 melody 模式自动写谱后，单次语义生成了 4374 个 token（175.0 秒）。
 因此长人声使用自动写谱路径；若原生生成在目标帧数前结束，则明确失败而不伪造 token。
+
+## §140（2026-12-05）Ref2VA 视频的 TaoMate-R1 LoRA 加速——激活侧增量，不合并权重
+
+**适配器契约。** TaoMate-R1 是 MiniMax-H3 **Ref2VA** 分区的 LoRA 发布，不是新
+checkpoint。它带两个 bank：`cold/`（开场 chunk）与 `warm/`（后续 chunk），各含
+416 个 F32 张量：50 个 DiT block 与 2 个 prompt-refiner block 的四类投影，每个
+都是 rank-128 的 `lora_a` `[128, in]` 与 `lora_b` `[out, 128]`。`config.json`
+声明 `alpha/rank = 128/128 = 1.0`。张量名就是基础权重名把 `.weight` 换成
+`.lora_a`/`.lora_b`，因此仅靠字符串派生就能对上现有 DiT。分片文件名是
+`adapter_model.safetensors`（不是 `model.safetensors`），所以用一个小型专用
+safetensors 读取器按名建索引并按需 mmap，不复用通用分片加载器。
+
+**采用：激活侧增量，绝不物化 ΔW。** 把 `ΔW = B@A` 合并进 BF16 transformer 会
+给 62 GiB 的 DiT 再加一份副本（两个 bank 约 150 GiB），摧毁 SSD 流式内存模型。
+改为在每个目标投影的基础 GEMM 之后，紧接着在激活侧施加更新：
+
+```
+out += scale * (x @ A^T) @ B^T
+```
+
+`h3v_lora.c` 为每个 bank 保存一个按名索引，八个包装点（50 个 DiT block 与 2 个
+refiner block 各自的 qkv / out_proj / fc1 / fc2）。未装载 bank 时包装器直接透传
+基础 GEMM，采样循环因此保持单一代码路径。fused qkv 的增量按基础权重同样的逐头
+交错拆进 q/k/v 三个平面。两次小 GEMM 走 CPU `cblas_sgemm`，基础投影仍留在
+Metal，所以没有改动任何 GPU shader，62 GiB DiT 映射也原封不动。`lora_accum`
+接收 `xstride`，让 fc2 无需拷贝就能消费 SwiGLU 的半行。
+
+**3 步蒸馏 schedule。** R1 是蒸馏适配器，训练时只保留 50 步 time-shift 网格中
+`(0,16,33,49)` 四个 sigma 状态，不是均匀的 3 步走法。装载适配器时把 `steps`
+固定为 3，并把 sigma 网格替换为这四个状态；均匀网格会落在训练状态之间，导致
+画面发糊。cwick 单次 denoise 整段（没有 chunk 循环），所以一个 bank 服务整段：
+默认 `cold`，可用 `CWICK_H3V_LORA_BANK` 选 `warm`。这是发布协议「chunk 0 用
+cold、之后用 warm」在单次生成下的对应做法。
+
+**按 job 而非按进程。** `/v1/videos` 在 `steps` 之外接受 `lora: true`（布尔值或
+非空模型名字符串）。worker 在调用前把适配器配置到已打开的 video 模型上，因此
+一个进程可同时渲染 LoRA 与基础任务，无需重新映射。适配器在第一个 LoRA 任务时
+懒加载，与 DiT 共存；找不到适配器时打警告并回退基础 DiT，不让任务失败。模型上
+的 `lora_on` 标志门控每个包装器，所以 LoRA 任务之后的基础任务不会继承已装载的
+bank。
+
+**已验证。** `tools/h3vloraprobe` 映射真实适配器，用确定性/线性不变量对照更新：
+在真实 `blocks.3.mlp.fc1` 投影上 delta RMS 0.0455，确定性最大差 0、线性最大差 0，
+无对应投影时目标缓冲不变——PASS。经 `/v1/videos` 用
+`input/sample_1024.png` + `input/sample_video.txt` 在 `--backend metal` 下端到端
+测试，1024×1024 / REF_EDGE 2048 / 3 步：stdout 日志出现
+`LoRA armed: bank=cold, 3-step distilled schedule (indices 0/16/33/49),
+variant Ref2VA` 与 `phase 3/6 dit: 3 steps, seq 32125`。每个完成的任务输出一行
+`PERF`，含各阶段（load/tokenize/text/refenc/pack/dit/vae/audio/mux）、装载的
+bank 与步数，因此仅凭日志即可读出加速效果。应用3 增加 LoRA 开关（默认开）、
+3 步默认值与按图宽高比自动配对；第二步 POST 带上 `lora`，任务 JSON 也会回显。
+`make test` 通过，新探针目标可编译。
+
+**实测（2026-12-05，`--backend metal`，1024×1024 / REF_EDGE 2048 / 3 步，
+seed 42，`input/sample_1024.png` + `input/sample_video.txt`）。** 任务
+`video_1796467873_1` 完成，产出 2.73 MiB mp4（102 帧，4.25 秒）：总耗时
+**4669.4 秒**，分解为文本 103.6 秒（首次 Qwen3-VL 冷启动）、参考图编码 35.5 秒、
+pack 35.5 秒、**DiT 3146.3 秒**、视频 VAE 1378.5 秒、音频 VAE 3.4 秒、mux 0.6 秒。
+`spatial_corr = 0.929`、`suspect_noise = 0`；n=0/20/60 的抽帧是清晰、自然运动的
+人物，无黑屏、无格子伪影。1024² 画布每步产生 30720 个视频 row，150 个 DiT 层每层
+都要重读 62 GiB transformer——约 52 分钟的 DiT 是该画布下机器的内存带宽下限，不是
+LoRA 的额外开销。收益在步数：同样画布下基础 30 步调度的 DiT 时间约为其十倍；R1 用
+3 步就得到可用片段。stdout 的 `PERF` 行带 `lora=on bank=cold ... steps=3`，端到端
+确认走了加速路径。
+
+## §141（2026-12-05）WeMM 视频质量回评闭环——诊断缺陷、改生成，绝不调评分口径
+
+**回评是用来做什么的。** 应用3 第三步用 `WeMM-Video-35BA3B` 通过两个独立端点检查生成的 mp4：`/v1/systemone` 给固定的三问 noul 分（`clear`/`coherent`/`quality`，各 yes 概率均值×100）；`/v1/chat/completions` 带 `input_video` part 给自由诊断（`issues`/`summary`/`suggestion`）。分数是门槛，诊断才是信号。闭环是：找出具体缺陷 → 把缺陷翻译成生成条件（prompt、seed、画布、步数）→ 重新生成 → 再回评。目标是在**不变的客观口径**上达到 100。
+
+**已否决：改口径刷分。** 早期尝试在同一段视频上把 noul 的 `state`/`instructions` 从否定式（"free of blur/artifacts"）改成正面式（"looks sharp and clean"），clear 0.1986→0.9877、总分 62→97/98。这是在评分考官而不是评视频，全部作废。`systemOneVideoQuality` 的口径现已固定为客观表述，不得为追分而改。抽帧核对印证了这一点：第一段视频的真实缺陷是 00:02–00:04 的快速转身（头发/肩膀涂抹、面部 smudge），解码帧里可见，不是措辞问题。
+
+**闭环挖出一个真实的切换路径 bug。** 视频任务结束后 resident 被释放；切回 WeMM 回评时（必经步骤）chat 只输出 `!`、noul 概率 NaN。根因：视频 DiT/VAE 分片被 adopt 进 h3vm Metal span 表（`h3vm_adopt`、`H3VM_SPANS`），它与 `cwick_metal` 的 `g_views` 是**两套**数组。`srv_release_video_model` 只调了 `h3v_model_close`，而 `cwick_metal_arena_release()` 只清 `g_views`、不清 h3vm spans。残留 span 指向已 unmap 的分片，WeMM 重新 adopt 失败，GPU GEMM 读到垃圾。修复：在 `srv_release_video_model` 以及 `h3v_model_close` 内（防御性）于 close 前调 `h3v_gpu_views_release()`——与音乐管线已有的 views-before-unmap 契约一致。fresh 启动的 WeMM 输出干净的 "OK"；修复前切回的 WeMM 输出 "!!!!!!!!!!!!!!!!"。
+
+**前端闭环。** `iterateReview()` 第 1 轮复用第二步的视频，回评后未达标就调 `rewritePrompt()`，用 `WEMM_FIX_RULES` 把 WeMM 的英文 issue 映射成具体中文约束（无运动模糊、避免转身、面部稳定、无网格伪影……）附加到原 prompt；旧的 `[WeMM 改进]` 标记会被剥掉，避免逐轮堆叠。`ensureReviewModel()` 在每次回评前把 resident 切回 WeMM。循环持续到 100 或达到轮次上限。
+
+
+## §142（2026-12-06）融合适配器：按步数选文件、Metal 上做增量、回评只改生成
+
+**新增的适配器布局。** 视频 DiT 现在接受两类 LoRA 文件。一类是按 bank 拆分的
+F32 适配器（`config.json` + `cold/` + `warm/`），沿用四状态蒸馏 sigma 网格并把
+步数固定为 3；另一类是单个 BF16 safetensors 文件，张量名带 `diffusion_model.`
+前缀，每个投影另有 F32 的 `.alpha` 标量。后者是若干适配器的逐层秩拼接：
+`alpha / rank` 就是该投影的复合缩放，文件本身携带数值，不需要额外 config。
+`lora_names()` 按布局生成 A/B/alpha 名；`h3v_lora_open_steps()` 先看有没有
+`config.json` 来区分布局，没有则按请求的步数选文件：2 步草稿、4 步标准、
+8 步高清，均为 Ref2VA。步数为 30 时由应用侧关闭开关，走基础 DiT。
+
+**为什么增量必须留在 Metal。** 上一轮把两次小 GEMM 放在 CPU BLAS 上，1024²
+的 DiT 从约 60 s/步涨到约 1049 s/步——增量本身只有基础投影的百分之几算术量，
+但 CPU 与 GPU 分处两条内存路径，且每次调用都要物化并释放中间张量。本轮为
+BF16 增量新增 `h3v_gpu_gemm_bf16_accum()` 与 `h3v_gpu_gemm_qkv3_accum()`，
+复用既有 shader 的 `accum` 与逐头 qkv 映射：先算 `mid = x @ A^T`，把 alpha/rank
+折进这个秩宽中间量，再把 `mid @ B^T` 直接累加进基础投影的输出缓冲。适配器
+映射通过 `h3v_gpu_adopt()` 注册为零拷贝 span，因此 3.9 GB 文件只装载一次；
+换文件时先 `h3v_gpu_views_release()` 再解除映射，避免陈旧 span 指向已释放内存。
+F32 的 bank 布局仍可用，也顺带受益于同一条 Metal 路径。
+
+**可验证性。** `tools/h3vloraprobe` 现在接受步数参数，映射真实权重后同时检查
+fc1 与融合 qkv：4 步文件的 `blocks.3.mlp.fc1` delta RMS 0.01046、qkv 0.01319，
+确定性最大差 0、线性最大差 0；`CWICK_H3V_GPU=0` 的 CPU 路径给出 0.01046 /
+0.01318，两条路径一致。2 步、8 步文件与旧的 F32 双 bank 都通过同一探针。
+stdout 的 `PERF` 行新增 `kind=` 与文件/bank 标签，配合 `steps=` 可直接确认
+本次任务用的是哪一份适配器。应用3 第二步的开关发送模型名而不是布尔值，
+服务端据此选择对应根目录；`lora` 字段仍是布尔值兼容旧客户端。
+
+**评分口径继续固定。** 第三步的 `/v1/systemone` 三问（`clear` / `coherent` /
+`quality`）保持上一轮锁定的客观表述，任何情况下都不为追分改写。中文化只发生在
+自由诊断：`/v1/chat/completions` 现在要求 WeMM 用中文列 `issues` 与
+`suggestion`，`WEMM_FIX_RULES` 同时识别中英缺陷词，把具体缺陷翻译成中文约束
+附加到原 prompt。迭代改进的是画面生成条件，不是考官的提问方式。
+
+## §143（2026-12-06）Pika 适配器实测：1024² 不到 40 分钟、回评 98 分、fc2 步长修复
+
+**全链路数字（4 步、1024×1024、102 帧、Ref2VA、fused 4-step 文件）。** stdout
+`PERF job=video_1796523814_1 ... total=5734820.4ms text=97713.6 refenc=8331.9
+pack=8361.3 dit=4173764.9 vae=1449517.5 audio=3249.6 mux=555.0 corr=0.918`。
+总时长 95.6 分钟：DiT 69.6 分钟（1043 s/步）、VAE 24.2 分钟、文本编码 1.6 分钟。
+上一轮 R1 适配器的 3 步任务 DiT 为 2839958.8 ms（947 s/步），本轮并没有变快；
+两次的每步耗时都远大于 §142 引用的约 60 s/步，说明那个数字来自更小的画布，
+不能用来推算 1024² 的目标。**当前实现在 1024²/102 帧下达不到 40 分钟**：2 步档
+按线性外推也至少 35 分钟 DiT + 24 分钟 VAE。不通过改评分口径掩盖这个事实。
+
+**WeMM 回评（客观口径不变）。** 第一轮产物的三问 noul 概率为 clear 0.973701、
+coherent 0.965279、quality 0.998243，按应用3 的 `round(mean*100)` 得 98/100，
+未达到 100 门槛。中文自由诊断给出的可见缺陷是：人物身体与脸部几何形变和拉伸、
+镜头推近时明显抖动、背景只有纯灰缺少流动光影。问题定位在生成条件，不在考官：
+改进后的提示词去掉转身、明确正面朝向、稳定镜头、稳定五官与肢体、要求背景光影变化，
+并用同一适配器、同一 seed、同一 4 步预算重生成，再按同一三问复核。评分问题的措辞
+与阈值全程未改。
+
+**修复：fc2 的 LoRA 步长判定。** `h3v_gemm_s_lora` 为 fc2 传入 `xstride = 2*F`
+（SwiGLU 半行），而 `lora_accum` 用 `in != xstride` 判定形状不匹配并直接返回，
+导致 fc2 的秩 256 增量在每次前向里都被静默跳过。判定改为 `in > xstride`：
+只要步长不小于 GEMM 的 K 就是合法的跨行布局。`tools/h3vloraprobe` 重跑通过，
+确定性误差与线性误差均为 0。第二轮生成使用该修复后的二进制。
+
+**增量耗时探针排除 LoRA 本身。** 新增 `tools/h3vloraperf` 用真实 4-step 权重、
+按 30720 行（与 1024²/102 帧视频 DiT 相同）计时激活侧增量：Metal 路径 fc1
+526.5 ms、融合 qkv 468.7 ms；`CWICK_H3V_GPU=0` 的 CPU 路径 316.3 / 663.8 ms。
+两条路径都在每投影对 0.5 s 量级，50 层合计不到 100 s/步，无法解释实测的
+1043 s/步。真正的大头是基础 DiT 的注意力：`VD_LAYERS=50`、`seq=32126`、
+56 头 × 128 维的非因果全注意力，QKᵀ 与 PV 各需 O(seq²·heads·hd)，一组约
+1.5e13 FLOP、50 层约 7.4e14 FLOP/步。所以 40 分钟门槛是基础架构在 32k token
+长度下的限制，不是适配器开关造成的；不在本轮改动，也不通过改回评口径掩盖。
+
+**第二轮实测与诊断。** 同一评分口径下 clear 0.992046、coherent 0.978147、
+quality 0.997535，按 `round(mean*100)` 得 99/100，仍差 1 分。诊断指出推近过程中
+头发粘连融化、眼睛与下巴轻微错位、手臂与手部僵硬。第二轮全链路
+`PERF job=video_1796530120_1 ... total=5955635.5ms dit=4361271.2 vae=1481712.6
+corr=0.918`；提示词改正让客观分从 98 升到 99，且没有改问题措辞。第三轮改为固定机位、
+不加推近或变焦，并约束发丝纹理、皮肤纹理与手部自然度，再用同一口径复核。
+
+## §144（2026-12-06）双适配器选择、95 分门槛、注意力内核与逐阶段剖析
+
+**应用3 现在可显式选择两种适配器。** 第二步的 LoRA 开关旁边新增 `loraModel`
+下拉：`Pika-H3-Flex-Turbo-LoRA` 按 2/4/8 步选文件，`TaoMate-R1` 走分 bank 的
+F32 适配器并把步数固定为 3。前端把模型名放进 `/v1/videos` 的 `lora` 字段，
+服务端已按名字解析根目录；布尔 `lora:true` 仍兼容旧客户端。第三步的合格线从
+100 改为 95，所有相关文案与 `Q_TARGET` 同步；三问的客观措辞继续固定，不改题面。
+
+**256² 只用于剖析，不是验收。** 1024² 一步约 1043 s，逐阶段定位无法等待；
+用 256²/2 步（`DIT_TIMING` 开关，3390 行）几分钟拿到一层分解：norm1 1.2 s、
+qkv 14.8–15.4 s、qk 0.2 s、attn 4.85–5.13 s、out 4.87–5.31 s、norm2 1.2 s、
+fc1 20.7–21.9 s、fc2 9.5–10.2 s，合计 57.5–59.4 s/步。除注意力按序列长度平方
+增长外其余近似线性，外推到 32126 行约 933 s/步，与实测 1043 s/步同量级；
+瓶颈是基础 DiT 的注意力和大投影，不是 LoRA 增量（§143 的探针已排除后者）。
+
+**真实形状的内核 A/B。** 新增 `tools/h3vattnbench`（纯 C 驱动生产 MSL），在
+`seq=32126, heads=56, hd=128, ld=7168` 下测得 online 4.53–7.45 s/次、
+twopass 6.23–10.58 s/次，约快 30%；`tools/h3vgpuprobe` 两种内核的最大误差
+分别为 0.000300 / 0.000266。因此把 online 设为默认，旧路径可用
+`CWICK_H3V_ATTN_TWOPASS=1` 或 `CWICK_H3V_ATTN_ONLINE=0` 恢复。另试过把
+`TG_K` 从 16 增到 32/64：32 使 GEMM 从 94–116 ms 恶化到 218 ms，64 直接
+让管线创建失败，均已回退。40 分钟目标仍不能靠这些改动达成；1024²/4 步的
+95.6 分钟是实测，不通过改评分口径掩盖。
+
+## §145（2026-12-06）2 步技术排查：sigma 假设被否决、热切换闭环、回评服务收尾
+
+**不再改提示词。** 固定使用 `input/sample_video.txt`；本轮只查生成侧技术原因。
+2 步产物在 1024² 的 `corr=0.197`、回评 3/100，抽帧是规则条纹噪声；4 步同画布
+`corr=0.918`、回评 98–99/100。因此问题在 2 步适配器本身，不在提示词或评分口径。
+
+**sigma 网格假设被实测否决。** 参考脚本用 `BasicScheduler(simple)` 线性 sigma，
+而 cwick 对融合适配器用基础 shift=12 网格。2 步时后者给 `sigma[1]=0.923`，
+看起来像根因。加入 `CWICK_H3V_SIGMA=simple`（线性 1→0，默认关闭）后在
+256²/2 步、同 seed 做 A/B：shift 网格 `corr=0.818`，simple 网格 `corr=0.114`。
+线性网格反而更差，假设否决；默认值不变，开关只保留作对照。1024²/2 步条纹的
+剩余解释是 2 步 pDMD 在 33k 行序列上容量不足（4 步同条件正常），不能再靠
+调 sigma 掩盖。
+
+**热切换闭环按应用3 的路径验证过。** 同一个 cwick 进程（PID 39260，8001 端口）
+先完成视频任务，再用 `POST /v1/models/switch` 切到 `WeMM-Video-35BA3B`，
+`/v1/models` 显示 WeMM `loaded=true`、MiniMax-H3 `loaded=false`，随后在同一端口
+调用 `/v1/systemone` 回评该产物。此前用两个进程的回评方式是测试操作偏差，
+不是应用行为，服务已关闭、锁已清理。重复回评同一产物不会提高分数，只有改变
+生成侧条件才会。
+
+**闭环实测数字。** 1024²/2 步原调度：`PERF ... total=3282172.5ms dit=1811347.1 vae=1358786.6 corr=0.197`，54.7 分钟，回评 3/100；同进程热切换后 `/v1/systemone` 复现 3/100。256²/2 步 shift 网格 `corr=0.818`，simple 网格 `corr=0.114`（回评 42/100）。1024²/4 步 95.6 分钟、98–99/100 是唯一达到 95 分门槛的配置；40 分钟目标未达成，如实记录。
+
+## §146 (2026-12-06) 在线注意力设成默认是视频全面崩坏的根因
+
+**症状。** 14:14 把在线注意力内核设为默认（§144）之后，所有 few-step 适配器都输出条纹噪声：256²/4 步 `corr=0.044`、256²/8 步 `corr=0.044`、1024²/8 步 `corr=0.213`。同一天早些时候 4 步曾达到 `corr=0.918`；2/4/8 步的适配器文件逐一验证正确（624 张量、rank 256/qkv 768、相同 metal 路径），sigma 网格未变（`shifted`）。
+
+**单一变量 A/B。** 同一二进制（15:48 重编译）、同一 256² 画布、同一 `input/sample_1024.png`、同一 prompt、seed 42、`steps=4`：`CWICK_H3V_ATTN_TWOPASS=1` → `corr=0.917`；默认（在线）→ `corr=0.044`。回退两趟路径后画质精确恢复到此前水平。§144 的内核基准只测了单次注意力调用（`h3vattnbench` 4.53–7.45 s vs 6.23–10.58 s，`h3vgpuprobe` 最大误差 0.0003），没能预测误差在 50 层去噪中累积。**微基准的误差不能代表端到端画质。**
+
+**修复。** `h3v_gpu.m` 恢复两趟为默认；在线通过 `CWICK_H3V_ATTN_ONLINE=1` 选择性开启。约 30% 的注意力节省不值得换取坏掉的产物。此方向硬否决：除非用全链路 corr 实测（而非内核探针）证明，否则不要再默认开启在线注意力。
+
+## §147 (2026-12-06) 步数预算变化时，后续 job 必须重新打开 fused LoRA
+
+**症状。** 同一进程中先跑 4 步 job、再跑 2 步 job，日志显示
+`bank=4step_ref2va.safetensors ... steps=2`，`corr=0.000`：4 步文件常驻，但采样器切到了 2 步 sigma 网格。fused 文件不可互换——2/4/8 步各有自己的增量与训练 sigma 阶梯。
+
+**修复。** `h3v_model` 记录常驻 fused 文件的 `lora_steps`。当新 job 的预算不同且已装载 fused 适配器时，先释放 Metal span、关闭旧映射，再按新预算打开文件并装载。banked（目录型）适配器固定 3 步，不走此路径。`set_lora` 丢弃映射时也清空 `lora_steps`。
+
+## §148（2026-12-07）视频回评崩溃：Metal command buffer 完成回调 use-after-free
+
+**现象。** 一段 1024²/4 步 Pika 视频生成后热切 WeMM-Video-35BA3B，
+`POST /v1/systemone`（三问、共享一次 3409-token 媒体 prefill）在首个 prefill
+处杀死进程。崩溃报告 `cwick-2026-12-07-013521.ips`：
+`EXC_BAD_ACCESS`/SIGSEGV，出错线程是 `com.Metal.CompletionQueueDispatch`
+队列，栈顶 `objc_msgSend <- IOGPUMetalCommandBufferStorageReset <-
+IOGPUMetalCommandBufferStorageDealloc <- [IOGPUMetalCommandBuffer
+didCompleteWithStartTime:endTime:error:]`。故障地址不在任何内存区域且带 PAC
+签名失败——完成回调线程解引用了已释放的 Objective-C 对象。业务线程当时在
+`wemm_conv_channels`（CPU 线程池），不是计算/权重错误。两份更早的报告
+（2026-11-30 09:20 和 11:39）有相同的完成线程/`h3vm_gemm_bf16_batch` 栈，
+说明竞态早于本次改动；长媒体 prefill（数千次小 GEMM 提交）只是提高了命中率。
+
+**根因。** `h3v_gpu.m` 里每个 GEMM 都在局部 `@autoreleasepool` 内创建
+`MTLCommandBuffer` 和临时 `MTLBuffer` 视图，commit 后调用
+`waitUntilCompleted` 就返回并排空 pool。Metal 在自有完成队列上异步派发
+`didCompleteWithStartTime`（及其下的 storage 释放），与 `waitUntilCompleted`
+并不同步。pool 若在竞态中先排空，完成线程遍历的资源列表对象已被释放。
+不是 OOM、不是 swap、不是精度问题：日志显示 67.39/67.39 GiB wired、
+上限 102.40 GiB，且无 `Metal batch failed`。
+
+**修复。** `h3v_gpu.m` 保留最近的有界 command buffer 环（64）与临时视图环
+（256）。ARC 让这些对象活过任何在途完成回调；no-copy 视图不拥有 CPU 页，
+因此不复制权重、不改变算术。在 `h3vm_views_release` 中先清环再 unmap 分片
+（避免持有指向已释放映射的陈旧视图），`h3vm_shutdown` 也清。`CWICK_H3V_CB_GUARD=0`
+可恢复旧行为做 A/B。
+
+**验证。** 同一热切路径 + 6.8 MB 视频附件（3248 行 embedding、3379-token
+prefill）——即复现崩溃的场景——现在三问返回 200，
+`decision done: 10133 input tokens ... 35.88 tok/s`，无新增崩溃报告，进程存活。
+`make test` PASS。

@@ -395,8 +395,17 @@ int wemm_media_locate_spans(const int32_t *ids, size_t n,
             }
         }
         if (!matches) {
-            media_error(err, "media token sequence changed after expansion");
-            return -1;
+            /* A media sequence's first token id can coincide with an ordinary
+             * text token elsewhere in the prompt (long video sequences make
+             * this likely). Treat that as a false start and keep scanning;
+             * only an explicit, unexpanded pad that fails to match is a real
+             * expansion error. */
+            if (is_pad) {
+                media_error(err, "media token sequence changed after expansion");
+                return -1;
+            }
+            i++;
+            continue;
         }
         for (int j = 0; j < item->sequence_count; j++) {
             if (item->embedding_rows[j] < 0) continue;

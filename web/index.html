@@ -64,7 +64,9 @@
   </aside>
 
   <main class="main">
+    <div id="navBackdrop" class="nav-backdrop" aria-hidden="true"></div>
     <header class="topbar">
+      <button id="menuBtn" class="menu-btn" type="button" aria-label="打开导航菜单" aria-expanded="false">☰</button>
       <div class="title">
         <h1 id="viewTitle" data-i18n="view.chat.title">对话</h1>
         <p id="viewSub" data-i18n="view.chat.sub">流式输出 · 思考强度可控 · 同源调用本机 OpenAI 兼容接口</p>
@@ -100,20 +102,24 @@
           <i class="spinner"></i><span id="queueText">等待生成槽…</span>
           <button id="leaveQueue" class="link-btn">撤销</button>
         </div>
-        <div class="composer" id="composer">
-          <div class="composer-input">
-            <div id="draftMedia" class="draft-media" hidden></div>
-            <textarea id="input" rows="1" data-i18n-ph="chat.placeholder" placeholder="给 cwick 发消息…  Enter 发送 · Shift+Enter 换行"></textarea>
+          <div class="composer" id="composer">
+            <div class="composer-input">
+              <div id="draftMedia" class="draft-media" hidden></div>
+              <textarea id="input" rows="2" data-i18n-ph="chat.placeholder" placeholder="给 cwick 发消息…"></textarea>
+            </div>
+            <div class="composer-tools">
+              <input id="mediaInput" type="file" accept="image/*,audio/*,video/*" multiple hidden>
+              <button id="attachBtn" class="attach" type="button" data-i18n-title="chat.attach" title="添加图片、音频或视频（可多选）" aria-label="添加图片、音频或视频">＋</button>
+              <span class="composer-tip" data-i18n="chat.sendHint">Enter 发送 · Shift+Enter 换行</span>
+              <span class="spacer"></span>
+              <div class="composer-side">
+                <button id="sendBtn" class="send" title="发送 (Enter)">
+                  <span aria-hidden="true">↑</span>
+                </button>
+                <button id="stopBtn" class="stop" hidden title="停止生成 (Esc)">■</button>
+              </div>
+            </div>
           </div>
-          <div class="composer-side">
-            <input id="mediaInput" type="file" accept="image/*,audio/*,video/*" multiple hidden>
-            <button id="attachBtn" class="attach" type="button" data-i18n-title="chat.attach" title="添加图片、音频或视频（可多选）" aria-label="添加图片、音频或视频">＋</button>
-            <button id="sendBtn" class="send" title="发送 (Enter)">
-              <span aria-hidden="true">↑</span>
-            </button>
-            <button id="stopBtn" class="stop" hidden title="停止生成 (Esc)">■</button>
-          </div>
-        </div>
         <p class="media-hint" data-i18n="chat.mediaHint">每轮最多 8 个附件：图片 ≤20 MiB（压缩后 ≤8 MiB）、音频 ≤16 MiB、视频 ≤32 MiB；本地总计 ≤64 MiB。</p>
         <div class="controls">
           <label class="field" data-i18n-title="chat.apiTip" title="这一轮对话调用的接口：两者都走同一个引擎，只是请求/响应的信封不同">

@@ -98,7 +98,6 @@ CWICK_SEED=42 CWICK_H3_WIRE=1 ./cwick serve --root "$ROOT" --host 0.0.0.0 --lan 
     --rt ./models/adventists-ai/Sophon-Realtime-32B-Tag \
     --img ./models/MiniMaxAI/MiniMax-H3-Image \
     --videos ./models/MiniMaxAI/MiniMax-H3 \
-    --music ./models/MiniMaxAI/MiniMax-Music3 \
     --music ./models/m-a-p/YuE2-3B \
     --context "$CTX"  --max-tokens 50000 \
     --prefix-cache-dir ./pfxcache --password "${CWICK_PASSWORD:-cwick-local}" \

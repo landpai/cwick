@@ -581,7 +581,8 @@
       'chat.emptyBody3': ' 或 ',
       'chat.emptyBody4': '（下方"接口"可选）。模型全程本地运行，权重走 SSD 流式，对话不出机器。',
       'chat.ex1': '解释 MoE 与低内存', 'chat.ex2': '写一段 C 代码', 'chat.ex3': '做一份计划',
-      'chat.placeholder': '给 cwick 发消息…  Enter 发送 · Shift+Enter 换行',
+      'chat.placeholder': '给 cwick 发消息…',
+      'chat.sendHint': 'Enter 发送 · Shift+Enter 换行',
       'chat.attach': '添加本地图片、音频或视频（可多选，也可粘贴或拖入）',
       'chat.mediaHint': '每轮最多 8 个附件：图片 ≤20 MiB（压缩后 ≤8 MiB）、音频 ≤16 MiB、视频 ≤32 MiB；本地总计 ≤64 MiB。',
       'chat.removeMedia': '移除附件',
@@ -658,7 +659,8 @@
       'chat.emptyBody3': ' or ',
       'chat.emptyBody4': '(pick the API below). The model runs entirely on this machine, weights stream from SSD, and the conversation never leaves it.',
       'chat.ex1': 'Explain MoE and low memory', 'chat.ex2': 'Write a C function', 'chat.ex3': 'Make a plan',
-      'chat.placeholder': 'Message cwick…  Enter to send · Shift+Enter for a new line',
+      'chat.placeholder': 'Message cwick…',
+      'chat.sendHint': 'Enter to send · Shift+Enter for a new line',
       'chat.attach': 'Add local images, audio, or video (multiple, paste, or drag and drop)',
       'chat.mediaHint': 'Up to 8 attachments per turn: image ≤20 MiB (≤8 MiB after resize), audio ≤16 MiB, video ≤32 MiB; 64 MiB local total.',
       'chat.removeMedia': 'Remove attachment',
@@ -2489,7 +2491,7 @@
     var pw = Math.max(1, w - L - R), ph = Math.max(1, h - T - B);
     ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
     ctx.lineWidth = 1;
-    ctx.strokeStyle = '#1e2634';
+    ctx.strokeStyle = '#2a332f';
     for (var g = 0; g <= 2; g++) {
       var gy = T + ph * g / 2 + 0.5;
       ctx.beginPath(); ctx.moveTo(L, gy); ctx.lineTo(w - R, gy); ctx.stroke();
@@ -2510,7 +2512,7 @@
         (opt.legend ? opt.legend + ' · ' : '') + 'now · ' + n + ' 点</span>';
     }
     if (!n) {
-      ctx.fillStyle = '#66728a';
+      ctx.fillStyle = '#8d9a92';
       ctx.textAlign = 'left';
       ctx.fillText('等待采样…', L + 8, T + ph / 2);
       return;
@@ -2530,7 +2532,7 @@
       }
     }
     if (!any) {
-      ctx.fillStyle = '#66728a';
+      ctx.fillStyle = '#8d9a92';
       ctx.textAlign = 'left';
       ctx.fillText(empty, L + 8, T + ph / 2);
       return;
@@ -2544,7 +2546,7 @@
     var yHi = hi + pad;
     var range = yHi - yLo || 1;
 
-    ctx.fillStyle = '#66728a';
+    ctx.fillStyle = '#8d9a92';
     ctx.textAlign = 'left';
     ctx.fillText(opt.fmt(yHi), 3, T + 8);
     ctx.fillText(opt.fmt(yLo), 3, T + ph - 1);
@@ -2595,15 +2597,15 @@
     var f0 = function (x) { return x.toFixed(0); };
     var fT = function (x) { return x < 1 ? x.toFixed(3) : x.toFixed(2); };
     drawChart('chartTokS', 'axisTokS',
-              [{ data: trend.tokS, color: '#6f8cff' }], { fmt: f2 });
+              [{ data: trend.tokS, color: '#9fc7b8' }], { fmt: f2 });
     drawChart('chartMem', 'axisMem',
-              [{ data: trend.mem, color: '#3ddc97' }], { fmt: f1 });
+              [{ data: trend.mem, color: '#8fd1a8' }], { fmt: f1 });
     drawChart('chartHit', 'axisHit',
-              [{ data: trend.hit, color: '#6f8cff' },
-               { data: trend.pfx, color: '#9b7bff' }],
+              [{ data: trend.hit, color: '#9fc7b8' },
+               { data: trend.pfx, color: '#b9b0d8' }],
               { min: 0, max: 100, fmt: f0, legend: '专家蓝 / 前缀紫' });
     drawChart('chartTtft', 'axisTtft',
-              [{ data: trend.ttft, color: '#f5b95c' }], { fmt: fT });
+              [{ data: trend.ttft, color: '#d9c187' }], { fmt: fT });
 
     var note = $('trendNote');
     if (note) {
@@ -2647,7 +2649,7 @@
      for them. The selection is a browser preference, not a server setting. */
   var PM_KEY = 'cwick.prom.v1';
   var PM_MAX = 4;
-  var PM_COLORS = ['#6f8cff', '#3ddc97', '#f5b95c', '#9b7bff'];
+  var PM_COLORS = ['#9fc7b8', '#8fd1a8', '#d9c187', '#b9b0d8'];
   var pm = {
     keys: [], sig: '', values: {}, help: {}, type: {},
     selected: [], hist: {}, prev: {}, at: [],
@@ -4192,9 +4194,24 @@
       }
     });
 
+    /* 移动端侧栏：样式里已有 .is-open，但原先没有入口，手机上无法切换视图。 */
+    var railEl = document.querySelector('.rail');
+    var menuBtn = $('menuBtn');
+    var navBackdrop = $('navBackdrop');
+    function setRail(open) {
+      if (railEl) railEl.classList.toggle('is-open', !!open);
+      if (menuBtn) menuBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    }
+    if (menuBtn) {
+      menuBtn.addEventListener('click', function () {
+        setRail(!(railEl && railEl.classList.contains('is-open')));
+      });
+    }
+    if (navBackdrop) navBackdrop.addEventListener('click', function () { setRail(false); });
+
     var navs = document.querySelectorAll('.nav-item');
     for (var i = 0; i < navs.length; i++) {
-      navs[i].addEventListener('click', function () { showView(this.dataset.view); });
+      navs[i].addEventListener('click', function () { showView(this.dataset.view); setRail(false); });
     }
 
     /* Language switch: instant, no navigation, persisted in prefs. */

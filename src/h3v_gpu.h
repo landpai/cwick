@@ -37,6 +37,10 @@ void h3v_gpu_views_release(void);
  * accumulate in FP32. Return 1 when the GPU wrote the result. */
 int h3v_gpu_gemm_bf16(const float *a, const void *w, float *c,
                       int rows, int k, int cols, int lda, int ldc);
+/* Same product added to an existing FP32 output. LoRA deltas are folded
+ * into the base projection this way, so no extra output plane is allocated. */
+int h3v_gpu_gemm_bf16_accum(const float *a, const void *w, float *c,
+                            int rows, int k, int cols, int lda, int ldc);
 int h3v_gpu_gemm_f32(const float *a, const float *w, float *c,
                      int rows, int k, int cols, int lda, int ldc);
 /* C += A @ W^T. Used when several convolution taps write one output tile;
@@ -64,6 +68,10 @@ int h3v_gpu_gemm_qkv(const float *a, const void *w, float *c,
 int h3v_gpu_gemm_qkv3(const float *a, const void *w, float *q, float *k,
                       float *v, int rows, int inner, int cols, int wrows,
                       int lda, int ldc, int hd);
+/* Accumulating form of the fused qkv projection, used for LoRA deltas. */
+int h3v_gpu_gemm_qkv3_accum(const float *a, const void *w, float *q, float *k,
+                            float *v, int rows, int inner, int cols, int wrows,
+                            int lda, int ldc, int hd);
 int h3v_gpu_swiglu(float *x, int64_t n, int64_t half, int legacy);
 int h3v_gpu_qk_prep(float *q, float *k, const float *wq, const float *wk,
                     const float *cos, const float *sin, int seq, int ld,

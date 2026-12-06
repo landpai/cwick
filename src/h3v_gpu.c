@@ -20,6 +20,8 @@ void h3vm_adopt(const void *base, size_t len);
 void h3vm_views_release(void);
 int h3vm_gemm_bf16(const float *a, const void *w, float *c,
                    int rows, int k, int cols, int lda, int ldc);
+int h3vm_gemm_bf16_accum(const float *a, const void *w, float *c,
+                         int rows, int k, int cols, int lda, int ldc);
 int h3vm_gemm_bf16_batch(const h3v_gpu_bf16_item *items, int n);
 int h3vm_gemm_bf16_qkv(const float *a, const void *w, float *c,
                        int rows, int k, int cols, int wrows, int lda, int ldc,
@@ -27,6 +29,9 @@ int h3vm_gemm_bf16_qkv(const float *a, const void *w, float *c,
 int h3vm_gemm_bf16_qkv3(const float *a, const void *w, float *q, float *k,
                         float *v, int rows, int inner, int cols, int wrows,
                         int lda, int ldc, int hd);
+int h3vm_gemm_bf16_qkv3_accum(const float *a, const void *w, float *q, float *k,
+                              float *v, int rows, int inner, int cols, int wrows,
+                              int lda, int ldc, int hd);
 int h3vm_swiglu(float *x, int64_t n, int64_t half, int legacy);
 int h3vm_qk_prep(float *q, float *k, const float *wq, const float *wk,
                  const float *cos, const float *sin, int seq, int ld,
@@ -104,6 +109,13 @@ int h3v_gpu_gemm_bf16(const float *a, const void *w, float *c,
     return h3vm_gemm_bf16(a, w, c, rows, k, cols, lda, ldc);
 }
 
+int h3v_gpu_gemm_bf16_accum(const float *a, const void *w, float *c,
+                            int rows, int k, int cols, int lda, int ldc) {
+    if (g_state != 1 || !a || !w || !c) return 0;
+    if (!gemm_shape_ok(rows, k, cols, lda, ldc)) return 0;
+    return h3vm_gemm_bf16_accum(a, w, c, rows, k, cols, lda, ldc);
+}
+
 int h3v_gpu_gemm_bf16_batch(const h3v_gpu_bf16_item *items, int n) {
     if (g_state != 1 || !items || n <= 0 || n > 64) return 0;
     for (int i = 0; i < n; i++) {
@@ -149,6 +161,15 @@ int h3v_gpu_gemm_qkv3(const float *a, const void *w, float *q, float *k,
         wrows < (cols / hd) * 3 * hd) return 0;
     return h3vm_gemm_bf16_qkv3(a, w, q, k, v, rows, inner, cols, wrows,
                                lda, ldc, hd);
+}
+
+int h3v_gpu_gemm_qkv3_accum(const float *a, const void *w, float *q, float *k,
+                            float *v, int rows, int inner, int cols, int wrows,
+                            int lda, int ldc, int hd) {
+    if (g_state != 1 || !a || !w || !q || !k || !v) return 0;
+    if (!gemm_shape_ok(rows, inner, cols, lda, ldc)) return 0;
+    return h3vm_gemm_bf16_qkv3_accum(a, w, q, k, v, rows, inner, cols, wrows,
+                                lda, ldc, hd);
 }
 
 int h3v_gpu_swiglu(float *x, int64_t n, int64_t half, int legacy) {

@@ -38,6 +38,7 @@
 #include "h3.h"
 #include "h3_gpu.h"
 #include "h3v.h"
+#include "h3v_gpu.h"
 #include "hub.h"
 #include "music.h"
 #include "rt_realtime.h"
@@ -128,6 +129,8 @@ typedef struct {
     char *prompt;
     int width, height, seconds;
     int steps;                /* 0 = engine default; 1..30 = per-job smoke run */
+    bool lora;                /* arm a few-step video DiT adapter */
+    char lora_model[64];      /* optional served adapter name from the request */
     uint64_t seed;
     char status[16];          /* queued / in_progress / completed / failed */
     char phase[24];
@@ -7108,6 +7111,14 @@ static void srv_release_image_model(server_ctx *srv) {
  * vid_busy is non-zero and only unmaps here once it has dropped to zero. */
 static void srv_release_video_model(server_ctx *srv) {
     if (!srv->vid) return;
+    /* The DiT/VAE shards were adopted into the shared h3v Metal span table.
+     * h3vm spans are a SEPARATE array from cwick_metal's g_views, so
+     * cwick_metal_arena_release() during a switch does not clear them. Without
+     * this release the stale spans point into unmapped shards and the next
+     * model that adopts weights (e.g. WeMM on the review path) fails to adopt
+     * and its GPU GEMM reads garbage — chat emits "!" and systemone noul goes
+     * NaN. Same ordering contract as the music pipeline: views before unmap. */
+    h3v_gpu_views_release();
     h3v_model_close(srv->vid);
     srv->vid = NULL;
 }
@@ -9241,15 +9252,22 @@ static void video_job_json(char *buf, size_t cap, const video_job *j,
                  jv ? jv : "\"\"");
         free(jv);
     }
+    if (detail && j->lora_model[0]) {
+        char *jl = cwick_json_stringify(j->lora_model);
+        size_t n = strlen(tail);
+        snprintf(tail + n, sizeof(tail) - n, ",\"lora_model\":%s",
+                 jl ? jl : "\"\"");
+        free(jl);
+    }
     snprintf(buf, cap,
              "{\"id\":\"%s\",\"object\":\"video\",\"created_at\":%lld,"
              "\"status\":\"%s\",\"progress\":%d,\"model\":\"%s\","
              "\"prompt\":%s,\"size\":\"%dx%d\",\"seconds\":\"%d\","
-             "\"steps\":%d%s}",
+             "\"steps\":%d,\"lora\":%s%s}",
              j->id, (long long)j->created, j->status,
              (int)(j->progress * 100.0 + 0.5), H3V_SERVED_ID,
              jp ? jp : "\"\"", j->width, j->height, j->seconds,
-             j->steps, tail);
+             j->steps, j->lora ? "true" : "false", tail);
     free(jp);
 }
 
@@ -9355,11 +9373,26 @@ static void *video_worker(void *arg) {
         }
     }
 
-    bool ok = m && h3v_generate_variant_steps(m, j->variant, j->prompt,
-                                              ref_rgb, rw, rh,
-                                              j->width, j->height, j->seconds,
-                                              j->seed, j->steps,
-                                              video_progress, c, &mp4, &len, &tim, &e);
+    /* Configure the optional adapter before the call. A request may name it
+     * explicitly; otherwise CWICK_H3V_LORA (absolute or relative to cwd)
+     * selects the root. Nothing is mapped until a job arms it. */
+    if (m) {
+        const char *lr = getenv("CWICK_H3V_LORA");
+        if (!lr || !*lr) lr = "models/Pika-Labs/Pika-H3-Flex-Turbo-LoRA";
+        if (j->lora_model[0]) {
+            if (strcasecmp(j->lora_model, "TaoMate-R1") == 0)
+                lr = "models/TaoLiveAIGC/TaoMate-R1";
+            else if (strcasecmp(j->lora_model, "Pika-H3-Flex-Turbo-LoRA") == 0)
+                lr = "models/Pika-Labs/Pika-H3-Flex-Turbo-LoRA";
+        }
+        const char *lb = getenv("CWICK_H3V_LORA_BANK");
+        h3v_model_set_lora(m, j->lora ? lr : NULL, lb);
+    }
+    bool ok = m && h3v_generate_variant_lora(m, j->variant, j->prompt,
+                                             ref_rgb, rw, rh,
+                                             j->width, j->height, j->seconds,
+                                             j->seed, j->steps, j->lora,
+                                             video_progress, c, &mp4, &len, &tim, &e);
     free(ref_rgb);
 
     bool completed_ok = false;
@@ -9378,6 +9411,22 @@ static void *video_worker(void *arg) {
             snprintf(j->status, sizeof(j->status), "completed");
             CWICK_INFO("video", "job %s done: %zu bytes in %.1f ms", j->id,
                        len, tim.total_ms);
+            /* Full per-stage breakdown to stdout for every completed clip.
+             * With the LoRA on, the same line carries the adapter layout,
+             * file/bank and the actual budget so the acceleration can be
+             * measured from the log alone (load/tokenize/text/encode/pack/
+             * dit/vae/audio/mux). Stages sum to the client-visible wall time. */
+            CWICK_INFO("video", "PERF job=%s lora=%s kind=%s bank=%s %dx%d %lldf "
+                       "steps=%lld total=%.1fms load=%.1f tokenize=%.1f "
+                       "text=%.1f refenc=%.1f pack=%.1f dit=%.1f "
+                       "vae=%.1f audio=%.1f mux=%.1f corr=%.3f",
+                       j->id, j->lora ? "on" : "off", h3v_model_lora_kind(m),
+                       h3v_model_lora_bank(m),
+                       j->width, j->height, (long long)tim.frames,
+                       (long long)tim.steps, tim.total_ms, tim.load_ms,
+                       tim.tokenize_ms, tim.text_encode_ms, tim.encode_ms,
+                       tim.pack_ms, tim.dit_ms, tim.vae_ms, tim.audio_vae_ms,
+                       tim.mux_ms, tim.spatial_corr);
         } else {
             snprintf(j->status, sizeof(j->status), "failed");
             snprintf(j->error, sizeof(j->error), "%s",
@@ -9517,6 +9566,27 @@ static int srv_video_route(server_ctx *srv, int fd, const http_req *req,
          * are clamped in the engine, so a cheap smoke run can ask for 2-4. */
         int steps = (int)cwick_json_num(cwick_json_get(root, "steps"), 0);
 
+        /* Optional few-step LoRA acceleration. Accepts a bool or the adapter
+         * name as a string so the H5 studio can send either form. The adapter
+         * is loaded on the first job that asks for it; a missing adapter falls
+         * back to the base DiT rather than failing the job. */
+        bool lora_on = false;
+        char lora_model[64] = "";
+        {
+            json_value *lv = cwick_json_get(root, "lora");
+            if (lv) {
+                if (lv->kind == JSON_BOOL) lora_on = cwick_json_bool(lv, false);
+                else {
+                    const char *ls = cwick_json_str(lv);
+                    if (ls && *ls && strcasecmp(ls, "false") != 0 &&
+                        strcasecmp(ls, "0") != 0) {
+                        lora_on = true;
+                        snprintf(lora_model, sizeof(lora_model), "%s", ls);
+                    }
+                }
+            }
+        }
+
         /* Optional transformer variant. The video endpoint uses the omni-
          * reference partition only; a first/last-frame checkpoint is not part
          * of this API. Validate against what is actually on disk before
@@ -9637,6 +9707,8 @@ static int srv_video_route(server_ctx *srv, int fd, const http_req *req,
         j->height = h;
         j->seconds = seconds;
         j->steps = steps;
+        j->lora = lora_on;
+        snprintf(j->lora_model, sizeof(j->lora_model), "%s", lora_model);
         j->seed = seed;
         j->created = video_now();
         snprintf(j->status, sizeof(j->status), "queued");

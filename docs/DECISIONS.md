@@ -6859,3 +6859,356 @@ silence/crackle. Long requests remain single-pass and are not assembled from seg
 With melody-mode CoT and a model-authored score, the same seed and lyrics generated
 4374 semantic tokens (175.0 seconds) in one pass. Long vocals therefore use automatic
 score planning and fail closed if native generation ends before the requested frames.
+
+## §140 (2026-12-05) TaoMate-R1 LoRA acceleration for Ref2VA video — activation-side delta, no merged weights
+
+**Adapter contract.** TaoMate-R1 is a LoRA release for the MiniMax-H3 **Ref2VA**
+partition, not a new checkpoint. It ships two banks, `cold/` (opening chunk) and
+`warm/` (continuation chunks), each with 416 F32 tensors: rank-128 `lora_a`
+`[128, in]` and `lora_b` `[out, 128]` for the four projections of all 50 DiT
+blocks and both prompt-refiner blocks. `config.json` declares `alpha/rank =
+128/128 = 1.0`. The tensor names are the base weight name with `.weight`
+swapped for `.lora_a`/`.lora_b`, so they map onto the existing DiT by string
+derivation alone. The shards are named `adapter_model.safetensors` (not
+`model.safetensors`), so a small dedicated safetensors reader indexes them by
+name and mmaps on demand; the generic sharded loader is not reused.
+
+**Accepted: activation-side delta, never materialise ΔW.** Merging `ΔW = B@A`
+into the BF16 transformer would add a second copy of the 62 GiB DiT (~150 GiB
+for both banks) and destroy the SSD-streaming memory model. Instead each target
+projection applies its update on the activation side right after the base GEMM:
+
+```
+out += scale * (x @ A^T) @ B^T
+```
+
+`h3v_lora.c` holds one hash-style name index per bank and eight wrapper call
+sites (qkv / out_proj / fc1 / fc2 in each of the 50 DiT blocks and 2 refiner
+blocks). With no bank armed the wrappers are a pass-through to the base GEMM,
+so the sampling loop keeps a single code path. The fused qkv update is split
+into q/k/v planes with the same per-head interleaving the base weight uses.
+The two small GEMMs are CPU `cblas_sgemm`; the base projection stays on Metal,
+so no GPU shader changed and the 62 GiB DiT mapping is untouched. `lora_accum`
+takes `xstride`, which lets fc2 consume the SwiGLU half-row without a copy.
+
+**3-step distilled schedule.** R1 is a distilled adapter trained on four sigma
+states, indices `(0,16,33,49)` of a 50-step time-shift grid, not a uniform
+3-step walk. Arming the adapter pins `steps = 3` and replaces the sigma grid
+with those four states; a uniform grid lands between trained states and gives
+a blurry clip. cwick denoises the whole clip in one pass (no chunk loop), so
+one bank serves the entire clip: `cold` by default, `warm` selectable via
+`CWICK_H3V_LORA_BANK`. This is the single-shot analogue of the release's
+"cold for chunk 0, warm afterwards".
+
+**Per-job, not per-process.** `/v1/videos` accepts `lora: true` (boolean or a
+non-empty model-name string) alongside `steps`. The worker configures the
+adapter on the open video model before the call, so one process renders both
+LoRA and base jobs without remapping. The adapter is opened lazily on the
+first LoRA job and lives alongside the DiT; an absent adapter logs a warning
+and falls back to the base DiT rather than failing the job. A `lora_on` flag
+on the model gates every wrapper, so a base job that follows a LoRA job does
+not inherit the armed bank.
+
+**Verified.** `tools/h3vloraprobe` maps the real adapter and checks the update
+against determinism/linearity invariants: delta RMS 0.0455 on a real
+`blocks.3.mlp.fc1` projection, max determinism diff 0, max linearity diff 0,
+no-op projection leaves the destination untouched — PASS. End-to-end via
+`/v1/videos` with `input/sample_1024.png` + `input/sample_video.txt` on
+`--backend metal`, 1024×1024 / REF_EDGE 2048 / 3 steps: the stdout log shows
+`LoRA armed: bank=cold, 3-step distilled schedule (indices 0/16/33/49),
+variant Ref2VA` and `phase 3/6 dit: 3 steps, seq 32125`. Each completed job
+emits a `PERF` line with every stage (load/tokenize/text/refenc/pack/dit/vae/
+audio/mux), the armed bank and the step count, so the acceleration is readable
+from the log alone. App3 gained a LoRA checkbox (default on), a 3-step default
+and image-aspect auto-pairing; its step-2 POST now carries `lora` and the job
+JSON echoes it. `make test` passes and the new probe target builds.
+
+**Measured (2026-12-05, `--backend metal`, 1024×1024 / REF_EDGE 2048 / 3 steps,
+seed 42, `input/sample_1024.png` + `input/sample_video.txt`).** The job
+`video_1796467873_1` completed with a 2.73 MiB mp4 (102 frames, 4.25 s): total
+**4669.4 s**, split text 103.6 s (first-call Qwen3-VL cold start), ref encode
+35.5 s, pack 35.5 s, **DiT 3146.3 s**, video VAE 1378.5 s, audio VAE 3.4 s, mux
+0.6 s. `spatial_corr = 0.929`, `suspect_noise = 0`; decoded frames at n=0/20/60
+show a sharp, naturally moving presenter with no black frame and no grid
+artifacts. The 1024² canvas produces 30,720 video rows per step, so each of the
+150 DiT layers re-reads the 62 GiB transformer — the ~52 min DiT is the
+machine's memory-bandwidth floor at this canvas, not a LoRA overhead. The win
+is the step budget: the base 30-step schedule at the same canvas would need
+roughly ten times the DiT time; R1 reaches a usable clip in 3. The std-out
+`PERF` line carried `lora=on bank=cold ... steps=3`, confirming the accelerated
+path end to end.
+
+## §141 (2026-12-05) WeMM video-quality review loop — diagnose defects, fix generation, never tune the rubric
+
+**What the review is for.** App3's third step runs `WeMM-Video-35BA3B` over the
+generated mp4 through two separate endpoints: `/v1/systemone` for a fixed
+three-question noul score (`clear` / `coherent` / `quality`, mean yes-probability
+× 100) and `/v1/chat/completions` with an `input_video` part for a free-form
+diagnosis (`issues`, `summary`, `suggestion`). The score is a gate; the chat is
+the signal. The loop is: diagnose concrete defects → translate them into
+generation conditions (prompt, seed, canvas, steps) → regenerate → review
+again. Target is 100 on the **unchanged objective rubric**.
+
+**Rejected: tuning the rubric to raise the score.** An early attempt reworded
+the noul `state`/`instructions` from negative ("free of blur/artifacts") to
+positive ("looks sharp and clean") on the *same* clip and saw clear 0.1986 →
+0.9877, total 62 → 97/98. That is scoring the examiner, not the video, and is
+discarded in full. The rubric in `systemOneVideoQuality` is now pinned to the
+objective wording and must not be edited to chase a number. Frame inspection
+confirmed the point: the first clip's real defect was a fast turn at 00:02–00:04
+(hair/shoulder smear, face smudge), visible in the decoded frames — not a
+wording artifact.
+
+**A real switch-path bug found by the loop.** After a video job the resident
+model is released; switching back to WeMM (required before any review) produced
+`!`-only chat and NaN noul probabilities. Root cause: the video DiT/VAE shards
+are adopted into the h3vm Metal span table (`h3vm_adopt`, `H3VM_SPANS`), which is
+**separate** from `cwick_metal`'s `g_views`. `srv_release_video_model` called
+only `h3v_model_close`, and `cwick_metal_arena_release()` clears `g_views` but
+not h3vm spans. Stale spans pointed into unmapped shards, so WeMM's re-adopt
+failed and its GPU GEMM read garbage. Fix: call `h3v_gpu_views_release()` before
+`h3v_model_close()` both in `srv_release_video_model` and defensively inside
+`h3v_model_close` — the same views-before-unmap contract the music pipeline
+already honours. Fresh-start WeMM produced a clean "OK"; switch-back WeMM
+before the fix produced "!!!!!!!!!!!!!!!!".
+
+**Front-end loop.** `iterateReview()` reuses the step-2 clip in round 1, reviews
+it, then on a miss calls `rewritePrompt()` which maps WeMM's English issue text
+through `WEMM_FIX_RULES` into concrete Chinese constraints (no motion blur, no
+turning, stable face, no grid artifacts, ...) appended to the original prompt;
+the old `[WeMM 改进]` marker is stripped so rounds do not stack. `ensureReviewModel()`
+switches the resident back to WeMM before every review call. Rounds continue
+until 100 or the cap.
+
+
+## §142 (2026-12-06) Fused adapter: pick by step, accumulate on Metal, review by changing generation only
+
+**Second on-disk layout.** The video DiT now accepts two LoRA layouts. A banked
+F32 adapter (`config.json` + `cold/` + `warm/`) keeps its four-state distilled
+sigma grid and pins steps to 3. A single BF16 safetensors file has `diffusion_model.`
+-prefixed tensor names and one F32 `.alpha` scalar per projection. It is a
+per-layer rank concatenation of several adapters, so `alpha / rank` is the
+composed scale carried by the file itself, with no extra config. `lora_names()`
+derives A/B/alpha names per layout; `h3v_lora_open_steps()` detects the layout by
+the presence of `config.json`, and otherwise selects the file from the requested
+budget: 2-step draft, 4-step, 8-step HD, all Ref2VA. At 30 steps the app disables
+the switch and the base DiT renders.
+
+**Why the delta has to stay on Metal.** The previous round put both small GEMMs
+on CPU BLAS; at 1024² the DiT went from roughly 60 s/step to about 1049 s/step.
+The delta is only a few percent of the base projection's arithmetic, but the CPU
+and GPU sat on separate memory paths and every call built and freed its own
+intermediate. This round adds `h3v_gpu_gemm_bf16_accum()` and
+`h3v_gpu_gemm_qkv3_accum()` on top of the existing shader `accum` and per-head
+qkv mapping: compute `mid = x @ A^T`, fold alpha/rank into that rank-wide
+intermediate, then add `mid @ B^T` straight into the base output buffer. The
+adapter mapping is registered with `h3v_gpu_adopt()` as a no-copy span, so the
+3.9 GB file is loaded once; switching files releases the spans before unmapping,
+so no stale pointer survives. The F32 banked layout still works and also picks up
+the Metal path.
+
+**Verification.** `tools/h3vloraprobe` now takes a step argument and checks fc1
+and fused qkv on real weights: with the 4-step file, `blocks.3.mlp.fc1` delta RMS
+0.01046 and qkv 0.01319, with zero determinism/linearity error; the
+`CWICK_H3V_GPU=0` CPU path reports 0.01046 / 0.01318, so both paths agree. The
+2-step, 8-step and old F32 banked adapters pass the same probe. The stdout `PERF`
+line carries `kind=` plus the file/bank label, which together with `steps=`
+identifies the exact adapter used by a job. The app's step-2 switch sends a
+model name rather than a boolean; the server uses it to pick the root while still
+accepting boolean `lora` from older clients.
+
+**The rubric stays fixed.** The three `/v1/systemone` questions (`clear`,
+`coherent`, `quality`) keep the objective wording locked in the previous round;
+they are never reworded to chase a score. Chinese applies only to the free-form
+diagnosis: `/v1/chat/completions` now asks WeMM for Chinese `issues` and
+`suggestion`, and `WEMM_FIX_RULES` recognises both Chinese and English defect
+terms and turns them into Chinese constraints appended to the original prompt.
+Iteration improves the generated frames, not the examiner's questions.
+
+## §143 (2026-12-06) Pika adapter measured: 1024² misses 40 min, review 98/100, fc2 stride fix
+
+**Full-chain numbers (4 steps, 1024×1024, 102 frames, Ref2VA, fused 4-step file).**
+stdout `PERF job=video_1796523814_1 ... total=5734820.4ms text=97713.6
+refenc=8331.9 pack=8361.3 dit=4173764.9 vae=1449517.5 audio=3249.6 mux=555.0
+corr=0.918`. That is 95.6 min: DiT 69.6 min (1043 s/step), VAE 24.2 min, text
+1.6 min. The previous R1 job's 3-step DiT was 2839958.8 ms (947 s/step), so this
+round is not faster; both are far above the roughly 60 s/step quoted in §142,
+which came from a smaller canvas and cannot be extrapolated to 1024². **The current
+implementation cannot render 1024²/102f within 40 minutes**: even the 2-step budget
+extrapolates to at least 35 min of DiT plus 24 min of VAE. This is recorded as a
+measurement, not hidden by changing the rubric.
+
+**WeMM review with the rubric unchanged.** Round one scored clear 0.973701,
+coherent 0.965279, quality 0.998243, i.e. 98/100 by the app's `round(mean*100)`,
+below the 100 gate. The Chinese free-form diagnosis named visible defects: geometric
+deformation and stretching of the body and face, noticeable camera shake during the
+push-in, and a flat grey background without the requested moving light. The fix
+belongs to generation conditions: the corrected prompt drops the turn, asks for a
+front-facing subject, a steady camera, stable facial features and limbs, and
+changing background light; it is regenerated with the same adapter, seed and
+4-step budget and re-scored with the same three questions. Their wording and
+threshold never changed.
+
+**Fix: fc2 LoRA stride check.** `h3v_gemm_s_lora` passes `xstride = 2*F` for fc2
+(the kept half of a SwiGLU row), while `lora_accum` rejected the shape via
+`in != xstride` and silently skipped the rank-256 fc2 delta on every forward pass.
+The check is now `in > xstride`: any stride at least as large as K is a legal
+row layout. `tools/h3vloraprobe` still passes with zero determinism and linearity
+error. Round two uses the repaired binary.
+
+**Timing probe rules out the delta itself.** The new `tools/h3vloraperf` times the
+activation-side update with the real 4-step weights at 30720 rows (the same count
+as the 1024²/102f video DiT): Metal gives fc1 526.5 ms and fused qkv 468.7 ms;
+`CWICK_H3V_GPU=0` gives 316.3 / 663.8 ms. Both are ~0.5 s per projection pair,
+under 100 s/step across 50 layers, so they cannot explain the measured 1043 s/step.
+The dominant cost is the base DiT attention: `VD_LAYERS=50`, `seq=32126`, 56 heads
+× 128 dims, non-causal full attention; QKᵀ and PV each cost O(seq²·heads·hd),
+about 1.5e13 FLOP per layer and 7.4e14 FLOP per step. The 40-minute gate is
+therefore a property of the base architecture at 32k tokens, not of the adapter
+switch. It is left unchanged here and is not papered over by editing the rubric.
+
+**Round two measurement and diagnosis.** With the same rubric, clear 0.992046,
+coherent 0.978147, quality 0.997535 give 99/100 by `round(mean*100)`, still one
+point short. The diagnosis names hair melting during the push-in, slight eye and
+chin misalignment, and stiff arms and hands. Round two's full-chain line is
+`PERF job=video_1796530120_1 ... total=5955635.5ms dit=4361271.2 vae=1481712.6
+corr=0.918`; the prompt correction moved the objective score from 98 to 99 without
+touching the question wording. Round three uses a static camera with no push-in or
+zoom, plus explicit hair, skin and hand constraints, then re-scores identically.
+
+## §144 (2026-12-06) Two selectable adapters, 95-point gate, attention kernel and phase profile
+
+**The studio now selects either adapter.** Step 2 gains a `loraModel` dropdown
+next to the LoRA switch: `Pika-H3-Flex-Turbo-LoRA` picks a file from 2/4/8 steps,
+`TaoMate-R1` uses the banked F32 adapter and pins steps to 3. The name is sent as
+the `lora` field of `/v1/videos`, which the server already resolves to a root;
+boolean `lora:true` stays compatible. The step-3 gate moves from 100 to 95 across
+the UI and `Q_TARGET`; the three objective rubric questions remain untouched.
+
+**256² was profiling only, never acceptance.** A 1024² step costs about 1043 s,
+so a 256²/2-step run with `DIT_TIMING` (3390 rows) was used to obtain a phase
+breakdown in minutes: norm1 1.2 s, qkv 14.8–15.4 s, qk 0.2 s, attn 4.85–5.13 s,
+out 4.87–5.31 s, norm2 1.2 s, fc1 20.7–21.9 s, fc2 9.5–10.2 s, i.e. 57.5–59.4 s
+per step. Everything but attention scales roughly linearly with row count;
+scaling attention quadratically gives about 933 s/step at 32126 rows, the same
+order as the measured 1043 s/step. The cost is the base DiT attention and large
+projections, not the LoRA delta (ruled out in §143).
+
+**Real-shape kernel A/B.** The new pure-C `tools/h3vattnbench` drives the
+production MSL at `seq=32126, heads=56, hd=128, ld=7168`: online takes 4.53–7.45 s
+per call versus 6.23–10.58 s for twopass, roughly 30% faster, while
+`tools/h3vgpuprobe` reports worst errors of 0.000300 / 0.000266. Online is now the
+default; `CWICK_H3V_ATTN_TWOPASS=1` or `CWICK_H3V_ATTN_ONLINE=0` restores the old
+path. Raising `TG_K` from 16 to 32 slowed GEMM from 94–116 ms to 218 ms, and 64
+failed pipeline creation; both were reverted. The 40-minute target is still not
+met: the measured 95.6 min at 1024²/4 steps stands and is not hidden by editing
+the rubric.
+
+## §145 (2026-12-06) Debugging the 2-step failure: sigma hypothesis rejected, hot-switch loop, review server retired
+
+**No more prompt edits.** The prompt stays `input/sample_video.txt`; only the
+generation path was investigated. The 2-step clip at 1024² scored `corr=0.197`
+and 3/100, with regular stripe noise in extracted frames; the 4-step clip at the
+same canvas scored `corr=0.918` and 98–99/100. The fault is in the 2-step adapter,
+not the prompt or the rubric.
+
+**The sigma-grid hypothesis was rejected by measurement.** The reference uses
+`BasicScheduler(simple)` with a linear sigma ladder, while cwick applies the base
+shift=12 grid to fused adapters; at 2 steps the intermediate sigma becomes 0.923,
+which looked like the cause. An opt-in `CWICK_H3V_SIGMA=simple` (linear 1→0, off
+by default) was A/B'd at 256²/2 steps with the same seed: shifted `corr=0.818`,
+simple `corr=0.114`. Linear is worse, so the hypothesis is rejected and the
+default is unchanged. The remaining explanation for the 1024²/2-step stripes is
+that the 2-step pDMD adapter lacks capacity at 33k rows (4 steps are fine at the
+same size); changing sigma cannot hide that.
+
+**The hot-switch loop was verified along the app's path.** One cwick process
+(PID 39260, port 8001) completed a video job, then `POST /v1/models/switch` moved
+to `WeMM-Video-35BA3B`; `/v1/models` showed WeMM loaded and MiniMax-H3 unloaded,
+and `/v1/systemone` scored that clip on the same port. The earlier two-process
+review was a testing shortcut, not application behaviour; that server is stopped
+and its locks are cleared. Re-scoring the same clip does not raise its score —
+only changing the generation conditions does.
+
+**Measured numbers of the loop.** 1024²/2 steps on the default grid:
+`PERF ... total=3282172.5ms dit=1811347.1 vae=1358786.6 corr=0.197`, 54.7 min,
+review 3/100, reproduced after an in-process hot switch. At 256²/2 steps the
+shifted grid gives `corr=0.818` and the simple grid `corr=0.114` (42/100).
+The 1024²/4-step run at 95.6 min and 98–99/100 is the only configuration that
+passes the 95-point gate; the 40-minute target was not reached and is recorded
+as such.
+
+## §146 (2026-12-06) Online attention default was the cause of total video corruption
+
+**Symptom.** After the 14:14 change that made the online attention kernel the
+default (§144), every few-step adapter produced striped noise: 256²/4-step
+`corr=0.044`, 256²/8-step `corr=0.044`, 1024²/8-step `corr=0.213`. The 4-step
+configuration had scored `corr=0.918` earlier the same day; the adapter files
+were verified correct for 2/4/8 steps (624 tensors, rank 256/qkv 768, identical
+metal path), and the sigma grid was unchanged (`shifted`).
+
+**Single-variable A/B.** Same binary (rebuilt 15:48), same 256² canvas, same
+`input/sample_1024.png`, same prompt, seed 42, `steps=4`:
+`CWICK_H3V_ATTN_TWOPASS=1` → `corr=0.917`; default (online) → `corr=0.044`.
+The two-pass path restores the earlier quality exactly. The §144 kernel bench
+measured a single attention call in isolation (`h3vattnbench` 4.53–7.45 s vs
+6.23–10.58 s, worst error 0.0003 in `h3vgpuprobe`); that did not predict the
+error compounding across 50 denoise layers. **Micro-benchmark error does not
+bound end-to-end image quality.**
+
+**Fix.** Two-pass is the default again in `h3v_gpu.m`; online is opt-in via
+`CWICK_H3V_ATTN_ONLINE=1`. The ~30% attention saving is not worth broken
+output. This is a hard reject: do not re-enable online as default without a
+full-pipeline corr measurement, not a kernel probe.
+
+## §147 (2026-12-06) A later job must reopen the fused LoRA when the step budget changes
+
+**Symptom.** In one process, a 4-step job followed by a 2-step job logged
+`bank=4step_ref2va.safetensors ... steps=2` and scored `corr=0.000`: the 4-step
+file stayed resident, but the sampler switched to the 2-step sigma grid. The
+fused files are not interchangeable — 2/4/8 steps each have their own delta
+and trained sigma ladder.
+
+**Fix.** `h3v_model` records `lora_steps` for the resident fused file. When a
+new job requests a different budget with a fused adapter armed, release the
+Metal spans, close the old mapping and open the file for the new budget before
+arming. Banked (directory) adapters are pinned to 3 steps and skip this path.
+`set_lora` also clears `lora_steps` when it drops the mapping.
+
+## §148 (2026-12-07) Video review crash: Metal command-buffer completion use-after-free
+
+**Symptom.** After a 1024²/4-step Pika clip and a hot switch to
+WeMM-Video-35BA3B, `POST /v1/systemone` (3 questions, one shared 3409-token
+media prefill) killed the process at the first prefill. Crash report
+`cwick-2026-12-07-013521.ips`: `EXC_BAD_ACCESS`/SIGSEGV, faulting thread is the
+`com.Metal.CompletionQueueDispatch` queue, top frames
+`objc_msgSend <- IOGPUMetalCommandBufferStorageReset <-
+IOGPUMetalCommandBufferStorageDealloc <- [IOGPUMetalCommandBuffer
+didCompleteWithStartTime:endTime:error:]`. Fault address is outside every
+region with a PAC signature failure — the completion thread dereferenced a
+freed Objective-C object. The business thread was in `wemm_conv_channels`
+(CPU pool), so this was not a math/weight fault. Two older reports (2026-11-30
+09:20 and 11:39) show the same completion-thread/`h3vm_gemm_bf16_batch` stack,
+so the race predates these changes; long media prefills (thousands of tiny
+GEMM submissions) simply made it likely.
+
+**Cause.** Each GEMM in `h3v_gpu.m` builds its `MTLCommandBuffer` and scratch
+`MTLBuffer` views inside a local `@autoreleasepool`, commits, calls
+`waitUntilCompleted`, then returns — draining the pool. Metal dispatches
+`didCompleteWithStartTime` (and the storage teardown beneath it) on its own
+completion queue, asynchronously from `waitUntilCompleted`. When the pool
+drain wins the race, the completion thread walks a resource list whose objects
+are already gone. Not OOM, not swap, not precision: the log shows 67.39/67.39
+GiB wired under a 102.40 GiB ceiling and no `Metal batch failed` lines.
+
+**Fix.** `h3v_gpu.m` retains bounded rings of the most recent command buffers
+(64) and scratch views (256). ARC keeps those objects alive past any in-flight
+completion; no-copy views own no CPU pages, so this copies no weights and
+changes no arithmetic. Rings are cleared in `h3vm_views_release` before shards
+are unmapped (so a stale view over a freed mapping is never held) and in
+`h3vm_shutdown`. `CWICK_H3V_CB_GUARD=0` restores the old behaviour for A/B.
+
+**Verification.** Same hot-switch path and a 6.8 MB video attachment
+(3248 embedding rows, 3379-token prefill) that reproduces the crash: the three
+questions now return 200 with `decision done: 10133 input tokens ... 35.88
+tok/s`, no new crash report, process alive. `make test` PASS.

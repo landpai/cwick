@@ -473,7 +473,7 @@ HELP/TYPE 与当前值，可按名筛选、点选任意指标（最多 4 个）�
 | GET | `/v1/generate/{id}/content` | 下载完成的 16-bit 立体声 WAV：Music3 为 32 kHz，YuE2 为 48 kHz |
 | POST | `/v1/generate/upload-cover` | 翻唱别名；`uploadUrl` 接受本地 WAV 的 base64/data URL，或已完成的本地 `taskId` + `audioId` |
 | GET | `/v1/generate/record-generation?id=…` | Suno 风格的本地任务轮询别名 |
-| POST | `/v1/videos` | 异步视频任务；JSON 传 `prompt`、`size`（`WxH`，每轴 256–2560、32 的倍数）、`seconds`、可选 `steps`（1–30，0 = 30 步）与 `image`（base64/data URL 参考图）；只有 `variant:"Ref2VA"`；需要 `--videos` / `CWICK_VIDEO_MODEL` |
+| POST | `/v1/videos` | 异步视频任务；JSON 传 `prompt`、`size`（`WxH`，每轴 256–2560、32 的倍数）、`seconds`、可选 `steps`（1–30，0 = 30 步）、`lora`（布尔值/模型名：装载少步适配器；`Pika-H3-Flex-Turbo-LoRA` 按 `steps` 选择 2/4/8 步 Ref2VA 文件，`TaoMate-R1` 用四状态蒸馏调度并固定 3 步）与 `image`（base64/data URL 参考图）；只有 `variant:"Ref2VA"`；需要 `--videos` / `CWICK_VIDEO_MODEL` |
 | GET | `/v1/videos/{id}` | 轮询任务：`status`、`progress`、`phase`、`steps_done` / `steps_total`；完成后带 `cwick` 对象，含逐阶段计时、`spatial_corr`、`snr_db`、`suspect_noise` |
 | GET | `/v1/videos/{id}/content` | 流式返回完成的 mp4 |
 | POST | `/v1/completions` | 纯文本补全，流式或非流式 |
@@ -618,7 +618,7 @@ Agent 会话每轮都重发同一段几千 token 的系统提示。重新 prefil
 
 **图像**——`POST /v1/images/generations` 收 JSON prompt，返回 `{"created":…,"data":[{"b64_json":"…"}]}`；`POST /v1/images/edits` 是 `multipart/form-data`，`image` 字段可重复，响应形状相同。`MiniMax-H3-Image` 跑一个 Qwen3-VL 条件器、一个 50 层 DiT 和一个分块 ViT VAE 解码器。两条权重规则要紧：这个 checkpoint 只在约 4 MP 以上才出干净图，所以任何请求都渲染在 2048² 画布上再 Lanczos 缩回请求尺寸（512² 的开销和 2048² 相同）；VAE 必须按 256 px 分块、带重叠与交叉淡入解码，整张一次解会出可见网格。两个响应都带逐阶段的 `cwick` 计时对象，每个阶段发生时都打一行带时间戳的 `[image]` stdout 日志。参数限制（6 步、`guidance_scale: 1`、只支持 `b64_json`）与完整数值对齐在 [docs/IMAGE.zh-CN.md](docs/IMAGE.zh-CN.md)。
 
-**视频**——`POST /v1/videos` 返回 `202` 与任务 `id`；`GET /v1/videos/{id}` 轮询 `status` / `progress` / `phase` / `steps_done` / `steps_total`，`status` 变成 `completed` 后用 `GET /v1/videos/{id}/content` 流式取 mp4。任务收 JSON `prompt`、`size`（`WxH`，每轴 256–2560、32 的倍数）、`seconds`，以及可选 `steps`（1–30；0 保留 30 步调度）与 `image`（base64 或 data URL 参考图）。`MiniMax-H3` **只用 Ref2VA** transformer：参考图折进文本呈现，首帧/尾帧分区既不探测也不接受，`variant` 指定它会得到 HTTP 400。50 层 DiT（hidden 5376、24 个视频 latent）按需打开，占 61.73 GiB，VAE 与文本编码器保持映射；DiT 和视频 VAE 在 Metal 上走 BF16/F32 张量核 GEMM，`CWICK_H3V_GPU=0` 回退 CPU。权重阶段装得下内存上限时 wire 常驻，`cwick:model_resident_bytes` / `cwick:model_wired` 回报决策。DiT 行数随画布近似平方增长，2K 全 30 步要数小时——`steps:2..4` 给出几分钟的验证片段。每个任务的 `cwick` 对象带逐阶段计时（含参考图 VAE 的 `encode_ms`）与 `spatial_corr`、`snr_db`、`suspect_noise`；阶段以 `[video]` 行进 stdout，`cwick:video_*` 进 `/v1/metrics`。完整请求规则见 [docs/SERVER.zh-CN.md](docs/SERVER.zh-CN.md)，实测结论见 `docs/DECISIONS.zh-CN.md` §89–§103。
+**视频**——`POST /v1/videos` 返回 `202` 与任务 `id`；`GET /v1/videos/{id}` 轮询 `status` / `progress` / `phase` / `steps_done` / `steps_total`，`status` 变成 `completed` 后用 `GET /v1/videos/{id}/content` 流式取 mp4。任务收 JSON `prompt`、`size`（`WxH`，每轴 256–2560、32 的倍数）、`seconds`，以及可选 `steps`（1–30；0 保留 30 步调度）、可选 `lora`（布尔值或模型名字符串——`Pika-H3-Flex-Turbo-LoRA` 按 `steps` 选择 2 步草稿、4 步标准或 8 步高清 Ref2VA 文件，`TaoMate-R1` 使用分 bank 的 F32 适配器并把步数固定为 3；BF16 增量走 Metal GEMM 路径；可用 `CWICK_H3V_LORA` 覆盖路径、`CWICK_H3V_LORA_BANK` 给分 bank 适配器选 bank）与 `image`（base64 或 data URL 参考图）。完成的任务回显 `lora`，stdout 输出一行 `PERF`，含各阶段与适配器类型、装载的文件/bank。`MiniMax-H3` **只用 Ref2VA** transformer：参考图折进文本呈现，首帧/尾帧分区既不探测也不接受，`variant` 指定它会得到 HTTP 400。50 层 DiT（hidden 5376、24 个视频 latent）按需打开，占 61.73 GiB，VAE 与文本编码器保持映射；DiT 和视频 VAE 在 Metal 上走 BF16/F32 张量核 GEMM，`CWICK_H3V_GPU=0` 回退 CPU。权重阶段装得下内存上限时 wire 常驻，`cwick:model_resident_bytes` / `cwick:model_wired` 回报决策。DiT 行数随画布近似平方增长，2K 全 30 步要数小时——`steps:2..4` 给出几分钟的验证片段。每个任务的 `cwick` 对象带逐阶段计时（含参考图 VAE 的 `encode_ms`）与 `spatial_corr`、`snr_db`、`suspect_noise`；阶段以 `[video]` 行进 stdout，`cwick:video_*` 进 `/v1/metrics`。完整请求规则见 [docs/SERVER.zh-CN.md](docs/SERVER.zh-CN.md)，实测结论见 `docs/DECISIONS.zh-CN.md` §89–§103。
 
 ```sh
 # 4 步 256x256 验证片段；机器上有代理时必须带 --noproxy '*'
@@ -690,6 +690,10 @@ curl -s --noproxy '*' localhost:8001/v1/videos/$JOB/content -o clip.mp4
 | MiniMax-H3 | 视频，256²，30 步，metal | ≈2126 s | 文本 84 + DiT 60–67 s/步 ×30 + VAE 64；102 帧 / 4.25 s |
 | MiniMax-H3 | 视频，256²，4 步，metal | 597 s | DiT 441 s；`steps:2..4` 用于快速验证 |
 | MiniMax-H3 | 视频，544×960，30 步，metal | ≈11678 s | DiT 363–409 s/步——行数随画布² 增长 |
+| MiniMax-H3 + TaoMate-R1 | 视频，1024²，3 步，metal，`lora:true` | **4669.4 s** | DiT 3146.3 + 视频 VAE 1378.5 + 文本 103.6 + refenc/pack 71；bank=cold，corr 0.929，102 帧；该画布下 DiT 预算约为 30 步的 1/10 |
+| MiniMax-H3 + Pika | 视频，1024²，4 步，metal，`lora:"Pika-H3-Flex-Turbo-LoRA"` | **5734.8 s** | DiT 4173.8 + 视频 VAE 1449.5 + 文本 97.7；corr 0.918，WeMM 回评 98/100（客观三问口径不变） |
+| MiniMax-H3 + Pika | 视频，1024²，4 步，改进提示词，metal | **5955.6 s** | DiT 4361.3 + 视频 VAE 1481.7；同一口径回评 99/100，诊断为推近时发丝粘连、五官轻微错位 |
+| MiniMax-H3 + Pika | 视频，1024²，2 步草稿，metal | **3282.2 s** | DiT 1811.3 + 视频 VAE 1358.8；`corr=0.197`、条纹噪声、回评 3/100——2 步档不满足 95 分门槛 |
 | MiniMax-Music3 | 生成，1 s，2 步，metal | 28.60 s | load 4.45 + global LM 12.72 + depth 6.51 + flow 2.33 + vocoder 2.57 |
 | MiniMax-Music3 | 生成，1 s，2 步，紧凑词表头 + QKV 合并 | **25.63 s** | load 4.18 + global LM 9.90 + depth 6.62 + flow 2.39 + vocoder 2.50；同 seed 的 WAV 与全词表头/独立 QKV 的 A/B 逐字节一致 |
 | MiniMax-Music3 | `POST /v1/generate`，文本→音乐冷切换 | 54.60 s | 同一 1 s / 2 步冒烟任务走 HTTP；global LM 30.71 + depth 16.81 |

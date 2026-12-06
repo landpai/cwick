@@ -38,8 +38,12 @@
     /* step 2 */
     source: null,          /* { name, dataUrl, base64, mime, fromStep1, prompt } */
     vbusy: false, vcancel: false, vjob: null,
-    vstartedAt: 0, vtimer: 0, vlast: null
+    vstartedAt: 0, vtimer: 0, vlast: null,
+    /* step 3: WeMM quality review + iteration */
+    qbusy: false, qstop: false, qclip: null,   /* qclip = { blob, url, prompt, body, job, source } */
+    qbest: 0, qhistory: [], qround: 0
   };
+  var Q_TARGET = 95;
 
   /* One row drives both render sizes: step 1 posts `image` to an image
    * endpoint, step 2 posts `video` to /v1/videos. Every video size is an exact
@@ -202,6 +206,14 @@
     });
     $('stage1').hidden = n !== 1;
     $('stage2').hidden = n !== 2;
+    $('stage3').hidden = n !== 3;
+    if (n === 3) {
+      if (!S.qclip && S.vlast && S.vlast.url) {
+        adoptVideoForReview();
+      } else {
+        showReviewClip();
+      }
+    }
   }
 
   /* ---------------------------------------------------------------- */
@@ -432,11 +444,35 @@
       img.src = dataUrl;
     });
   }
+  /* Pick the closest paired size row from the source image's own aspect
+   * ratio and short edge, so a 1024x1024 reference auto-selects the square
+   * 1024 pair (image 1024 / video 1024) and step 1 and step 2 stay matched. */
+  function autoPairForImage(w, h) {
+    if (!w || !h) return null;
+    var best = null, bestErr = 1e18;
+    SIZE_PAIRS.forEach(function (p) {
+      var ia = p.image.split('x'), va = p.video.split('x');
+      var ar = parseInt(ia[0], 10) / parseInt(ia[1], 10);
+      var want = w / h;
+      var err = Math.abs(Math.log(ar / want));
+      if (err < bestErr) { bestErr = err; best = p; }
+    });
+    return best;
+  }
   async function setSourceFromDataUrl(dataUrl, name, fromStep1, prompt) {
     var small = await shrinkImage(dataUrl, 1024) ||
       { dataUrl: dataUrl, base64: String(dataUrl).split(',')[1] || '', mime: 'image/png' };
     setSource({ name: name, dataUrl: small.dataUrl, base64: small.base64,
       mime: small.mime, fromStep1: fromStep1, prompt: prompt || '' });
+    /* For a user-supplied (not step-1) image, adapt both canvases to it. */
+    if (!fromStep1) {
+      var img = new Image();
+      img.onload = function () {
+        var p = autoPairForImage(img.naturalWidth, img.naturalHeight);
+        if (p) applyPair(p.id, true);
+      };
+      img.src = small.dataUrl;
+    }
   }
   function setSource(src) {
     S.source = src;
@@ -542,8 +578,11 @@
 
     var steps = parseInt($('vsteps').value, 10);
     if (!steps || steps < 1) steps = 0;   /* 0 = engine default (30) */
+    var useLora = !!($('useLora') && $('useLora').checked);
+    var loraModel = ($('loraModel') && $('loraModel').value) || 'Pika-H3-Flex-Turbo-LoRA';
     var body = { prompt: prompt, size: $('vsize').value, seconds: parseInt($('vseconds').value, 10),
-      seed: parseInt($('vseed').value, 10) || 0 };
+      seed: parseInt($('vseed').value, 10) || 0,
+      lora: useLora ? loraModel : false };
     if (steps) body.steps = steps;
     if (useRef && S.source) body.image = S.source.dataUrl;
     try {
@@ -586,7 +625,8 @@
       S.vlast = { id: id, url: curl, bytes: cblob.size, prompt: prompt, at: Date.now(),
         seconds: body.seconds, size: body.size,
         pair: PAIR_BY_VIDEO[body.size] ? PAIR_BY_VIDEO[body.size].id : null,
-        steps: steps, ref: !!(useRef && S.source), cw: final.cwick || null };
+        steps: steps, lora: useLora ? loraModel : false, ref: !!(useRef && S.source),
+        cw: final.cwick || null };
       $('vdownload').onclick = function () {
         var a = document.createElement('a');
         a.href = S.vlast.url;
@@ -595,6 +635,9 @@
       };
       finishVProgress(final, final.cwick);
       pushVideoHistory(S.vlast);
+      S.qclip = null; S.qround = 0;   /* reset review so step 3 adopts the fresh clip */
+      $('qScore').textContent = '—'; $('qScore').className = '';
+      $('qBest').textContent = '最佳 —'; S.qbest = 0;
       await resolveModels();
     } catch (e) {
       failVProgress((e && e.message) || String(e));
@@ -608,6 +651,396 @@
     $('vspin').style.display = ''; $('vbarIn').style.background = '';
     $('vcost').textContent = '首次请求会热切换到视频模型';
   }
+
+  /* ---------------------------------------------------------------- */
+  /* step 3: WeMM video quality review + closed-loop iteration          */
+  /* ---------------------------------------------------------------- */
+
+  /* Bring the just-generated step-2 video into the review panel. */
+  function adoptVideoForReview() {
+    if (!S.vlast || !S.vlast.id) return;
+    var url = '/v1/videos/' + encodeURIComponent(S.vlast.id) + '/content';
+    S.qclip = {
+      blob: null, url: url, remote: true,
+      jobId: S.vlast.id,
+      prompt: ($('vprompt').value || '').trim(),
+      body: {
+        prompt: ($('vprompt').value || '').trim(),
+        size: S.vlast.size || $('vsize').value,
+        seconds: S.vlast.seconds || parseInt($('vseconds').value, 10),
+        steps: S.vlast.steps || 4,
+        seed: parseInt($('vseed').value, 10) || 0,
+        lora: S.vlast.lora || false
+      },
+      source: S.source ? { dataUrl: S.source.dataUrl } : null
+    };
+    showReviewClip();
+  }
+
+  function showReviewClip() {
+    var v = $('qVideo');
+    if (!S.qclip) {
+      v.hidden = true; v.removeAttribute('src'); $('qEmpty').hidden = false;
+      $('qReview').disabled = true; $('qIterate').disabled = true;
+      $('reviewPill').textContent = '等待视频'; $('reviewPill').className = 'pill';
+      return;
+    }
+    v.src = S.qclip.url; v.hidden = false; $('qEmpty').hidden = true;
+    $('qReview').disabled = S.qbusy; $('qIterate').disabled = S.qbusy;
+    $('reviewPill').textContent = '视频就绪 · WeMM 回评待命';
+    $('reviewPill').className = 'pill ready';
+  }
+
+  function blobToDataUrl(blob) {
+    return new Promise(function (resolve, reject) {
+      var r = new FileReader();
+      r.onload = function () { resolve(r.result); };
+      r.onerror = function () { reject(new Error('读取视频失败')); };
+      r.readAsDataURL(blob);
+    });
+  }
+
+  function setQScore(score) {
+    var el = $('qScore');
+    el.textContent = Number.isFinite(score) ? String(score) : '—';
+    el.className = !Number.isFinite(score) ? '' : (score >= Q_TARGET ? '' : (score >= 60 ? 'mid' : 'low'));
+  }
+
+  function parseObj(raw) {
+    var t = String(raw || '').trim();
+    var a = t.indexOf('{'), b = t.lastIndexOf('}');
+    if (a < 0 || b <= a) return null;
+    try { return JSON.parse(t.slice(a, b + 1)); } catch (e) { return null; }
+  }
+
+  /* Step 2 hot-switches the resident model to the video pipeline, so by the
+   * time review runs the resident is H3, not WeMM. /v1/systemone answers from
+   * the resident model, so switch back before any review call. */
+  async function ensureReviewModel() {
+    var res = await fetch('/v1/models', { cache: 'no-store' });
+    if (authRedirect(res)) throw new Error('authentication required');
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    var j = await res.json();
+    var data = Array.isArray(j.data) ? j.data : [];
+    var wemm = null;
+    for (var i = 0; i < data.length; i++) {
+      if (/WeMM-Video-35BA3B/i.test(data[i].id || '')) { wemm = data[i]; break; }
+    }
+    if (!wemm) throw new Error('目录里没有 WeMM-Video-35BA3B，无法回评');
+    if (wemm.cwick && wemm.cwick.loaded) return wemm.id;
+    var sw = await fetch('/v1/models/switch', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: wemm.id })
+    });
+    if (authRedirect(sw)) throw new Error('authentication required');
+    if (!sw.ok) {
+      var sj = null; try { sj = await sw.json(); } catch (e) {}
+      throw new Error((sj && sj.error && sj.error.message) || ('切换 WeMM 失败 HTTP ' + sw.status));
+    }
+    return wemm.id;
+  }
+
+  /* Ask WeMM (via /v1/systemone) to watch the mp4 and score it. Score is the
+   * mean of the noul "yes" probabilities, exactly as the music app's audio
+   * review does — three yes/no questions, one prefill each, no tokens made. */
+  async function systemOneVideoQuality(videoDataUrl, state) {
+    var questions = {
+      /* Fixed, objective rubric. NEVER edit these to raise the score — the
+       * point of the review is to locate real defects, then fix the clip. */
+      clear: {
+        type: 'noul',
+        instructions: 'Are the frames sharp and clean, with no obvious blur, noise, grid artefacts, banding or black frames?',
+        criteria: { true: 'Sharp and clean', false: 'Blurry or shows artefacts' }
+      },
+      coherent: {
+        type: 'noul',
+        instructions: 'Is the subject and its motion coherent and natural, with a stable camera and no deformed limbs or flicker?',
+        criteria: { true: 'Coherent and natural', false: 'Incoherent or deformed' }
+      },
+      quality: {
+        type: 'noul',
+        instructions: 'Is the overall video quality high, looking like a realistic, clean clip rather than a noisy or low-quality one?',
+        criteria: { true: 'High visual quality', false: 'Low visual quality' }
+      }
+    };
+    var res = await fetch('/v1/systemone', {
+      method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'WeMM-Video-35BA3B',
+        videos: [videoDataUrl],
+        state: state || 'Judge only the visible frames of this short generated video.',
+        questions: questions
+      })
+    });
+    if (authRedirect(res)) throw new Error('authentication required');
+    var j = null; try { j = await res.json(); } catch (e) { j = null; }
+    if (!res.ok) throw new Error((j && j.error && j.error.message) || ('HTTP ' + res.status));
+    var answers = j.answers || {};
+    var keys = ['clear', 'coherent', 'quality'];
+    var vals = keys.map(function (k) { return Number(answers[k] && answers[k].noul); });
+    if (vals.some(function (v) { return !Number.isFinite(v); }))
+      throw new Error('WeMM 未返回完整画质概率');
+    return {
+      score: Math.round(vals.reduce(function (a, b) { return a + b; }, 0) / vals.length * 100),
+      probs: { clear: vals[0], coherent: vals[1], quality: vals[2] }
+    };
+  }
+
+  /* WeMM's free-form detail comes from a chat read of the same clip. It only
+   * supplies issue text and a rewrite suggestion; the number is noul-based. */
+  async function weMMVideoDetail(videoDataUrl, state, prompt) {
+    var part = { type: 'input_video', input_video: { data: videoDataUrl, format: 'mp4' } };
+    var text = { type: 'text', text:
+      '你在审阅一段 AI 生成的视频。只依据附件中实际可见的画面做判断，用中文回答。'
+      + '只返回一个 JSON 对象，键为 issues（字符串数组，每条是一个具体可见缺陷）、'
+      + 'summary（一句话概述）、suggestion（针对下一条视频提示词的可执行改进建议）。'
+      + '不要用 markdown 包裹 JSON。如果画面确实干净，issues 返回空数组。\n'
+      + '本次生成使用的提示词：\n' + (prompt || '') + '\n' + (state || '') };
+    var res = await fetch('/v1/chat/completions', {
+      method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'WeMM-Video-35BA3B',
+        messages: [{ role: 'user', content: [text, part] }],
+        max_tokens: 500, temperature: 0.0, reasoning_effort: 'none', stream: false
+      })
+    });
+    if (!res.ok) return null;
+    var j = null; try { j = await res.json(); } catch (e) { return null; }
+    var msg = (j.choices && j.choices[0] && j.choices[0].message) || {};
+    return parseObj(msg.content || msg.reasoning_content);
+  }
+
+  function renderReview(result) {
+    setQScore(result.score);
+    var issues = Array.isArray(result.issues) ? result.issues : [];
+    var ul = $('qIssues'); ul.replaceChildren();
+    if (!issues.length) {
+      var li = document.createElement('li'); li.className = 'muted'; li.textContent = '未发现明显问题'; ul.appendChild(li);
+    } else {
+      issues.slice(0, 12).forEach(function (s) {
+        var li = document.createElement('li'); li.textContent = String(s).trim(); ul.appendChild(li);
+      });
+    }
+    $('qSuggestion').textContent = result.suggestion || '暂无';
+    var passed = result.score >= Q_TARGET;
+    $('reviewPill').textContent = passed ? '已达标 ' + result.score + '/100'
+      : result.score + '/100 · 未达标';
+    $('reviewPill').className = 'pill ' + (passed ? 'ok' : 'bad');
+    $('qNote').textContent = '第 ' + S.qround + ' 轮：清晰 ' + (result.probs.clear * 100).toFixed(1)
+      + '% · 连贯 ' + (result.probs.coherent * 100).toFixed(1)
+      + '% · 优质 ' + (result.probs.quality * 100).toFixed(1)
+      + '%（三项均值 ×100）。' + (passed ? '已达 95 分，迭代停止。' : '未达 95 分。');
+    if (result.score > S.qbest) {
+      S.qbest = result.score;
+      $('qBest').textContent = '最佳 ' + S.qbest;
+    }
+    var hist = S.qhistory;
+    hist.unshift({ round: S.qround, score: result.score, probs: result.probs,
+      issues: issues.slice(0, 6), suggestion: result.suggestion || '', at: Date.now() });
+    storePut('reviews', hist.slice(0, 20));
+    renderReviewHistory();
+    return passed;
+  }
+
+  function renderReviewHistory() {
+    var box = $('qHistory');
+    if (!S.qhistory.length) { box.innerHTML = '<p class="muted small">还没有回评记录。</p>'; return; }
+    box.innerHTML = S.qhistory.map(function (h) {
+      var ok = h.score >= Q_TARGET;
+      return '<div class="hist-row"><span class="mono ' + (ok ? 'ok' : 'bad') + '">'
+        + h.score + '</span><span>' + esc(h.suggestion || '第 ' + h.round + ' 轮回评')
+        + '</span><span class="muted mono">#' + h.round + '</span></div>';
+    }).join('');
+  }
+
+  function makeVideoBody(prompt) {
+    var b = S.qclip ? JSON.parse(JSON.stringify(S.qclip.body || {})) : {
+      size: $('vsize').value, seconds: parseInt($('vseconds').value, 10), steps: 4,
+      seed: parseInt($('vseed').value, 10) || 0,
+      lora: ($('loraModel') && $('loraModel').value) || 'Pika-H3-Flex-Turbo-LoRA'
+    };
+    b.prompt = prompt;
+    return b;
+  }
+
+  /* Generate one clip from a prompt, wait for the async job, return its bytes
+   * and job metadata. This is the same /v1/videos flow as step 2, factored for
+   * unattended iteration. */
+  async function generateClip(prompt, onPhase) {
+    var body = makeVideoBody(prompt);
+    var res = await fetch('/v1/videos', {
+      method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    if (authRedirect(res)) throw new Error('authentication required');
+    var j = null; try { j = await res.json(); } catch (e) { j = null; }
+    if (!res.ok) throw new Error((j && j.error && j.error.message) || ('HTTP ' + res.status));
+    var id = j.id;
+    var final = null;
+    while (true) {
+      await sleep(3000);
+      if (S.qstop) throw new Error('已停止');
+      var pr = await fetch('/v1/videos/' + encodeURIComponent(id), { cache: 'no-store' });
+      if (!pr.ok) throw new Error('轮询失败 HTTP ' + pr.status);
+      var pj = await pr.json();
+      if (onPhase) onPhase(pj);
+      if (pj.status === 'completed') { final = pj; break; }
+      if (pj.status === 'failed') throw new Error((pj.error && pj.error.message) || '生成失败');
+    }
+    var cr = await fetch('/v1/videos/' + encodeURIComponent(id) + '/content', { cache: 'no-store' });
+    if (!cr.ok) throw new Error('下载视频失败 HTTP ' + cr.status);
+    var blob = await cr.blob();
+    return { blob: blob, url: URL.createObjectURL(blob), jobId: id, job: final,
+      prompt: prompt, body: body, cw: final.cwick || null };
+  }
+
+  /* Run the full loop: generate -> WeMM review -> if <95, rewrite prompt from
+   * the suggestion and generate again, until 95 or the round cap. */
+  async function iterateReview() {
+    if (S.qbusy) return;
+    S.qbusy = true; S.qstop = false;
+    $('qReview').disabled = true; $('qIterate').disabled = true; $('qStop').disabled = false;
+    var maxRounds = Math.max(1, Math.min(20, parseInt($('qMaxRounds').value, 10) || 8));
+    var gap = Math.max(0, Math.min(60, parseInt($('qGap').value, 10) || 0)) * 1000;
+    var auto = !!($('qAuto') && $('qAuto').checked);
+    var prompt = ($('vprompt').value || '').trim() || (S.qclip && S.qclip.prompt) || '';
+    var t0 = Date.now();
+    try {
+      for (var round = 1; round <= maxRounds; round++) {
+        if (S.qstop) break;
+        S.qround = round;
+        $('qRound').textContent = '第 ' + round + ' / ' + maxRounds + ' 轮';
+        $('reviewPill').textContent = '第 ' + round + ' 轮 · 生成中';
+        $('reviewPill').className = 'pill busy';
+        $('qError').hidden = true;
+
+        var clip;
+        if (round === 1 && S.qclip && !S.qclip._consumed) {
+          clip = S.qclip;                 /* review the video already made in step 2 */
+          S.qclip._consumed = true;
+        } else {
+          clip = await generateClip(prompt, function (pj) {
+            var ph = pj && pj.phase ? pj.phase : (pj && pj.status) || '生成中';
+            var pc = typeof pj.progress === 'number' ? Math.round(pj.progress * 100) : 0;
+            $('reviewPill').textContent = '第 ' + round + ' 轮 · ' + ph + ' ' + pc + '%';
+          });
+          S.qclip = clip;
+          showReviewClip();
+        }
+
+        $('reviewPill').textContent = '第 ' + round + ' 轮 · 切换到 WeMM 并回评（约 4–5 分钟）';
+        $('qIterate').disabled = true;
+        await ensureReviewModel();   /* step 2 left the video model resident */
+        var dataUrl = clip.blob ? await blobToDataUrl(clip.blob)
+          : await (await fetch(clip.url, { cache: 'no-store' })).blob().then(blobToDataUrl);
+        var state = $('qState').value.trim();
+        var quality = await systemOneVideoQuality(dataUrl, state);
+        quality.issues = []; quality.suggestion = '';
+        try {
+          var detail = await weMMVideoDetail(dataUrl, state, clip.prompt);
+          if (detail) {
+            quality.issues = Array.isArray(detail.issues) ? detail.issues
+              : (detail.issues ? [String(detail.issues)] : []);
+            quality.suggestion = detail.suggestion || '';
+          }
+        } catch (e) { /* noul score stands even if the detail chat fails */ }
+        var passed = renderReview(quality);
+        $('qElapsed').textContent = fmtDur(Date.now() - t0);
+        CWICK_INFO_UI('WeMM video review round ' + round + ': score=' + quality.score
+          + ' clear=' + quality.probs.clear.toFixed(4)
+          + ' coherent=' + quality.probs.coherent.toFixed(4)
+          + ' quality=' + quality.probs.quality.toFixed(4));
+        if (passed) {
+          $('qNote').textContent = '第 ' + round + ' 轮达到 ' + quality.score
+            + '/100，迭代完成，用时 ' + fmtDur(Date.now() - t0) + '。';
+          break;
+        }
+        if (!auto) {
+          $('qNote').textContent = '未达标。按「按建议改写提示词」更新 vprompt 后可继续下一轮。';
+          break;
+        }
+        if (!quality.suggestion) {
+          $('qNote').textContent = '未达标但 WeMM 未给出改写建议，停止迭代以免盲目重试。';
+          break;
+        }
+        prompt = rewritePrompt(clip.prompt, quality.suggestion, quality.issues);
+        $('vprompt').value = prompt;
+        $('qNote').textContent = '已按 WeMM 建议改写提示词，' + gap / 1000 + ' 秒后进入第 '
+          + (round + 1) + ' 轮。';
+        if (gap) await sleep(gap);
+      }
+    } catch (e) {
+      $('qError').hidden = false; $('qError').textContent = (e && e.message) || String(e);
+      $('reviewPill').textContent = S.qstop ? '已停止' : '回评失败';
+      $('reviewPill').className = 'pill bad';
+    } finally {
+      S.qbusy = false; S.qstop = false;
+      $('qReview').disabled = !S.qclip; $('qIterate').disabled = !S.qclip;
+      $('qStop').disabled = true;
+    }
+  }
+
+  /* Turn WeMM's concrete issue list into short, actionable constraints that
+   * are appended to the ORIGINAL prompt. We never delete prior constraints,
+   * but we strip the marker so successive rounds do not stack duplicates. */
+  var WEMM_FIX_RULES = [
+    [/motion blur|smear|smudg|blurr|soft focus|模糊|拖影|涂抹|发虚/i, '画面全程清晰锐利，无运动模糊、无拖影、无涂抹感'],
+    [/turn|rotat|spin|whip|转身|旋转|甩头/i, '避免转身与大幅旋转，保持正面朝向镜头'],
+    [/face|facial|eye|nose|mouth|feature|面部|五官|眼睛|鼻子|嘴巴/i, '面部五官全程稳定、不变形、不位移'],
+    [/hand|finger|limb|deform|手指|手部|肢体|畸形|变形/i, '手部与肢体结构自然完整，无畸形'],
+    [/flicker|jitter|shak|unstable|抖动|闪烁|不稳定/i, '镜头稳定无抖动、无闪烁'],
+    [/grid|checker|artefact|artifact|banding|color block|stripe|网格|色带|条纹|伪影/i, '无网格伪影、无色带、无条纹'],
+    [/hair|头发|发丝/i, '头发自然服帖、不出现飘散拉丝'],
+    [/black frame|dark frame|黑帧|暗帧/i, '无黑帧、无异常暗帧'],
+    [/background|背景/i, '背景光影柔和、保持一致']
+  ];
+  function rewritePrompt(prompt, suggestion, issues) {
+    var base = String(prompt || '').trim()
+      .replace(/\n?\[WeMM 改进\][\s\S]*$/, '').trim();
+    var text = ((issues || []).join(' ') + ' ' + String(suggestion || '')).toLowerCase();
+    var fixes = [];
+    WEMM_FIX_RULES.forEach(function (rule) {
+      if (rule[0].test(text) && fixes.indexOf(rule[1]) < 0) fixes.push(rule[1]);
+    });
+    if (!fixes.length) {
+      /* Fall back to the raw suggestion so no round is wasted. */
+      var s = String(suggestion || '').trim().replace(/\s+/g, ' ').slice(0, 300);
+      if (s) fixes.push(s);
+    }
+    if (!fixes.length) return base;
+    return base + '\n[WeMM 改进] ' + fixes.join('；') + '。';
+  }
+
+  async function reviewOnce() {
+    if (S.qbusy || !S.qclip) return;
+    S.qbusy = true; $('qReview').disabled = true; $('qIterate').disabled = true;
+    $('reviewPill').textContent = '切换到 WeMM 并回评（约 4–5 分钟）'; $('reviewPill').className = 'pill busy';
+    $('qError').hidden = true;
+    try {
+      await ensureReviewModel();
+      S.qround = S.qround || 1;
+      var dataUrl = S.qclip.blob ? await blobToDataUrl(S.qclip.blob)
+        : await (await fetch(S.qclip.url, { cache: 'no-store' })).blob().then(blobToDataUrl);
+      var state = $('qState').value.trim();
+      var quality = await systemOneVideoQuality(dataUrl, state);
+      quality.issues = []; quality.suggestion = '';
+      try {
+        var detail = await weMMVideoDetail(dataUrl, state, S.qclip.prompt);
+        if (detail) {
+          quality.issues = Array.isArray(detail.issues) ? detail.issues
+            : (detail.issues ? [String(detail.issues)] : []);
+          quality.suggestion = detail.suggestion || '';
+        }
+      } catch (e) {}
+      renderReview(quality);
+    } catch (e) {
+      $('qError').hidden = false; $('qError').textContent = (e && e.message) || String(e);
+      $('reviewPill').textContent = '回评失败'; $('reviewPill').className = 'pill bad';
+    } finally {
+      S.qbusy = false; $('qReview').disabled = false; $('qIterate').disabled = false;
+    }
+  }
+
   function CWICK_INFO_UI(msg) { if (window.console && console.info) console.info('[cwick] ' + msg); }
 
   /* ---------------------------------------------------------------- */
@@ -759,12 +1192,26 @@
       if (bar) bar.classList.add('on');
       CWICK_INFO_UI('quick-verify preset: paired 256x256 / 256x256 / 4s / 4 steps');
     });
+    if ($('useLora') && $('loraModel')) {
+      var syncLora = function () { $('loraModel').disabled = !$('useLora').checked; };
+      $('useLora').addEventListener('change', syncLora);
+      syncLora();
+    }
     $('vclear').addEventListener('click', function () {
       $('resultVideo').pause(); $('resultVideo').hidden = true; $('resultVideo').removeAttribute('src');
       $('vempty').hidden = false; $('vdownload').disabled = true; resetVProgress();
     });
     $('vclearHistory').addEventListener('click', async function () {
       await storePut('videos', []); renderVideoHistory([]);
+    });
+    /* step 3 */
+    $('qReview').addEventListener('click', reviewOnce);
+    $('qIterate').addEventListener('click', iterateReview);
+    $('qStop').addEventListener('click', function () { S.qstop = true; });
+    $('qMaxRounds').addEventListener('input', function () { $('qMaxLbl').textContent = this.value; });
+    $('qClearHistory').addEventListener('click', async function () {
+      S.qhistory = []; await storePut('reviews', []); renderReviewHistory();
+      $('qBest').textContent = '最佳 —'; S.qbest = 0;
     });
     $('share').addEventListener('click', share);
     $('closeShare').addEventListener('click', function () {
@@ -780,6 +1227,12 @@
     await storeProbe();
     renderImageHistory(await loadImageHistory());
     renderVideoHistory(await loadVideoHistory());
+    var rh = await storeGet('reviews');
+    S.qhistory = Array.isArray(rh) ? rh : [];
+    S.qbest = S.qhistory.reduce(function (m, h) { return Math.max(m, h.score || 0); }, 0);
+    if (S.qbest) $('qBest').textContent = '最佳 ' + S.qbest;
+    renderReviewHistory();
+    showReviewClip();
     await resolveModels();
   }
 
