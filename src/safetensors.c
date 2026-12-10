@@ -299,6 +299,19 @@ static cwick_status saf_parse_shard(cwick_safetensors *saf, const char *shard,
                         continue;
                     }
                 }
+                /* Qwen4's hashed n-gram table stores its FP8 rows in 128
+                 * `...ngram_embedding.shard_N.weight` shards that share one
+                 * `...ngram_embedding.weight_scale` scalar living in a
+                 * different shard. The Q4 backend resolves that shared scale
+                 * by name itself; there is no per-shard companion here, so do
+                 * not reject the weight for lacking one. */
+                if (!cwick_json_get(root, dname) && strstr(name, "ngram_embedding.shard_") &&
+                    strstr(name, ".weight")) {
+                    t->scale_inv = NULL;
+                    t->scale_inv_rows = 0;
+                    t->scale_inv_cols = 0;
+                    continue;
+                }
                 if (!cwick_json_get(root, dname)) {
                     cwick_error_set(err, CWICK_ERR_CONTRACT,
                                    "safetensors shard %s tensor %s: missing scale",

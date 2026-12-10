@@ -29,6 +29,7 @@
 #include "json.h"
 #include "log.h"
 #include "mm_prompt.h"
+#include "pfx.h"
 #include "q35_prompt.h"
 #include "ik_prompt.h"
 #include "wemm_media.h"
@@ -504,7 +505,9 @@ static jev_family family_of(const cwick_model_spec *spec) {
     if (strncasecmp(t, "minimax", 7) == 0) return JEV_FAMILY_MM;
     if (strncasecmp(t, "qwen3_5", 7) == 0) return JEV_FAMILY_Q35;
     if (strncasecmp(t, "inkling2", 8) == 0) return JEV_FAMILY_IK;
-    if (strncasecmp(t, "wemm_qwen3_5_moe", 16) == 0) return JEV_FAMILY_WEMM;
+    /* Qwen4 shares WeMM's ChatML prompt and visual media pipeline. */
+    if (strncasecmp(t, "wemm_qwen3_5_moe", 16) == 0 ||
+        strncasecmp(t, "qwen4_moe", 9) == 0) return JEV_FAMILY_WEMM;
     return JEV_FAMILY_GLM;
 }
 
@@ -1136,33 +1139,97 @@ int jev_decide(cwick_engine *eng, const cwick_tokenizer *tok,
      * a very short "prefix" would usually be the chat template's boilerplate
      * rather than the state. */
     if (prefix < 48) prefix = 0;
-    /* Reuse is limited to the backend whose state can be continued exactly.
+    /* Reuse comes in two shapes, and which one applies is a property of the
+     * backend rather than a choice made here.
      *
      * Moving the cursor and prefilling over the tail is only safe when the
      * cross-token state is addressed by position. MiniMax is GQA + KV and
      * reproduces the uninterrupted readout bit for bit (measured |dp| = 0.0
-     * on a three-question request). The other two accumulate state that a
+     * on a three-question request). DeepSeek and GLM accumulate state that a
      * rewrite does not undo: with the same three questions, moving the cursor
      * changed two of three answers on DeepSeek (|dp| = 0.56) and one on GLM
-     * (|dp| = 0.41). Snapshotting that state and putting it back -- the pfx
+     * (|dp| = 0.41). Snapshotting their state and putting it back -- the pfx
      * mechanism -- fixed the *choices* on GLM but left |dp| = 0.11, because
-     * the DSA indexer keeps a partially filled pool whose tail is not
-     * restored exactly, so it is not used here either. Both keep the old
-     * N-full-prefills path until their apply is exact; the interface below is
-     * where that lands when it is.
+     * the DSA indexer keeps a partially filled pool whose tail is not restored
+     * exactly, so neither of them uses reuse here.
      *
-     * CWICK_JEV_REUSE_ALL=1 measures a backend that has been made resumable;
-     * CWICK_JEV_NO_PREFIX_REUSE=1 forces the old path. */
-    if ((family_of(spec) != JEV_FAMILY_MM && !getenv("CWICK_JEV_REUSE_ALL")) ||
-        req.n_images || req.n_audios || req.n_videos)
+     * Qwen4 / WeMM is the second shape: the GDN recurrence and the short-conv
+     * history cannot be rewound either, but they *can* be snapshotted at the
+     * prefix boundary and put back before every question (pfx kind 4). What is
+     * restored is the state an uninterrupted prefill of that prefix would have
+     * produced -- recurrence, conv window, PLE n-gram ring and every
+     * full-attention KV row below the boundary -- so N full prefills become
+     * one prefix plus N suffixes with nothing approximated in the state. Only
+     * the chunk boundary of each suffix differs, which is the sole place float
+     * accumulation can drift.
+     *
+     * The remaining families keep the N-full-prefills path until their apply is
+     * exact; the loop below is where that lands when it is.
+     *
+     * CWICK_JEV_REUSE_ALL=1 measures a cursor-resumable backend;
+     * CWICK_JEV_NO_SNAP=1 turns the snapshot path off;
+     * CWICK_JEV_NO_PREFIX_REUSE=1 forces the old path for everything. */
+    const bool media = req.n_images || req.n_audios || req.n_videos ||
+                       wemm_batch.count > 0;
+    const bool cursor_ok = family_of(spec) == JEV_FAMILY_MM ||
+                           getenv("CWICK_JEV_REUSE_ALL");
+    const bool snap_ok = family_of(spec) == JEV_FAMILY_WEMM &&
+                         !getenv("CWICK_JEV_NO_SNAP");
+    bool use_snap = false;
+    if (media || (!cursor_ok && !snap_ok) || prefix <= 0)
         prefix = 0;
-    if (getenv("CWICK_JEV_NO_PREFIX_REUSE")) prefix = 0;
+    else if (snap_ok && !cursor_ok)
+        use_snap = true;
+    if (getenv("CWICK_JEV_NO_PREFIX_REUSE")) {
+        prefix = 0;
+        use_snap = false;
+    }
 
     int64_t prefilled = 0, reused = 0;
+    cwick_prefix_state snap;
+    memset(&snap, 0, sizeof(snap));
+    bool have_snap = false;
+    /* Diagnostic: keep the split (prefix, then suffix) but skip the snapshot
+     * round trip, so a resumed prefill can be compared against an
+     * uninterrupted one without the pack/apply pair in between. Separates "the
+     * state cannot be continued" from "the state cannot be transported". */
+    const bool snap_noop = getenv("CWICK_JEV_SNAP_NOOP") != NULL;
+    if (use_snap) {
+        /* The prefix is prefilled once, on its own, so that the state at the
+         * boundary is a state that exists rather than a position in the middle
+         * of some later question's pass. */
+        CWICK_INFO("systemone", "shared prefix %lld tokens: one prefill, "
+                   "snapshot, %zu suffix(es) follow",
+                   (long long)prefix, req.nq);
+        cwick_error_clear(&e);
+        if (cwick_engine_prefill_logits_at(eng, ids_all[0], prefix, 0, logits,
+                                          &e) != CWICK_OK) {
+            fail(err, errcap, "shared prefix prefill failed: %s",
+                 cwick_error_message(&e));
+            goto done;
+        }
+        if (snap_noop) {
+            have_snap = true;
+            prefilled += prefix;
+        } else if (cwick_engine_capture_prefix(eng, prefix, &snap, &e) != CWICK_OK) {
+            /* A cache is an optimisation: a backend that cannot snapshot gets
+             * the path that was there before it, not an error. */
+            CWICK_INFO("systemone", "prefix snapshot unavailable (%s): each "
+                       "question prefills the whole prompt",
+                       cwick_error_message(&e));
+            use_snap = false;
+            prefix = 0;
+        } else {
+            have_snap = true;
+            prefilled += prefix;
+        }
+    }
+
     for (size_t qi = 0; qi < req.nq; qi++) {
         jev_q *q = &req.q[qi];
         int64_t n = len_all[qi];
-        int64_t from = (qi > 0 && prefix > 0 && n > prefix) ? prefix : 0;
+        int64_t from = (prefix > 0 && n > prefix && (have_snap || qi > 0))
+                           ? prefix : 0;
         int64_t slice = n - from;
         if (from > 0) reused += from;
         prefilled += slice;
@@ -1177,20 +1244,30 @@ int jev_decide(cwick_engine *eng, const cwick_tokenizer *tok,
 
         cwick_error_clear(&e);
         cwick_status pst;
-        if (family_of(spec) == JEV_FAMILY_WEMM) {
+        const bool wemm_media = family_of(spec) == JEV_FAMILY_WEMM &&
+                                wemm_batch.count > 0;
+        if (from > 0 && have_snap) {
+            /* Put the boundary state back instead of resetting: that is the
+             * whole point of the snapshot, and for a recurring backend it is
+             * the only correct way to start over from a prefix. */
+            if (!snap_noop && cwick_engine_apply_prefix(eng, &snap, &e) != CWICK_OK) {
+                fail(err, errcap, "question %s: cannot restore the shared "
+                     "prefix: %s", q->name, cwick_error_message(&e));
+                goto done;
+            }
+        } else if (family_of(spec) == JEV_FAMILY_WEMM) {
             cwick_engine_reset(eng, &e);
-            pst = wemm_batch.count
-                ? cwick_engine_prefill_logits_wemm(
-                      eng, ids_all[qi] + from, slice,
+        }
+        if (wemm_media) {
+            pst = cwick_engine_prefill_logits_wemm(
+                      eng, ids_all[qi], from + slice, from,
                       wemm_rt[qi] + from, wemm_rh[qi] + from, wemm_rw[qi] + from,
-                      &wemm_batch, logits, &e)
-                : cwick_engine_prefill_logits_at(eng, ids_all[qi] + from, slice,
-                                                 from, logits, &e);
+                      &wemm_batch, logits, &e);
+        } else if (image_batch.n_images) {
+            pst = cwick_engine_prefill_logits_with_images(eng, ids_all[qi], slice,
+                                                           &image_batch, logits, &e);
         } else {
-            pst = image_batch.n_images
-                ? cwick_engine_prefill_logits_with_images(eng, ids_all[qi], slice,
-                                                           &image_batch, logits, &e)
-                : cwick_engine_prefill_logits_at(eng, ids_all[qi] + from, slice,
+            pst = cwick_engine_prefill_logits_at(eng, ids_all[qi] + from, slice,
                                                  from, logits, &e);
         }
         if (pst != CWICK_OK) {
@@ -1199,6 +1276,38 @@ int jev_decide(cwick_engine *eng, const cwick_tokenizer *tok,
             goto done;
         }
         *in_tokens += n;
+
+        /* CWICK_JEV_SNAP_VERIFY=1 answers the only question that matters about
+         * the snapshot path: does the resumed readout land where the
+         * uninterrupted one does? The reference is one full prefill of the
+         * same prompt, run after the answer has been taken, and the comparison
+         * is over the option letters -- the only logits this endpoint reads.
+         * A state that was restored exactly drifts by float rounding (1e-3 at
+         * worst); a state that lost a row or a recurrence lands nowhere near. */
+        if (have_snap && getenv("CWICK_JEV_SNAP_VERIFY")) {
+            float probe[JEV_MAX_OPTIONS];
+            for (size_t i = 0; i < q->n; i++) probe[i] = logits[letters[i]];
+            cwick_error_clear(&e);
+            if (cwick_engine_prefill_logits_at(eng, ids_all[qi], n, 0, logits,
+                                              &e) == CWICK_OK) {
+                float worst = 0.0f;
+                int wa = 0, wb = 0;
+                float best_a = probe[0], best_b = logits[letters[0]];
+                for (size_t i = 0; i < q->n; i++) {
+                    float d = fabsf(logits[letters[i]] - probe[i]);
+                    if (d > worst) worst = d;
+                    if (probe[i] > best_a) { best_a = probe[i]; wa = (int)i; }
+                    if (logits[letters[i]] > best_b) {
+                        best_b = logits[letters[i]]; wb = (int)i;
+                    }
+                }
+                CWICK_INFO("systemone", "snapshot verify q%zu/%zu: resumed "
+                           "argmax %c, uninterrupted argmax %c, max |dlogit| "
+                           "over %zu letters %.6f%s",
+                           qi + 1, req.nq, (char)('A' + wa), (char)('A' + wb),
+                           q->n, (double)worst, wa == wb ? "" : " — DIVERGED");
+            }
+        }
 
         outs[qi].p = jev_calloc(q->n, sizeof(double));
         softmax_over(logits, letters, q->n, req.temperature, outs[qi].p);
@@ -1296,6 +1405,7 @@ done:
     for (size_t di = 0; di < req.nq; di++) free(ids_all[di]);
     free(ids_all);
     free(len_all);
+    cwick_prefix_state_free(&snap);
     for (size_t di = 0; di < req.nq; di++) {
         free(wemm_texts[di]);
         free(wemm_rt[di]);

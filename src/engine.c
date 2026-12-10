@@ -28,6 +28,7 @@
 #include "ds_engine.h"
 #include "mm_engine.h"
 #include "q35_engine.h"
+#include "q4_engine.h"
 #include "ik_engine.h"
 #include "ik_prompt.h"
 #include "wemm_engine.h"
@@ -82,6 +83,10 @@ struct cwick_engine {
      * when the checkpoint is that architecture. Its weights are fully
      * resident and wired, so there is no spine and no expert cache to share. */
     ik_engine *ik;
+    /* Qwen4-MoE-FP8 backend. Same deal as `ik`: non-NULL exactly when the
+     * checkpoint is qwen4_moe. It carries its own mmap and recurrent state;
+     * the vision tower is shared with WeMM through a compatible shim. */
+    q4_engine *q4;
     wemm_engine *wemm;
     cwick_spine spine;
     /* `spine` is embedded, not allocated, so a second engine can share the
@@ -210,6 +215,17 @@ struct cwick_engine {
 void cwick_engine_set_prefix_capture(cwick_engine *eng,
                                     struct cwick_prefix_state *out) {
     if (eng) eng->pfx_cap = out;
+    /* Qwen4's recurrence cannot be rewound, so its snapshot is taken inside
+     * the prefill loop at an exact position (set via ..._capture_at). */
+    if (eng && eng->q4) {
+        eng->q4->pfx_capture_out = out;
+        eng->q4->pfx_capture_at = -1;
+    }
+}
+
+void cwick_engine_set_prefix_capture_at(cwick_engine *eng, int64_t pos) {
+    CWICK_INFO("engine", "q4 prefix capture-at set to %lld", (long long)pos);
+    if (eng && eng->q4) eng->q4->pfx_capture_at = pos;
 }
 
 void cwick_engine_set_prefix_capture_block(cwick_engine *eng, int64_t block) {
@@ -227,6 +243,10 @@ void cwick_engine_set_prefix_capture_done(
     if (!eng) return;
     eng->pfx_cap_done = fn;
     eng->pfx_cap_done_user = user;
+    if (eng->q4) {
+        eng->q4->pfx_capture_done = fn;
+        eng->q4->pfx_capture_done_user = user;
+    }
 }
 
 /* Tell the engine the prompt's full token count when the server replayed a
@@ -251,6 +271,7 @@ void cwick_engine_set_think_budget(cwick_engine *eng, int64_t budget,
         if (eng->ds) eng->ds->ctx.think_budget = -1;
         if (eng->mm) eng->mm->ctx.think_budget = -1;
         if (eng->q35) eng->q35->ctx.think_budget = -1;
+        if (eng->q4) eng->q4->ctx.think_budget = -1;
         if (eng->ik) eng->ik->ctx.think_budget = -1;
         if (eng->wemm) eng->wemm->ctx.think_budget = -1;
         return;
@@ -282,6 +303,12 @@ void cwick_engine_set_think_budget(cwick_engine *eng, int64_t budget,
         eng->q35->ctx.think_close_id = close_id;
         eng->q35->ctx.think_open_at_start = open_at_start;
     }
+    if (eng->q4) {
+        eng->q4->ctx.think_budget = budget;
+        eng->q4->ctx.think_open_id = open_id;
+        eng->q4->ctx.think_close_id = close_id;
+        eng->q4->ctx.think_open_at_start = open_at_start;
+    }
     if (eng->ik) {
         eng->ik->ctx.think_budget = budget;
         eng->ik->ctx.think_open_id = open_id;
@@ -300,6 +327,7 @@ void cwick_engine_set_think_closed_at_start(cwick_engine *eng, bool closed) {
     if (!eng) return;
     if (eng->mm) eng->mm->ctx.think_closed_at_start = closed;
     if (eng->q35) eng->q35->ctx.think_closed_at_start = closed;
+    if (eng->q4) eng->q4->ctx.think_closed_at_start = closed;
     if (eng->ik) eng->ik->ctx.think_closed_at_start = closed;
     if (eng->wemm) eng->wemm->ctx.think_closed_at_start = closed;
 }
@@ -391,6 +419,7 @@ void cwick_engine_set_decode_phase(cwick_engine *eng, const char *phase) {
     if (eng->ds) eng->ds->ctx.decode_phase = phase;
     if (eng->mm) eng->mm->ctx.decode_phase = phase;
     if (eng->q35) eng->q35->ctx.decode_phase = phase;
+    if (eng->q4) eng->q4->ctx.decode_phase = phase;
     if (eng->wemm) eng->wemm->ctx.decode_phase = phase;
     if (eng->ik) eng->ik->ctx.decode_phase = phase;
 }
@@ -494,6 +523,7 @@ void cwick_engine_set_stop(cwick_engine *eng, volatile int *stop) {
     if (eng->ds) eng->ds->ctx.stop = stop;
     if (eng->mm) eng->mm->ctx.stop = stop;
     if (eng->q35) eng->q35->ctx.stop = stop;
+    if (eng->q4) eng->q4->ctx.stop = stop;
     if (eng->wemm) eng->wemm->ctx.stop = stop;
     if (eng->ik) eng->ik->ctx.stop = stop;
 }
@@ -514,6 +544,10 @@ void cwick_engine_set_abort_poll(cwick_engine *eng, bool (*poll)(void *),
     if (eng->q35) {
         eng->q35->ctx.abort_poll = poll;
         eng->q35->ctx.abort_poll_user = user;
+    }
+    if (eng->q4) {
+        eng->q4->ctx.abort_poll = poll;
+        eng->q4->ctx.abort_poll_user = user;
     }
     if (eng->wemm) {
         eng->wemm->ctx.abort_poll = poll;
@@ -703,6 +737,7 @@ void cwick_engine_set_verbose(cwick_engine *eng, bool verbose) {
     if (eng && eng->ds) eng->ds->ctx.verbose = verbose;
     if (eng && eng->mm) eng->mm->ctx.verbose = verbose;
     if (eng && eng->q35) eng->q35->ctx.verbose = verbose;
+    if (eng && eng->q4) eng->q4->ctx.verbose = verbose;
     if (eng && eng->ik) eng->ik->ctx.verbose = verbose;
     if (eng && eng->wemm) eng->wemm->ctx.verbose = verbose;
 }
@@ -2963,6 +2998,72 @@ cwick_status cwick_engine_new(const cwick_engine_options *opt, cwick_engine **ou
         return CWICK_OK;
     }
 
+    /* ---- Qwen4-MoE-FP8: 40-layer hybrid (30 DeltaNet + 10 full attention)
+     * with hyper-connections, PLE n-gram and FP8 routed experts. Its own
+     * loader, forward and generation loop; the vision tower is shared with
+     * WeMM through a shim that reuses the byte-identical model.visual.*. ---- */
+    if (strncmp(eng->spec.model_type, "qwen4_moe", 9) == 0) {
+        eng->capacity = next_capacity(&eng->spec, opt->max_context);
+        eng->q4 = cwick_xmalloc(sizeof(q4_engine));
+        if (q4_engine_open(eng->q4, opt->model_root, eng->capacity, err) != 0) {
+            free(eng->q4);
+            eng->q4 = NULL;
+            cwick_engine_free(eng);
+            return CWICK_ERR_STATE;
+        }
+        eng->capacity = eng->q4->capacity;
+        eng->q4->ctx.stop = opt->stop;
+        eng->q4->ctx.abort_poll = NULL;
+        eng->q4->ctx.abort_poll_user = NULL;
+        eng->q4->ctx.verbose = opt->verbose;
+        eng->q4->ctx.tag = eng->req_tag;
+        eng->q4->ctx.spec = &eng->spec;
+        /* Qwen4 snapshots its GDN recurrence, full-attn KV and PLE history
+         * as one f32 blob (kind 4). Unlike the other backends its recurrence
+         * cannot be rewound, so capture happens inside the prefill loop at a
+         * requested position (see cwick_engine_set_prefix_capture_at) rather
+         * than from the post-prefill hook. */
+        eng->q4->pfx_capture_at = -1;
+        eng->q4->smp = eng->smp;
+        eng->max_new = opt->max_new_tokens > 0 ? opt->max_new_tokens : 512;
+        CWICK_INFO("init", "qwen4 engine ready: %s dim=%lld layers=%lld "
+                   "context=%lld state=%.2fGiB",
+                   eng->spec.model_type, (long long)eng->spec.hidden_size,
+                   (long long)eng->spec.num_hidden_layers,
+                   (long long)eng->capacity,
+                   cwick_gib(q4_model_state_bytes(&eng->q4->m)));
+        /* Every prefill switch is env-only, so a slow run cannot be attributed
+         * from the log afterwards without this line. Defaults differ in
+         * polarity: the two GEMM switches are opt-in, the attention ones are
+         * opt-out. */
+        {
+            const char *e;
+            int xgpu, ggemm, attn_gpu, attn_tc, xgrp, xblk, xz;
+            e = getenv("CWICK_Q4_PF_XGPU");
+            xgpu = e && *e && *e != '0';
+            e = getenv("CWICK_Q4_PF_GPUGEMM");
+            ggemm = e && *e && *e != '0';
+            e = getenv("CWICK_Q4_PF_ATTN_GPU");
+            attn_gpu = !(e && *e && *e == '0');
+            e = getenv("CWICK_Q4_ATTN_TC");
+            attn_tc = !(e && *e && *e == '0');
+            /* The routed-expert switches change the prefill MoE cost by 6x, so
+             * a run without them here is not attributable afterwards. */
+            e = getenv("CWICK_Q4_PF_XGROUP");
+            xgrp = e && *e && *e != '0';
+            e = getenv("CWICK_Q4_PF_XGEMM_GPU");
+            xblk = e && *e && *e != '0';
+            e = getenv("CWICK_Q4_PF_XGEMM_Z");
+            xz = e && *e && *e != '0';
+            CWICK_INFO("init", "q4 prefill path: xgpu=%d gpugemm=%d "
+                       "attn_gpu=%d attn_tc=%d routed: xgroup=%d "
+                       "xgemm_gpu=%d xgemm_z=%d",
+                       xgpu, ggemm, attn_gpu, attn_tc, xgrp, xblk, xz);
+        }
+        *out = eng;
+        return CWICK_OK;
+    }
+
     /* ---- WeMM-Video: Qwen3.5-MoE text core plus media embedding spans ---- */
     if (strcmp(eng->spec.model_type, "wemm_qwen3_5_moe") == 0) {
         eng->capacity = next_capacity(&eng->spec, opt->max_context);
@@ -3472,6 +3573,7 @@ int64_t cwick_engine_pos(const cwick_engine *eng) {
     if (eng->ds) return eng->ds->pos;
     if (eng->mm) return eng->mm->pos;
     if (eng->q35) return eng->q35->pos;
+    if (eng->q4) return eng->q4->pos;
     if (eng->wemm) return eng->wemm->pos;
     if (eng->ik) return eng->ik->pos;
     return eng->pos;
@@ -3499,6 +3601,11 @@ cwick_status cwick_engine_reset(cwick_engine *eng, cwick_error *err) {
     }
     if (eng->q35) {
         q35_engine_reset(eng->q35);
+        eng->pos = 0;
+        return CWICK_OK;
+    }
+    if (eng->q4) {
+        q4_engine_reset(eng->q4);
         eng->pos = 0;
         return CWICK_OK;
     }
@@ -3578,6 +3685,15 @@ void cwick_engine_free(cwick_engine *eng) {
         q35_engine_close(eng->q35);
         free(eng->q35);
         eng->q35 = NULL;
+        cwick_model_spec_free(&eng->spec);
+        free(eng->model_root);
+        free(eng);
+        return;
+    }
+    if (eng->q4) {
+        q4_engine_close(eng->q4);
+        free(eng->q4);
+        eng->q4 = NULL;
         cwick_model_spec_free(&eng->spec);
         free(eng->model_root);
         free(eng);
@@ -3666,6 +3782,7 @@ void cwick_engine_set_sampler(cwick_engine *eng, const cwick_sampler_cfg *cfg) {
      * so the two backends cannot disagree about what a request asked for. */
     if (eng->ds) eng->ds->smp = eng->smp;
     if (eng->mm) eng->mm->smp = eng->smp;
+    if (eng->q4) eng->q4->smp = eng->smp;
     if (eng->ik) eng->ik->smp = eng->smp;
 }
 
@@ -3857,6 +3974,29 @@ cwick_status cwick_engine_capture_prefix(cwick_engine *eng, int64_t pos,
         }
         return CWICK_OK;
     }
+    if (eng->q4) {
+        /* Qwen4 carries the GDN recurrence, full-attn KV and the PLE n-gram
+         * history. All rows stay f32 (goal.md forbids narrowing). Kind 4 is
+         * distinct from the other backends so a snapshot can only be replayed
+         * by the engine that wrote it. */
+        free(out->blob);
+        out->blob = NULL;
+        out->blob_len = q4_prefix_bytes(&eng->q4->m, pos);
+        out->kind = 4;
+        out->pos = pos;
+        out->blob = cwick_xmalloc(out->blob_len);
+        if (!out->blob ||
+            q4_prefix_pack(&eng->q4->m, pos, out->blob, out->blob_len) != 0) {
+            free(out->blob);
+            out->blob = NULL;
+            out->blob_len = 0;
+            cwick_error_set(err, CWICK_ERR_MEMORY,
+                            "prefix: Qwen4 snapshot at %lld tokens failed",
+                            (long long)pos);
+            return CWICK_ERR_MEMORY;
+        }
+        return CWICK_OK;
+    }
     if (eng->q35) {
         /* Qwen3.5 keeps the recurrence state of 24 layers plus the KV of 8,
          * so it travels as one opaque blob with kind 3 -- the same contract
@@ -4032,6 +4172,24 @@ cwick_status cwick_engine_apply_prefix(cwick_engine *eng, const cwick_prefix_sta
         if (eng->pos < pos) eng->pos = pos;   /* mirror for the summary line */
         return CWICK_OK;
     }
+    if (eng->q4) {
+        if (s->kind != 4 || !s->blob || s->blob_len == 0) {
+            cwick_error_set(err, CWICK_ERR_STATE,
+                            "prefix: state was not captured by this backend");
+            return CWICK_ERR_STATE;
+        }
+        int64_t pos = 0;
+        if (q4_prefix_apply(&eng->q4->m, s->blob, s->blob_len, s->pos,
+                            &pos) != 0) {
+            cwick_error_set(err, CWICK_ERR_STATE,
+                            "prefix: Qwen4 snapshot does not match this "
+                            "checkpoint");
+            return CWICK_ERR_STATE;
+        }
+        eng->q4->pos = pos;
+        if (eng->pos < pos) eng->pos = pos;
+        return CWICK_OK;
+    }
     if (eng->q35) {
         if (s->kind != 3 || !s->blob || s->blob_len == 0) {
             cwick_error_set(err, CWICK_ERR_STATE,
@@ -4191,6 +4349,7 @@ static cwick_status prefill_logits_at_impl(cwick_engine *eng,
         if (eng->ds) eng->ds->pos = start_pos;
         if (eng->mm) eng->mm->pos = start_pos;
         if (eng->q35) eng->q35->pos = start_pos;
+        if (eng->q4) eng->q4->pos = start_pos;
         if (eng->ik) eng->ik->pos = start_pos;
     }
 
@@ -4208,7 +4367,7 @@ static cwick_status prefill_logits_at_impl(cwick_engine *eng,
                        (long long)eng->spec.num_hidden_layers);
             if (eng->ds)
                 ds_prefill_progress_begin(prompt_len, (int)eng->spec.num_hidden_layers);
-            if (eng->mm)
+            if (eng->mm || eng->q4)
                 mm_prefill_progress_begin(prompt_len, (int)eng->spec.num_hidden_layers);
         } else {
             /* A resumed slice is short by construction; the heartbeat would
@@ -4275,6 +4434,38 @@ static cwick_status prefill_logits_at_impl(cwick_engine *eng,
         memcpy(logits_out, eng->wemm->logits,
                (size_t)eng->spec.vocab_size * sizeof(float));
         free(ids);
+    } else if (eng->q4) {
+        int32_t *ids = cwick_xmalloc((size_t)(prompt_len > 0 ? prompt_len : 1) *
+                                     sizeof(int32_t));
+        for (int64_t i = 0; i < prompt_len; i++) ids[i] = (int32_t)prompt[i];
+        int64_t pos = 0;
+        while (pos < prompt_len) {
+            int n = (int)(prompt_len - pos > Q4_CHUNK ? Q4_CHUNK
+                                                      : prompt_len - pos);
+            if (q4_model_forward(&eng->q4->m, ids + pos, n, eng->q4->pos,
+                                 NULL, 0, eng->q4->logits, err) != 0) {
+                free(ids);
+                st = CWICK_ERR_STATE;
+                goto done;
+            }
+            eng->q4->pos += n;
+            pos += n;
+            if (!resume) mm_prefill_progress_done(pos);
+        }
+        if (prompt_len == 0) {
+            ids[0] = (int32_t)(eng->spec.pad_token_id >= 0
+                                   ? eng->spec.pad_token_id : 0);
+            if (q4_model_forward(&eng->q4->m, ids, 1, eng->q4->pos,
+                                 NULL, 0, eng->q4->logits, err) != 0) {
+                free(ids);
+                st = CWICK_ERR_STATE;
+                goto done;
+            }
+            eng->q4->pos += 1;
+        }
+        memcpy(logits_out, eng->q4->logits,
+               (size_t)eng->spec.vocab_size * sizeof(float));
+        free(ids);
     } else if (eng->ik) {
         int32_t *ids = cwick_xmalloc((size_t)prompt_len * sizeof(int32_t));
         for (int64_t i = 0; i < prompt_len; i++) ids[i] = (int32_t)prompt[i];
@@ -4331,7 +4522,7 @@ done:
     if (report) {
         double ms = now_ms() - t0;
         if (eng->ds && !resume) ds_prefill_progress_end();
-        if (eng->mm && !resume) mm_prefill_progress_end();
+        if ((eng->mm || eng->q4) && !resume) mm_prefill_progress_end();
         cwick_metrics_set_prefill(0, 0, 0, 0);
         CWICK_INFO(tag, "prefill %s: %lld tokens in %.0f ms (%.2f tok/s)%s",
                    resume ? "slice done" : "done",
@@ -4885,6 +5076,9 @@ cwick_status cwick_engine_generate(cwick_engine *eng, const uint32_t *prompt,
     if (eng && eng->q35)
         return q35_engine_generate(eng->q35, prompt, prompt_len, max_new,
                                    keep_prompt, NULL, NULL, result, err);
+    if (eng && eng->q4)
+        return q4_engine_generate(eng->q4, prompt, prompt_len, max_new,
+                                  keep_prompt, NULL, NULL, result, err);
     if (eng && eng->wemm)
         return wemm_engine_generate(eng->wemm, prompt, prompt_len, max_new,
                                     keep_prompt, NULL, NULL, result, err);
@@ -5138,6 +5332,9 @@ cwick_status cwick_engine_generate_stream(cwick_engine *eng, const uint32_t *pro
     if (eng && eng->q35)
         return q35_engine_generate(eng->q35, prompt, prompt_len, max_new, false,
                                    sink, user, result, err);
+    if (eng && eng->q4)
+        return q4_engine_generate(eng->q4, prompt, prompt_len, max_new, false,
+                                  sink, user, result, err);
     if (eng && eng->wemm)
         return wemm_engine_generate(eng->wemm, prompt, prompt_len, max_new, false,
                                     sink, user, result, err);
@@ -5151,70 +5348,147 @@ cwick_status cwick_engine_generate_stream(cwick_engine *eng, const uint32_t *pro
 cwick_status cwick_engine_wemm_process_media(
     cwick_engine *eng, const cwick_tokenizer *tok,
     wemm_media_batch *batch, cwick_error *err) {
-    if (!eng || !eng->wemm || !tok || !batch) {
-        cwick_error_set(err, CWICK_ERR_ARGUMENT, "WeMM media processing requires a WeMM engine");
+    if (!eng || !tok || !batch ||
+        (!eng->wemm && !eng->q4)) {
+        cwick_error_set(err, CWICK_ERR_ARGUMENT,
+                        "media processing requires a vision-capable engine");
         return CWICK_ERR_ARGUMENT;
     }
-    return wemm_media_process(&eng->wemm->m, tok, batch, err) == 0
+    /* Qwen4 shares WeMM's visual stack; feed the shared pipeline the minimal
+     * model surface (max_seq_len / vision / audio=NULL) it actually reads. */
+    void *model = eng->wemm ? (void *)&eng->wemm->m
+                            : (void *)eng->q4->media_shim;
+    if (!model || (eng->q4 && !eng->q4->vision)) {
+        cwick_error_set(err, CWICK_ERR_UNSUPPORTED,
+                        "vision tower is not initialized for this model");
+        return CWICK_ERR_UNSUPPORTED;
+    }
+    return wemm_media_process(model, tok, batch, err) == 0
                ? CWICK_OK : CWICK_ERR_STATE;
+}
+
+/* Locate media spans in the full prompt, then express them in the coordinate
+ * system of the slice that is actually prefilled.
+ *
+ * A prefix-cache hit removes the first `prefix_skipped` tokens from the slice,
+ * but the media batch still describes every attachment in the conversation.
+ * Looking for all of them in the tail is what made an image in the replayed
+ * prefix abort the stream. Spans wholly inside the prefix are dropped: their
+ * embeddings were applied when that snapshot was captured. A span straddling
+ * the boundary contributes only its tail rows. */
+static int wemm_spans_for_slice(const uint32_t *prompt, int64_t prompt_len,
+                                int64_t prefix_skipped,
+                                const wemm_media_batch *batch,
+                                wemm_embedding_span *spans, int *n_spans,
+                                cwick_error *err) {
+    if (prefix_skipped < 0 || prefix_skipped > prompt_len) {
+        cwick_error_set(err, CWICK_ERR_ARGUMENT, "invalid prefix slice for media");
+        return -1;
+    }
+    int32_t *ids = cwick_xmalloc((size_t)(prompt_len > 0 ? prompt_len : 1) *
+                                 sizeof(int32_t));
+    for (int64_t i = 0; i < prompt_len; i++) ids[i] = (int32_t)prompt[i];
+    int found = 0;
+    if (wemm_media_locate_spans(ids, (size_t)prompt_len, batch, spans, &found,
+                                err) != 0) {
+        free(ids);
+        return -1;
+    }
+    free(ids);
+    int kept = 0;
+    for (int i = 0; i < found; i++) {
+        wemm_embedding_span sp = spans[i];
+        int end = sp.token_start + sp.token_count;
+        if (end <= prefix_skipped) continue;
+        if (sp.token_start < prefix_skipped) {
+            int skip = (int)(prefix_skipped - sp.token_start);
+            sp.token_start = 0;
+            sp.token_count -= skip;
+            sp.rows += skip;
+        } else {
+            sp.token_start -= (int)prefix_skipped;
+        }
+        spans[kept++] = sp;
+    }
+    *n_spans = kept;
+    return 0;
 }
 
 cwick_status cwick_engine_generate_stream_wemm(
     cwick_engine *eng, const uint32_t *prompt, int64_t prompt_len,
-    int64_t max_new, const int64_t *rope_t, const int64_t *rope_h,
-    const int64_t *rope_w, const wemm_media_batch *batch,
+    int64_t prefix_skipped, int64_t max_new,
+    const int64_t *rope_t, const int64_t *rope_h, const int64_t *rope_w,
+    const wemm_media_batch *batch,
     cwick_token_sink sink, void *user, cwick_gen_result *result,
     cwick_error *err) {
-    if (!eng || !eng->wemm || !batch || (prompt_len && !prompt)) {
-        cwick_error_set(err, CWICK_ERR_ARGUMENT, "WeMM media generation requires a WeMM engine");
+    if (!eng || (!eng->wemm && !eng->q4) || !batch ||
+        (prompt_len && !prompt) || prefix_skipped < 0 ||
+        prefix_skipped > prompt_len) {
+        cwick_error_set(err, CWICK_ERR_ARGUMENT,
+                        "media generation requires a vision-capable engine");
         return CWICK_ERR_ARGUMENT;
     }
-    int32_t *ids = cwick_xmalloc((size_t)(prompt_len > 0 ? prompt_len : 1) * sizeof(int32_t));
-    for (int64_t i = 0; i < prompt_len; i++) ids[i] = (int32_t)prompt[i];
     wemm_embedding_span spans[WEMM_MAX_EMBEDDING_SPANS];
     int n_spans = 0;
-    if (wemm_media_locate_spans(ids, (size_t)prompt_len, batch, spans,
-                                &n_spans, err) != 0) {
-        free(ids);
+    if (wemm_spans_for_slice(prompt, prompt_len, prefix_skipped, batch,
+                             spans, &n_spans, err) != 0)
         return CWICK_ERR_ARGUMENT;
-    }
+    const uint32_t *slice = prompt + prefix_skipped;
+    const int64_t slice_len = prompt_len - prefix_skipped;
     if (getenv("CWICK_WEMM_DEBUG")) {
-        CWICK_INFO("wemmdbg", "media prompt=%lld attachments=%d spans=%d",
-                   (long long)prompt_len, batch->count, n_spans);
+        CWICK_INFO("wemmdbg", "media full=%lld skipped=%lld slice=%lld "
+                              "attachments=%d spans=%d",
+                   (long long)prompt_len, (long long)prefix_skipped,
+                   (long long)slice_len, batch->count, n_spans);
         for (int i = 0; i < n_spans && i < 8; i++)
             CWICK_INFO("wemmdbg", "span %d start=%d count=%d", i,
                        spans[i].token_start, spans[i].token_count);
     }
+    if (eng->q4) {
+        /* wemm_embedding_span and q4_embedding_span are layout-identical. */
+        return q4_engine_generate_media(eng->q4, slice, slice_len, max_new,
+                                        false, (const q4_embedding_span *)spans,
+                                        n_spans, sink, user, result, err);
+    }
     wemm_position_grid grid = {rope_t, rope_h, rope_w};
-    cwick_status st = wemm_engine_generate_media(eng->wemm, prompt, prompt_len,
-                                                 max_new, false, &grid, spans,
-                                                 n_spans, sink, user, result, err);
-    free(ids);
-    return st;
+    return wemm_engine_generate_media(eng->wemm, slice, slice_len,
+                                      max_new, false, &grid, spans,
+                                      n_spans, sink, user, result, err);
 }
 
 cwick_status cwick_engine_prefill_logits_wemm(
     cwick_engine *eng, const uint32_t *prompt, int64_t prompt_len,
+    int64_t prefix_skipped,
     const int64_t *rope_t, const int64_t *rope_h, const int64_t *rope_w,
     const wemm_media_batch *batch, float *logits_out, cwick_error *err) {
-    if (!eng || !eng->wemm || !batch || !logits_out ||
-        (prompt_len && !prompt)) {
-        cwick_error_set(err, CWICK_ERR_ARGUMENT, "WeMM media prefill requires a WeMM engine");
+    if (!eng || (!eng->wemm && !eng->q4) || !batch || !logits_out ||
+        (prompt_len && !prompt) || prefix_skipped < 0 ||
+        prefix_skipped > prompt_len) {
+        cwick_error_set(err, CWICK_ERR_ARGUMENT,
+                        "media prefill requires a vision-capable engine");
         return CWICK_ERR_ARGUMENT;
     }
-    int32_t *ids = cwick_xmalloc((size_t)(prompt_len > 0 ? prompt_len : 1) * sizeof(int32_t));
-    for (int64_t i = 0; i < prompt_len; i++) ids[i] = (int32_t)prompt[i];
     wemm_embedding_span spans[WEMM_MAX_EMBEDDING_SPANS];
     int n_spans = 0;
-    if (wemm_media_locate_spans(ids, (size_t)prompt_len, batch, spans,
-                                &n_spans, err) != 0) {
-        free(ids);
+    if (wemm_spans_for_slice(prompt, prompt_len, prefix_skipped, batch,
+                             spans, &n_spans, err) != 0)
         return CWICK_ERR_ARGUMENT;
-    }
-    wemm_position_grid grid = {rope_t, rope_h, rope_w};
-    int rc = wemm_engine_prefill_logits_media(eng->wemm, ids, (int)prompt_len,
+    const int64_t slice_len = prompt_len - prefix_skipped;
+    int32_t *ids = cwick_xmalloc((size_t)(slice_len > 0 ? slice_len : 1) *
+                                 sizeof(int32_t));
+    for (int64_t i = 0; i < slice_len; i++)
+        ids[i] = (int32_t)prompt[prefix_skipped + i];
+    int rc;
+    if (eng->q4) {
+        rc = q4_engine_prefill_logits_media(eng->q4, ids, (int)slice_len,
+                                            (const q4_embedding_span *)spans,
+                                            n_spans, logits_out, err);
+    } else {
+        wemm_position_grid grid = {rope_t, rope_h, rope_w};
+        rc = wemm_engine_prefill_logits_media(eng->wemm, ids, (int)slice_len,
                                               &grid, spans, n_spans,
                                               logits_out, err);
+    }
     free(ids);
     return rc == 0 ? CWICK_OK : CWICK_ERR_STATE;
 }

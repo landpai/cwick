@@ -14,8 +14,10 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "json.h"
+#include "log.h"
 #include "util.h"
 
 #define WV_D 1152
@@ -245,8 +247,14 @@ static bool wv_layer_bind(const cwick_safetensors *saf, int index,
     return true;
 }
 
-wemm_vision *wemm_vision_open(const char *root, const cwick_safetensors *saf,
-                              cwick_error *err) {
+/* Both WeMM and Qwen4 ship a byte-identical Qwen-ViT tower (1152/16/27,
+ * patch 16 / temporal 2 / merge 2, BF16 weights, 2048 output). Only the
+ * checkpoint's top-level model_type and the presence of a `dtype` field in
+ * vision_config differ. `want_type` selects the accepted model_type; the
+ * geometry checks below are shared and strict for both. */
+wemm_vision *wemm_vision_open_typed(const char *root,
+                                    const cwick_safetensors *saf,
+                                    const char *want_type, cwick_error *err) {
     cwick_error_clear(err);
     if (!saf || (!root && !saf->root)) {
         cwick_error_set(err, CWICK_ERR_ARGUMENT, "vision needs a checkpoint root and safetensors");
@@ -256,7 +264,7 @@ wemm_vision *wemm_vision_open(const char *root, const cwick_safetensors *saf,
     json_value *cfg = wv_config_read(root, err);
     if (!cfg) return NULL;
     json_value *vc = cwick_json_get(cfg, "vision_config");
-    bool ok = wv_expect_str(cfg, "model_type", "wemm_qwen3_5_moe", err);
+    bool ok = wv_expect_str(cfg, "model_type", want_type, err);
     if (!vc || vc->kind != JSON_OBJECT) {
         cwick_error_set(err, CWICK_ERR_CONTRACT, "missing vision_config");
         ok = false;
@@ -271,8 +279,11 @@ wemm_vision *wemm_vision_open(const char *root, const cwick_safetensors *saf,
              wv_expect_int(vc, "patch_size", WV_PATCH, err) &&
              wv_expect_int(vc, "temporal_patch_size", WV_TEMPORAL, err) &&
              wv_expect_int(vc, "spatial_merge_size", WV_MERGE, err) &&
-             wv_expect_str(vc, "hidden_act", "gelu_pytorch_tanh", err) &&
-             wv_expect_str(vc, "dtype", "bfloat16", err);
+             wv_expect_str(vc, "hidden_act", "gelu_pytorch_tanh", err);
+        /* Qwen4 omits `dtype` in vision_config; WeMM states bfloat16. Check it
+         * only when the field is present, so both pass on their own terms. */
+        json_value *dt = cwick_json_get(vc, "dtype");
+        if (dt) ok = ok && wv_expect_str(vc, "dtype", "bfloat16", err);
     }
     cwick_json_free(cfg);
     if (!ok) return NULL;
@@ -342,6 +353,11 @@ wemm_vision *wemm_vision_open(const char *root, const cwick_safetensors *saf,
         }
     }
     return v;
+}
+
+wemm_vision *wemm_vision_open(const char *root, const cwick_safetensors *saf,
+                              cwick_error *err) {
+    return wemm_vision_open_typed(root, saf, "wemm_qwen3_5_moe", err);
 }
 
 void wemm_vision_close(wemm_vision *v) {
@@ -442,20 +458,29 @@ static bool wv_attention(float *out, const float *q, const float *k,
         const float *vh = v + h * hd;
         cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
                     seq, seq, hd, 1.0f, qh, dim, kh, dim, 0.0f, scores, seq);
-        for (int i = 0; i < seq; i++) {
-            float *row = scores + (size_t)i * (size_t)seq;
-            float mx = row[0] * scale;
-            for (int j = 1; j < seq; j++) {
-                float s = row[j] * scale;
-                if (s > mx) mx = s;
+        /* Row softmax, vectorised. The scalar version called expf 16.7M times
+         * per head and accumulated each row in double; at 4096 patches that
+         * was 16.4 s of the tower's 20.7 s. vDSP/vForce run the same
+         * subtract-max stabiliser at vector width, so the only numeric change
+         * is a float row sum instead of a double one. */
+        {
+            const int n = seq;
+            for (int i = 0; i < seq; i++) {
+                float *row = scores + (size_t)i * (size_t)seq;
+                float mx = 0.0f, sum = 0.0f;
+                vDSP_maxv(row, 1, &mx, (vDSP_Length)n);
+                mx *= scale;
+                {
+                    const float negmx = -mx;
+                    vDSP_vsmsa(row, 1, &scale, &negmx, row, 1, (vDSP_Length)n);
+                }
+                vvexpf(row, row, &n);
+                vDSP_sve(row, 1, &sum, (vDSP_Length)n);
+                if (sum > 0.0f) {
+                    const float inv = 1.0f / sum;
+                    vDSP_vsmul(row, 1, &inv, row, 1, (vDSP_Length)n);
+                }
             }
-            double sum = 0.0;
-            for (int j = 0; j < seq; j++) {
-                row[j] = expf(row[j] * scale - mx);
-                sum += row[j];
-            }
-            float inv = (float)(1.0 / sum);
-            for (int j = 0; j < seq; j++) row[j] *= inv;
         }
         cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
                     seq, hd, seq, 1.0f, scores, seq, vh, dim,
@@ -511,6 +536,24 @@ static float wv_linspace(int index, int count) {
     return (float)index * step;
 }
 
+/* CWICK_WV_PROF=1 prints where one image's tower time goes. The patch builder
+ * is scalar over every pixel, RoPE is per-token transcendental work, and the
+ * rest is GEMM; without this split "the tower is slow" is only a guess. */
+static bool wv_prof_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("CWICK_WV_PROF");
+        v = (e && *e && *e != '0') ? 1 : 0;
+    }
+    return v != 0;
+}
+
+static double wv_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
 static cwick_status wemm_vision_embed_frames(wemm_vision *v, const uint8_t *rgb,
                                              const uint8_t *rgb2,
                                              int width, int height, float **out,
@@ -564,6 +607,10 @@ static cwick_status wemm_vision_embed_frames(wemm_vision *v, const uint8_t *rgb,
     /* Qwen patchify order: merge-block row, merge-block column, intra-block
      * row, intra-block column; within a patch [C][T][H][W]. A still image is
      * duplicated over temporal_patch_size=2 by the image processor. */
+    const bool wvprof = wv_prof_on();
+    double tp_patch = 0, tp_pos = 0, tp_qkv = 0, tp_rope = 0, tp_attn = 0,
+           tp_mlp = 0, tp_merge = 0;
+    double tp_t0 = wvprof ? wv_now_ms() : 0.0;
     int p = 0;
     for (int by = 0; by < gh / WV_MERGE; by++) {
         for (int bx = 0; bx < gw / WV_MERGE; bx++) {
@@ -592,7 +639,7 @@ static cwick_status wemm_vision_embed_frames(wemm_vision *v, const uint8_t *rgb,
         }
     }
     wv_linear(x, patches, seq, &v->patch, v->patch_bias);
-
+    if (wvprof) { tp_patch = wv_now_ms() - tp_t0; tp_t0 = wv_now_ms(); }
     /* fast_pos_embed_interpolate uses torch.linspace's default
      * align_corners=True, then permutes positions into merge-block order. */
     int pp = 0;
@@ -625,10 +672,14 @@ static cwick_status wemm_vision_embed_frames(wemm_vision *v, const uint8_t *rgb,
         }
     }
 
+    if (wvprof) { tp_pos = wv_now_ms() - tp_t0; tp_t0 = wv_now_ms(); }
+
     for (int layer = 0; layer < WV_LAYERS; layer++) {
         const wv_layer *l = &v->layers[layer];
+        double tl = wvprof ? wv_now_ms() : 0.0;
         wv_norm_rows(norm, x, seq, &l->norm1, 1e-6f);
         wv_linear(qkv, norm, seq, &l->qkv, l->qkv_bias);
+        if (wvprof) { double n = wv_now_ms(); tp_qkv += n - tl; tl = n; }
         for (int t = 0; t < seq; t++) {
             memcpy(q + (size_t)t * WV_D, qkv + (size_t)t * 3 * WV_D,
                    (size_t)WV_D * sizeof(float));
@@ -639,8 +690,10 @@ static cwick_status wemm_vision_embed_frames(wemm_vision *v, const uint8_t *rgb,
         }
         /* One frame means one attention chunk: no causal or cross-frame mask. */
         wv_rope(q, k, seq, gw, rope_inv);
+        if (wvprof) { double n = wv_now_ms(); tp_rope += n - tl; tl = n; }
         if (!wv_attention(attn, q, k, value, seq, WV_HEADS, WV_HD,
                           1.0f / sqrtf((float)WV_HD), err)) goto fail;
+        if (wvprof) { double n = wv_now_ms(); tp_attn += n - tl; tl = n; }
         wv_linear(tmp, attn, seq, &l->proj, l->proj_bias);
         for (size_t i = 0; i < sn * WV_D; i++) x[i] += tmp[i];
 
@@ -649,7 +702,9 @@ static cwick_status wemm_vision_embed_frames(wemm_vision *v, const uint8_t *rgb,
         wv_gelu_tanh(up, sn * WV_INTER);
         wv_linear(tmp, up, seq, &l->fc2, l->fc2_bias);
         for (size_t i = 0; i < sn * WV_D; i++) x[i] += tmp[i];
+        if (wvprof) tp_mlp += wv_now_ms() - tl;
     }
+    if (wvprof) tp_t0 = wv_now_ms();
 
     /* use_postshuffle_norm=False: normalize each 1152-D patch first, then
      * concatenate each adjacent four-patch merge block. */
@@ -663,6 +718,15 @@ static cwick_status wemm_vision_embed_frames(wemm_vision *v, const uint8_t *rgb,
      * gelu_pytorch_tanh activation. */
     wv_gelu_erf(mid, (size_t)tokens * WV_MERGED_D);
     wv_linear(result, mid, tokens, &v->merger_fc2, v->merger_fc2_bias);
+    if (wvprof) {
+        tp_merge = wv_now_ms() - tp_t0;
+        CWICK_INFO("vision", "%dx%d seq=%d tokens=%d: patch %.0f + pos %.0f + "
+                   "qkv %.0f + rope %.0f + attn %.0f + mlp %.0f + merger %.0f "
+                   "= %.0f ms", width, height, seq, tokens, tp_patch, tp_pos,
+                   tp_qkv, tp_rope, tp_attn, tp_mlp, tp_merge,
+                   tp_patch + tp_pos + tp_qkv + tp_rope + tp_attn + tp_mlp +
+                       tp_merge);
+    }
 
     free(patches); free(x); free(norm); free(qkv); free(q); free(k);
     free(value); free(attn); free(tmp); free(up); free(shuffle); free(mid);

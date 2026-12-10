@@ -1587,3 +1587,46 @@ The host already had 2.92 of 4.00 GiB swap in use and nonzero lifetime compresso
 counters before this server started; cwick ran in no-swap mode and wired its own
 resident weights rather than changing host-wide VM settings. Browser autoplay
 reached `currentTime=10`, `duration=10`, `ended=true` for both artifacts.
+
+## Qwen4-35B-A3B-FP8: GPU single-step decode, end to end (2026-12-10)
+
+The native FP8 MoE checkpoint runs whole — 40 layers mixing 30 Gated DeltaNet
+recurrent layers with 10 full-attention layers, 256 experts top-8 with FP8-E4M3
+experts dequantized on the fly and BF16 dense projections, a four-stream
+hyper-connection and an n-gram (PLE) embedding on the second layer. Nothing is
+pruned or requantized into a wider resident copy. It reuses the Qwen-ViT tower
+shared with WeMM for text/image/video input and speaks its own chat template
+(`encode_q4()`; `wemm_prompt_opts.q4`, DECISIONS §179).
+
+The decode path encodes all 40 layers, both attention kinds, the MoE and the
+output head into a **single Metal command buffer** with a serial encoder and
+zero-copy activations. Building the step out of per-layer buffers was measured
+and lost: one commit+wait is ~84 us and the hyper-connection mixers alone are
+80 of them per token, so 40 layers cost 8–15 ms of pure round-trip latency.
+
+| request | input | decode | prefill | note |
+|---|---|---|---|---|
+| 800-token text | chat | 34.34–34.97 tok/s | — | GPU single step; 200+ steps after warm-up |
+| 8000-token text | chat | 33.93 tok/s | — | same binary and resident slot |
+| 838-token prefill | chat | — | 105.4 tok/s | application boundary; server `prefill done:` log 113–117 at long context |
+| three text interfaces | chat/responses/messages | — | — | HTTP 200, byte-identical output, 2124 chars, 37/37 brackets, `charset=UTF-8` |
+| structured decision | systemone, criteria object | — | — | `choice:"a"`, p=0.929 |
+
+The first decode divergence on the GPU path was a set of small per-layer norm
+buffers going stale across the command-buffer boundary and reading back as zero,
+which dropped `w` out of the `1 + w` RMSNorm and corrupted token ids (missing
+brackets in generated HTML). It was fixed by consolidating all 40 layers' norms
+into one resident MTLBuffer, `G.buf_normall` (~1.25 MiB), indexed by an offset
+instead of a per-layer rebind (DECISIONS §194). The model residency gauge had
+also read 0 because it was only wired for two other backends; it now reports 1
+(§195). Both fixes were re-verified on a freshly restarted production instance:
+the numbers above are that clean run, not a warm carry-over (§196).
+
+`CWICK_Q4_GPU_STEP=0` falls back to the CPU-pool path (16.55–16.89 tok/s),
+`CWICK_Q4_GPU_CHECK=1` compares the two paths, `CWICK_Q4_GPU_TIME=1` prints
+per-step GPU time. The prefix snapshot is written grouped by state kind
+(recurrent ssm/conv first, then full-attention K/V, then the PLE ring) with
+`PFX_VERSION = 2`; `CWICK_PFX_Q4=1` makes a second turn with the same prefix hit
+the snapshot (a 3573-token second turn went 32.0 s → 1.4 s, byte-identical output).
+Reproduce with `tools/qtest.sh` and `tools/systemone-bench.sh`.
+

@@ -7212,3 +7212,2456 @@ are unmapped (so a stale view over a freed mapping is never held) and in
 (3248 embedding rows, 3379-token prefill) that reproduces the crash: the three
 questions now return 200 with `decision done: 10133 input tokens ... 35.88
 tok/s`, no new crash report, process alive. `make test` PASS.
+
+## §149 (2026-12-07) Qwen4 routed experts: the router must stay raw BF16, not a widened f32 vector
+
+**Symptom.** With the real `Qwen4-35B-A3B-FP8` weights loaded, greedy decoding of
+"The capital of France is" produced `the` (id 279), then collapsed into
+"the capital is the capital is capital capital ...". A HF golden run of the same
+5-token prompt puts `Paris` (id 11751) at rank 1 (logit 17.0). Layer-by-layer
+comparison narrowed the fault to the MoE: GDN output cos +1.0000, MoE input cos
++1.0000, shared expert close, but routed contribution rms 0.0104 vs HF 0.0538,
+routed cos 0.096.
+
+**Ruling out the obvious.** FP8 E4M3 decode and the 128×128 block scale are
+correct: dequantizing `experts.0.gate_proj/up_proj.weight` with cwick's
+`cwick_fp8_e4m3_to_f32` and `weight_scale_inv` reproduces the HF
+`gate_up_proj[0]` to cos 0.999998 / 0.999994. Re-implementing the routed path in
+NumPy from raw weights + HF's own router indices/weights gives cos 0.99999
+against the HF contribution. So the weights, the scale indexing, the SwiGLU and
+the down projection are all fine — the fault is upstream, in expert selection.
+
+**Cause.** `q4_layer.router` was declared `q4_vec` and bound with
+`q4_bind_vec`, which widens the BF16 `[256, 2048]` gate weight into an f32
+array. `moe_layer()` then passed that f32 pointer to `cwick_gemv_bf16`, which
+reads its operand as raw BF16 bit patterns. Every decoded float was
+reinterpreted two uint16s at a time: router logits came out small, positive and
+near-uniform (rms 0.225, top-8 ≈ 0.0062), selecting experts
+`[59, 5, 159, 229, ...]` instead of HF's `[74, 252, 103, 171, ...]`. Top-8
+weights on nearly equal logits are meaningless, so the routed sum nearly
+cancelled.
+
+**Fix.** Declare `router` as `q4_mat` (raw BF16), bind it with `q4_bind_mat`
+at `[n_experts][dim]`, and pass `L->router.w` to `cwick_gemv_bf16`. Remove the
+now-wrong widened vector from the q4_vec free list. No weight is copied and no
+arithmetic changes — the GEMV finally sees the bit patterns it expects.
+
+**Verification.** Same dump harness at L0/token 4: router top-8 set now equals
+HF's; softmax8 `[0.0763, 0.0250, 0.0140, ...]` normalizes to HF's
+`[0.5156, 0.1670, 0.0952, ...]`; routed rms 0.053738 vs HF 0.053767, cos
+0.99998. Greedy top1 becomes `Paris` (id 11751, logit 16.134). A 24-token
+continuation reads: "The capital of France is known for its iconic landmarks
+such as the Eiffel Tower and the Louvre Museum. It is a major cultural and
+political" — coherent English, end to end. Metal prefill 9.71 tok/s, decode
+8.89 tok/s on this prompt. `CWICK_Q4_GREEDY`/`CWICK_Q4_DEBUG` and the
+`CWICK_Q4_DUMP_*` hooks are diagnostic-only and stay behind env vars.
+
+## §150 (2026-12-07) Qwen4 four endpoints: typed decisions and per-chunk prefill progress
+
+**Media chain.** Same two attachments (`input/sample_1024.png`,
+`output/app3-sample1024-30step-final.mp4`) through all four endpoints. Chat /
+responses / messages each produced coherent English descriptions of the
+portrait; `/v1/systemone` with image+video answered "yes, a person moves"
+(p=0.9023) on the 4104-token prompt. All four returned HTTP 200. The
+`wemm-chat-closed` ChatML adapter is selected for `qwen4_moe` in `jev.c`, same
+as WeMM, so the decision readout sees the right assistant header.
+
+**Progress gap.** The decision path reaches Qwen4 through
+`q4_engine_prefill_logits_media`, which forwarded the entire prompt in one
+`q4_model_forward` — no chunking, no progress lines. `/v1/metrics` stayed at
+0/0 for the multi-minute prefill and stdout printed only the start and the
+summary. The generate path already chunked at `Q4_CHUNK=256` with
+`mm_prefill_progress_*`; the decision path did not.
+
+**Fix.** `q4_engine_prefill_logits_media` now chunks at `Q4_CHUNK`, clips media
+spans to each chunk and rebases them to offset zero (same contract as
+`q4_generate_core`), and drives `mm_prefill_progress_begin/done/end`. The
+text-only decision path (`cwick_engine_prefill_logits_at`) got the same begin/
+end/done coverage for `eng->q4`. No arithmetic change — only how the forward
+is sliced and reported.
+
+**Verification.** A 708-token text decision now prints `[req 2] [prefill]
+256/708 ... 512/708 ... 708/708` with request tag, timestamp and ETA, matching
+the chat path and the goal.md stage-log contract. `make test` PASS.
+
+**Measured full-chain numbers** (Metal, 128 GiB host, this machine):
+
+| endpoint | prompt tokens | media encode | prefill | decode |
+|---|---|---|---|---|
+| chat/completions (image+video) | 4010 | 67.0 s | 6.43 tok/s (624 s) | 4.96 tok/s (58 tok) |
+| chat/completions (image) | 1060 | 20.9 s | ~6.7 tok/s | 4.9 tok/s (48 tok) |
+| responses (image) | 1060 | 20.9 s | ~6.7 tok/s | 4.9 tok/s (48 tok) |
+| messages (image) | 1060 | 20.9 s | ~6.7 tok/s | 4.9 tok/s (48 tok) |
+| systemone (image+video) | 4104 | 67.8 s | 5.76 tok/s (713 s) | none (readout) |
+| systemone (text) | 708 | — | 8.45 tok/s (84 s) | none (readout) |
+
+Host wiring stayed at 64.4 GiB under the 102.4 GiB ceiling; no compression or
+swap was enabled for this run.
+
+## §151 (2026-12-07) Qwen4 decode: Metal expert GEMV is a wash on this checkpoint
+
+**Matched A/B.** Same binary, same prompt ("The capital of France is"),
+greedy, 24 tokens, `--backend metal` vs `--backend cpu`:
+
+| backend | prefill | decode (23 steps) |
+|---|---|---|
+| metal (expert GEMV -> GPU) | 9.49 tok/s (527 ms) | 8.85 tok/s (2599 ms) |
+| cpu (expert GEMV in CPU pool) | 9.36 tok/s (534 ms) | 9.19 tok/s (2503 ms) |
+
+**Reading.** Metal is within noise on prefill and ~4% *slower* on decode.
+Qwen4 routes only 8 of 256 experts per layer; a step is 40 layers × 8 experts
+× 3 GEMVs = 960 small dispatches. Dispatch latency, not FLOPs or bandwidth,
+dominates, and the CPU pool keeps those GEMVs local. This is the same shape as
+the earlier host-bandwidth result (CPU and GPU cannot be summed on this
+machine), now confirmed for Qwen4's FP8 expert path specifically.
+
+**Decision.** Keep `--backend metal` as the requested default — the goal.md
+target backend, and marginally faster on prefill. Do not claim a Metal decode
+win for Qwen4; the honest number is parity. Moving the vision tower (27
+layers, 67 s for a 1024² image + 2916-row video) to Metal is the real headroom
+but a separate port, not a low-risk tuning change. Rejected without shipping:
+reusing hot-path scratch buffers (14 mallocs × 40 layers × 8.5 tok/s ≈ 4700
+mallocs/s ≈ 0.2 ms/s, <0.1% of a step).
+
+## §152 (2026-12-07) Qwen4 decode: batching independent small GEMVs without changing arithmetic
+
+**Target.** 40 tok/s decode with `--backend metal` under goal.md (no pruning,
+no precision reduction, full model). Not reached: the honest shipped number is
+**13.5 tok/s** (23 tokens / 1702 ms), up from 8.3–8.9 tok/s baseline. The
+remaining gap is structural, documented below with per-stage timings.
+
+**Matched A/B** — same binary, same prompt "The capital of France is", greedy,
+24 tokens, `--backend metal`, 23 decode steps:
+
+| variant | decode | tok/s | output |
+|---|---|---|---|
+| baseline | 2769 ms | 8.31 | reference |
+| baseline rerun | 2663 ms | 8.64 | reference |
+| Metal FP8 expert batch (`CWICK_Q4_EXPERT_BATCH=1`) | 3018 ms | 7.62 | **diverges after token 1** |
+| CPU expert group (`CWICK_Q4_MOE_GROUP=1`) | 2202 ms | 10.45 | byte-identical |
+| + BF16 dense group (`CWICK_Q4_DENSE_GROUP=1`) | 2128 ms | 10.81 | byte-identical |
+| + lm_head batch (`CWICK_Q4_HEAD_GPU=1`) | 1971 ms | 11.67 | byte-identical |
+| + NEON recurrent state update | 1661 ms | 13.85 | byte-identical |
+| forced serial small GEMV (`CWICK_Q4_SMALL_SERIAL=1`) | 1749 ms | 13.15 | byte-identical |
+| forced parallel small GEMV (`CWICK_Q4_PARA_SMALL=1`) | 1808 ms | 12.72 | byte-identical |
+| **new default (all shipped switches)** | **1702 ms** | **13.52** | **byte-identical** |
+
+**What shipped, and why it is safe.** The Qwen4 step is dominated by hundreds
+of *small* GEMVs whose fork/join overhead exceeds their arithmetic. Three
+changes fuse independent projections into one dispatch while keeping the exact
+same leaf kernel and per-column summation order: (1) the 8 selected experts'
+gate/up and down GEMVs are flattened into one `pool_for` per wave
+(`cwick_gemv_fp8_sub` leaf); (2) q/k/v, gate/up, HC down/inject, PLE key/value
+and shared gate/up are fused with `cwick_gemv_bf16_group`; (3) the vocab-wide
+lm_head and the recurrent state update use the existing batched/NEON paths.
+All three default on; each has a `=0` escape hatch. Output was compared
+byte-for-byte against the reference continuation on every variant marked
+identical above.
+
+**Rejected, not shipped.** (a) Metal FP8 expert batch: slower *and* wrong —
+first token matches, the second diverges; the GPU kernel is not numerically
+equivalent to the CPU column kernel at Qwen4's expert shape, so an A/B that
+only reads tok/s would have hidden a correctness regression. (b) Metal BF16
+dense batch (`CWICK_Q4_DENSE_GPU=1`): 8.48 tok/s, worse than CPU grouping;
+the bridge's no-copy window check rejects most groups and falls back
+mid-step. (c) forcing small GEMVs serial or parallel: both lose to the pool's
+own work threshold. Options remain in code behind env flags for reproduction.
+
+**Remaining headroom, per-stage (`CWICK_Q4_PROF=1`, ms/token).** 74.7 total =
+attn 57.8 (HC 30.2, mixer 27.5 = LA proj 12.7 + recurrent 4.2 + out 5.2)
++ ffn_mix 9.0 (routed 16.8 appears across layers, shared 2.7) + head 7.9.
+The 30.2 ms HC cost is dense BF16 low-rank projections (dim 2048 × 8 heads ×
+40 layers) that are already grouped; the 12.7 ms linear-attn projections and
+16.8 ms routed experts are likewise bandwidth-bound on ~1 GiB of resident
+weights. At 13.5 tok/s a step is 74 ms; 40 tok/s would require 25 ms —
+a 3× cut in dense projection traffic that goal.md's no-quantization rule does
+not permit on this checkpoint. This is the same wall as §65 (one weight pass
+per token is fixed by bandwidth), now measured for Qwen4. Real remaining
+levers are architectural (batch/prefill reuse, resident-KV fusion), not
+tuning knobs.
+
+**Regression.** With the new defaults, `/v1/chat/completions`, `/v1/responses`
+and `/v1/messages` all returned HTTP 200 with coherent text on the Qwen4
+serve path; `/v1/systemone` requires the `--jev` startup flag and was not
+enabled in this run (its "unknown endpoint" reply is configuration, not code).
+
+## §153 (2026-12-07) Qwen4 batched expert GEMV: the "numerical mismatch" was an input-copy bug
+
+**Finding.** §152 rejected `CWICK_Q4_EXPERT_BATCH=1` as "the GPU kernel is not
+numerically equivalent at Qwen4's expert shape" because the first token matched
+and the second diverged. That diagnosis was wrong. The kernel is fine; the host
+side copied the wrong number of input bytes.
+
+**Root cause.** In `metal_objc.m`, both `cwick_metal_batch_gemv_bridge` and
+`cwick_metal_gemv_fp8` computed the input buffer length as
+`xbytes = n_rows * stride * sizeof(float)`. The MSL kernel reads
+`xr[0..k)` for each row (`xr = x + row*stride`), so the buffer must hold
+`(n_rows-1)*stride + k` floats. Two call sites satisfy `stride == k` (the
+DeepSeek prefill rows path passes `stride = vgs[e].cols == k`), so both the old
+and new formulas agree there and that path was never affected. Qwen4's expert
+batch passes `n_rows=1, stride=1, k=E/F`, so the old formula copied **4 bytes**
+while the kernel read k floats — the GPU consumed uninitialised memory. Hence
+a plausible first token and divergence afterwards.
+
+**Fix.** `xbytes = ((n_rows-1)*stride + k) * sizeof(float)` in both bridges.
+DeepSeek's `stride == k` callers are byte-for-byte unchanged; only Qwen4's
+`stride=1` expert batch changes.
+
+**Verification (greedy, same prompt, same binary).** With `do_sample=false,
+temperature=0` set in `generation_config.json` for the test and restored
+afterwards, default CPU grouping and `CWICK_Q4_EXPERT_BATCH=1` produced the
+identical 12-token continuation
+`known for its iconic landmarks such as the Eiffel Tower and`, both at
+13.85 tok/s. Output matching under greedy is the correctness gate; a sampled
+A/B is not, because it can differ on its own. The repaired GPU batch is now
+numerically valid but gives no throughput win — CPU expert grouping (§152) is
+already at the same rate, so the default stays unchanged.
+
+**Still not 40 tok/s.** §152 measured 74.7 ms/token; this run measured 77.3.
+`CWICK_Q4_PROF=1` splits it into HC 31.7, mixer 27.2 (LA proj 12.6 + rec 4.2
++ out 5.3), routed 17.8, shared 2.7, head 8.8 ms/token. HC is 41% of a step:
+80 `hc_mix` calls/token, each a 256-row down plus an 8192-row up over BF16 low
+rank projections (~640 MB/token of weight traffic). It is not a fork/join
+starvation issue — forcing the pool (`CWICK_Q4_PARA_SMALL=1`) made HC *worse*,
+31.7 -> 37.4 ms, because the 260-row group is below `CWICK_POOL_MIN_WORK=512`
+and the broadcast costs more than the single-core NEON kernel saves. The
+remaining lever is locality across the 80 calls, not more threads; quantified
+A/B for cross-layer fusion is still outstanding.
+
+### §153 follow-up: the three "batching" levers, actually measured
+
+Re-tested after the copy fix, all greedy and byte-compared against the CPU
+default on the same 12-token prompt:
+
+| lever | decode | HC ms/token | output |
+|---|---|---|---|
+| default (CPU grouped experts + grouped BF16) | 13.85 | 31.7 | reference |
+| `CWICK_Q4_EXPERT_BATCH=1` (fixed FP8 GPU batch) | 13.85 | — | identical |
+| `CWICK_Q4_PARA_SMALL=1` (force 12-way pool on HC) | 12.48 | 37.4 | identical |
+| `CWICK_Q4_DENSE_BATCH=1` (HC projections on GPU) | 10.85 | 59.5 | identical |
+
+So the repaired GPU paths are now **numerically correct** (the earlier
+"mismatch" verdict is retracted) but none is faster: forcing threads on a
+260-row group costs more than the single-core NEON kernel, and one GPU commit
+per small projection costs more than the bandwidth it saves. The server is
+single-slot by goal.md §14, so cross-request batching cannot be added without
+violating the contract. HC's 31.7 ms is 80 dependent `hc_mix` calls/token;
+the only untested lever is fusing those calls' weight traffic, which requires
+restructuring the layer loop, not a flag. This is recorded as an open item,
+not a "physical impossibility" claim.
+
+## §154 (2026-12-07) Cross-checking decode throughput against a published FP8/NVFP4 deployment
+
+**Purpose.** Understand where a published 42–125 tok/s on the same checkpoint
+comes from, and separate transferable engineering wins from precision changes
+that goal.md forbids. No code changed in this section.
+
+**Apples-to-apples anchor.** The same *unmodified* Qwen4 FP8 checkpoint, on a
+different accelerator (GB10, 121.6 GiB unified), stock vLLM with no quantisation
+change and no drafter, reaches **30.6 tok/s single stream** (MTP off) and
+**42.2 tok/s** with MTP=1. cwick on M3 Max measures **13.5 tok/s** with the same
+weights and no precision change. So the honest same-contract gap is
+30.6 vs 13.5 (2.3x), not 125 vs 13.5 (9x).
+
+**Where the published numbers actually come from (decomposed):**
+
+| Lever | Gain in that deployment | goal.md status for cwick |
+|---|---|---|
+| NVFP4 routed experts (46.9 GB vs 60.2 GB) | 48.1 vs 42.2 tok/s (+14%) on vLLM | forbidden: changes weight precision |
+| MXFP8 dense projections (320 tensors) | +13% mean, +33% plain decode | forbidden: changes weight precision |
+| MXFP8 `lm_head` + hyper-connections | +14.5% more, lossless on one-shot arithmetic | forbidden: changes weight precision |
+| DFlash2 / MTP=1 speculative decoding | 30.6 → 42.2 tok/s (+38%) on FP8 | allowed in principle, but needs a draft head cwick does not have and §65 showed speculation loses on this hardware |
+| Multi-stream batching (1 -> 4 / 8 streams) | 42 -> 102 / 188 tok/s aggregate | forbidden: goal.md §14 mandates a single-slot queue |
+| n-gram/PLE table warm-up before serving | +6.3%, byte-identical | allowed, engineering; cwick keeps PLE resident, so no SSD stall to remove |
+| CUDA graphs for the drafter | +1.5% | drafter-specific, not applicable |
+| Chunked-prefill tuning | -3% TTFT | prefill, not decode |
+
+**Conclusion for cwick.** Nearly all of the large gains are precision changes
+or batching/speculation, both outside goal.md's contract. The only lossless,
+contract-compatible gap that remains is the per-token weight traffic of the
+dense projections and hyper-connections (cwick's HC 31.7 ms = 41% of a step,
+§153). That is a kernel/locality problem, not a weight-format problem. Turning
+the HC traffic into fused, wider dispatches is the concrete next step; the
+published deployment's own data confirms the same hotspot (it needs an
+MXFP8 patch specifically for the 242 hyper-connection weights to gain +14.5%),
+which is independent evidence that HC is the right target. No throughput claim
+is made here that cwick can reach 40 tok/s single-stream.
+
+## §155 (2026-12-07) Cross-layer HC fusion examined; layer-local HC down parallelisation delivered
+
+**On "cross-layer HC fusion".** It is not expressible for Qwen4's decode and the
+attempt was dropped for a mathematical reason, not a guess: (1) the wide
+residual R is a strict recurrence — layer l's `hc_mix` consumes the R that layer
+l-1's `hc_combine` produced, so the 80 `hc_mix` calls per token cannot run as one
+pool job; (2) each layer binds its own HC weights (`BIND_HC` → `L->hc_attn_*`,
+`L->hc_ffn_*`), so there is no shared matrix to fuse into one large GEMM. What
+*can* be fused is within a single `hc_mix`: the down+inject pair is already one
+`cwick_gemv_bf16_group` (§152).
+
+**Corrected the profiler.** The old `hc` label started its timer at the previous
+layer's tail, so moe time was mis-attributed into the next layer's `hc`. Added
+standalone `qp_ple`/`qp_moe` marks and five fine `hc_mix` stage counters
+(`CWICK_Q4_PROF`). Accurate per-token split at 2048 hidden / 40 layers:
+
+| stage | ms/token |
+|---|---|
+| mixer (30 GDN + 10 full-attn) | 26.9 |
+| moe (routed 18.3 + shared 2.7) | 22.5 |
+| hc_mix total (down 11.09 + up 5.33 + gate 1.27 + rms 0.58 + inj 0.21) | 18.5 |
+| head | 8.0 |
+| ple | 0.45 |
+
+So HC is the *third* largest block, not the first — the earlier §153/§154 focus
+on HC as "the" hotspot was based on the mis-labelled profiler. mixer and moe
+are larger, and §154 already showed those are exactly the blocks the published
+FP4/MXFP8 deployment accelerates by changing weight precision, which goal.md
+forbids here.
+
+**Delivered.** HC down+inject is a 256+4 row group below `CWICK_POOL_MIN_WORK=512`,
+so it ran on the calling thread. `CWICK_Q4_HC_DOWN_PARA` (default **on**, `=0`
+restores serial) routes just that group through `cwick_gemv_bf16_group_parallel`;
+up keeps its already-parallel default path. Unlike `CWICK_Q4_PARA_SMALL`, this
+does not add a redundant dispatch to the 8192-row up projection. Fine prof:
+`down 11.09 -> 4.17 ms/token`, hc 9.37 -> 5.17, ffn_mix 9.14 -> 5.32.
+
+**Verification (greedy, 30 tokens, same binary).** decode 13.82 -> **14.61
+tok/s (+5.7%)**, byte-identical output (`known for its iconic landmarks such as
+the Eiffel Tower and ...`). The small end-to-end gain versus the 7 ms stage
+saving is because total is dominated by mixer+moe. `BUILD_EXIT=0`.
+
+**40 tok/s remains out of reach under goal.md.** 40 tok/s needs 25 ms/token;
+after this change a step is ~68 ms. Closing the rest requires cutting mixer
+(26.9) and moe (22.5), which are dense BF16 / FP8 weight traffic — the exact
+tensors §154's deployment narrows to FP4/MXFP8. Without a precision change the
+only remaining lever is whole-step GPU execution (the q35 §222 path), which
+Qwen4 lacks a shader for. Recorded as open work, not declared impossible.
+
+## §156 (2026-12-07) Qwen4 prefill: measured against the reference, first grouping win, layer-major analysis
+
+**Prefill gap quantified.** The same FP8 checkpoint on the reference GB10 box
+(not Apple Silicon) prefills ~9K tokens in 2.3-2.4 s ≈ **4K tok/s**, TTFT
+0.15-0.25 s on short prompts. cwick/M3 Max measured **7.88 tok/s** on a 677-token
+prompt and **10.32 tok/s** on a 340-token prompt before this change — 2 orders
+of magnitude below. Qwen3.5 on the same machine reaches 71-79 tok/s
+(§54) because it has `forward_prefill_mhc`, a layer-major GEMM sweep. Qwen4 had
+only a token-major loop (`q4_model_forward`: `for t { for l { ... } }`), so every
+token re-read every weight matrix as a GEMV.
+
+**Delivered: prefill expert grouping (+38%).** `q4_model_forward` called
+`moe_layer(..., n == 1)`: with n>1 (prefill chunks) `batch_ok=0`, forcing 8
+serial FP8 GEMVs per layer per token, even though the prefill loop is already
+one token at a time and the scratch buffers are Q4_CHUNK-wide — the same
+conditions decode uses for its grouped path. `CWICK_Q4_PREFILL_GROUP` (default
+on, `=0` restores the old serial behaviour) passes `batch_ok=1` in prefill too.
+Greedy, same 340-token prompt, same binary: prefill **10.32 -> 14.29 tok/s
+(+38%)**, output byte-identical. `BUILD_EXIT=0`.
+
+**Where the remaining time goes (CWICK_Q4_PROF, 340 tokens, ms/token).**
+mixer 31.4 (LA proj 12.7 + rec 4.3 + out 5.5, rest full-attn) > moe 22.5
+(routed 17.5 + shared 3.5) > head 5.9 ~ hc 4.8 ~ ffn_mix 4.9 > ple 0.47.
+Total 47.5 ms/token profiled, 70 ms/token wall. Every stage is a per-token
+GEMV that re-reads its weights; this is the structural reason prefill cannot
+reach 80 tok/s with the current loop.
+
+**The only path to 80 tok/s is a layer-major rewrite**, mirroring
+`forward_prefill_mhc` (engine.c): invert the loop to `for l { for t { ... } }`,
+dequantise each weight tile once, and use `cwick_gemm_bf16` (dense) /
+`cwick_gemm_fp8` (routed experts) over the whole chunk. Both GEMM kernels exist
+and q35 already proves the throughput. Feasibility notes: Qwen4's weights are
+pre-bound as resident `q4_mat` (no spine name lookup), scratch is Q4_CHUNK-wide,
+so the mechanics are simpler than q35. The hard parts are the sequential GDN
+recurrence + causal conv (must stay per token, but their *projections* can be
+GEMM'd), full-attn's O(pos^2) score loop, and byte-exact parity: cblas sgemm
+uses a different summation order than the column GEMV, so a greedy A/B — not
+theoretical equivalence — is the acceptance gate. This is a multi-hundred-line
+change to the forward path and is recorded as open work, not attempted here.
+
+**Decode to 40 tok/s (goal).** Reference's 42 tok/s is MTP=1 on GB10 with
+121.6 GiB; its lossless FP8 baseline is 30.6 tok/s (§154). cwick is 14.6 tok/s
+(§155). The remaining legal lever is still whole-step GPU execution (q35 §222
+route); Qwen4 has no Metal shader, and §153's repaired expert batch gave no
+speedup. No claim of reaching 40 tok/s is made here.
+
+### §156 follow-up: layer-major prefill — first working step, byte-identical, +29%
+
+**Attempt 1 (rejected, numerical).** A true GEMM version (`cwick_gemm_bf16` on
+the chunk) prefilled at 19.61 tok/s but changed the greedy answer
+(`"The question"` vs `"巴黎圣母院是"`): cblas sgemm's accumulation order differs
+from the column kernel, so the prefill logits and the state carried into
+decode diverge. Not acceptable under goal.md's precision contract.
+
+**Attempt 2 (working).** `CWICK_Q4_PF_LAYER=1` keeps the SAME column kernel
+(`cwick_gemv_bf16_one` via `cwick_gemv_bf16_group`) but walks the forward
+layer-major (`for l { for t }`) and batches each token's HC projection into
+one pool job per weight instead of n jobs. `hc_mix_batch` does down/up/inject
+that way; the elementwise gate/inject formulas are unchanged. GDN/conv/full-attn
+KV/MoE/PLE state updates stay per-token and in token order, so the recurrence
+semantics are preserved. Greedy, 340-token prompt, same binary: prefill
+**14.11 -> 18.16 tok/s (+29%)**, output byte-identical (`巴黎圣母院是`).
+
+**Status.** The env gate is still OFF by default: (1) only HC is batched —
+mixer (31 ms/token) and MoE (22 ms/token) still run token-serial inside the
+layer-major loop, so this is far from the 80 tok/s target; (2) long-prompt and
+multi-chunk A/B are outstanding; (3) the layer-major path bypasses the §155
+HC-down-parallel flag (batch group uses `cwick_gemv_bf16_group`, not
+`_parallel`) — the +29% is a net win despite that, but it needs a longer
+greedy comparison before becoming the default. Recorded as verified progress,
+not yet promoted.
+
+## §157 (2026-12-07) Qwen4 prefill: layer-major promoted to default, mixer/MoE batching, 14 -> 29 tok/s
+
+**Promoted `CWICK_Q4_PF_LAYER` to default on** (still `=0` to restore token-major). §156 left it gated because the long-prompt / multi-chunk A/B was outstanding. It now passes: greedy 340-token greedy prefix, two leading Q4_CHUNK=256 chunks, same binary, output byte-identical (`巴黎是法国的首都，`), prefill **13.75 -> 17.96 tok/s (+31%)**. Layer-major walk is therefore the default for chunked text prefill.
+
+**Batched the dense projections inside the layer-major walk.** `linear_attn_batch`, `full_attn_batch` and `moe_layer_batch` replace the per-token inner loop: a chunk's tokens share one pool dispatch per weight matrix, while every recurrent/stateful step (causal conv, delta-rule state, KV-cache writes and attention score loop, MoE expert selection and weighted sum, PLE) stays token-serial in token order. Every projection keeps `cwick_gemv_bf16_group` with the SAME column kernel and accumulation order as the serial path — a true `cblas sgemm` was already rejected in §156 for changing the greedy answer. Greedy A/B vs the token-major baseline, same binary:
+
+| prompt | prefill token-major | prefill layer+batched | decode (unchanged path) | output |
+|---|---|---|---|---|
+| 340 tok | 14.16 tok/s | **28.78-29.30 tok/s (+103%)** | 14.61 tok/s | byte-identical |
+| ~670 tok, 3 chunks | 13.49 tok/s | **26.67 tok/s (+98%)** | ~11-12 tok/s | byte-identical |
+
+The decode phase is untouched and stays at the §155 figure (~14.6 tok/s). Prefill roughly doubled and is now dominated by mixer (18.8 ms/token) and MoE (13.3 ms/token) measured with `CWICK_Q4_PROF=1` on the layer-major path.
+
+**Rejected and reverted: a weight-row-resident multi-row column kernel.** `cwick_gemv_bf16_multi` dequantised each weight row once and reused it across all n tokens with the identical a0..a3 accumulator order. It was byte-identical (greedy output matched) but **slower**: 21.73 vs 28.78 tok/s; `q4prof` hc 2.2 -> 6.9 and ffn_mix 2.0 -> 7.0 ms/token. Root cause: splitting work by output column gives each worker only `cols` slices and forces it to walk all n tokens serially, losing the pool's fine-grained parallelism; `cwick_gemv_bf16_group` flattens n*cols independent rows so adjacent-token jobs stay adjacent and the shared weight is reused from L2 naturally. The multi kernel and its declaration were removed; no dead code left. This is a measured rejection, not a theoretical one.
+
+**80 tok/s prefill remains out of reach.** 29 tok/s needs 2.8x. The remaining mixer/MoE cost is the repeated dense/FP8 GEMV weight traffic that only a genuine tensor-core GEMM or whole-step Metal shader removes; the former changes accumulation order (§156, greedy mismatch), the latter does not exist for Qwen4 (§155/156). No pruning or requantisation is allowed under goal.md. Recorded as the current honest ceiling, not claimed as reachable.
+
+## §158 (2026-12-07) Qwen4 vs WeMM same-shape comparison; real GEMM prefill promoted, 29 -> 38 tok/s
+
+**Two comparison exercises, one transferable mechanism.** Re-read
+`backup/Qwen4-35B-A3B-DGX-Spark/README.md` (GB10 / 121.6 GiB, not Apple
+Silicon) and benchmarked WeMM-Video-35BA3B on this M3 Max under the same
+`--backend metal` contract. The decisive observation: the two models have an
+**identical text-backbone shape** — hidden 2048, 40 layers, 16 Q / 2 KV heads,
+head_dim 256, 256 experts top-8, moe_inter 512, vocab 248320. They differ only
+in weight format and extra machinery: Qwen4 = FP8 routed experts + HC
+(count 4 / lowrank 256) + PLE n-gram; WeMM = BF16 throughout, no HC, and its
+prefill projections call the real `cwick_gemm_bf16` (cblas sgemm).
+
+**Measured on this machine (M3 Max, metal, greedy, single stream):**
+
+| model | prefill (short / long) | decode |
+|---|---|---|
+| WeMM-Video-35BA3B (BF16, real GEMM) | 23 tok/s @ 26 tok; 58 tok/s @ 4K tok (§136) | **17.98 tok/s** (200-step probe, this session) |
+| Qwen4-35B-A3B-FP8, before | 29.5 tok/s @ 340 tok (§157) | 14.61 tok/s (§155) |
+| Qwen4, after this change | **38.5-38.8 tok/s @ 340 tok**, 34.2 @ 670 tok | unchanged |
+
+The reference README's large numbers are all outside goal.md's contract or
+outside this hardware: 42 tok/s FP8 is vLLM MTP=1 on GB10, 48-49 tok/s is
+NVFP4 (weight requantisation), 96-125 tok/s TensorFold is NVFP4/MXFP8 plus
+DFlash2 (speculative) plus multi-stream (goal.md §14 forbids a multi-slot
+queue). The only same-precision, same-hardware-class anchor is vLLM FP8
+30.6 tok/s MTP-off on GB10. No claim is made that 40 tok/s single-stream is
+reachable here.
+
+**Delivered: real sgemm for the layer-major BF16 projections, default on.**
+`CWICK_Q4_PF_GEMM` (default on, `=0` restores the byte-identical group path)
+routes every BF16 dense projection of the layer-major prefill walk — HC
+down/up/inject, GDN qkv/z/b/a/out, full-attn q/k/v/out, router and shared
+gate/up/down — through `cwick_gemm_bf16`, the same kernel WeMM uses. Stateful
+steps (causal conv, delta-rule, KV writes, score loop, expert selection,
+weighted sum, PLE) stay token-serial in token order. The FP8 routed experts
+keep `cwick_gemv_fp8_sub` (per-token different experts, no shared matrix).
+Greedy A/B, same binary, metal:
+
+| prompt | group (§157) | sgemm | output |
+|---|---|---|---|
+| 340 tok | 29.54 tok/s | **38.52-38.78 tok/s (+31%)** | byte-identical (`巴黎圣母院是`) |
+| 670 tok / 3 chunks | 27.43 tok/s | **34.22 tok/s (+25%)** | byte-identical (`巴黎是法国的首都，`) |
+
+`BUILD_EXIT=0`, `make test` PASS, final default binary 38.78 tok/s with correct
+output, generation_config restored.
+
+**§156's GEMM rejection was a false negative, now corrected.** §156 recorded
+that a true GEMM "changed the greedy answer (`The question` vs `巴黎圣母院是`)".
+That test ran on the *immature* layer-major attempt, before HC/mixer/MoE
+batching (§157) existed; the large output change (Chinese -> unrelated English)
+is the signature of a structural bug in that early walk, not of sgemm's
+accumulation order — sgemm is deterministic on M3 Max (WeMM proves it: its
+sgemm prefill is bit-identical, §130/§136). Re-tested now on the mature
+§157 framework with the same kernel: byte-identical output and +31%. The
+§157 note "a true sgemm changes accumulation order and was rejected" is
+therefore superseded. This is why the comparison exercise mattered: the
+sibling model's working kernel exposed that the earlier rejection was about
+the harness, not the numerics.
+
+**Why the speedup is real and goal.md-clean.** `cwick_gemv_bf16_group`
+dequantises the SAME weight row once per token (n times per matrix); sgemm
+dequantises each weight tile once and reuses it across all rows in the batch,
+which is exactly the weight-traffic saving the reference README obtains by
+MXFP8 — but here with no weight-format change, full precision preserved.
+The 80 tok/s prefill target still needs ~2.1x beyond 38.8; the remaining
+mixer/moE state recurrences are per-token by construction and the FP8 routed
+experts are per-token distinct matrices. 40 tok/s decode still needs ~2.3x
+and, as §155/§156 established, would require a whole-step Qwen4 Metal shader
+that does not exist. Both targets remain honestly unmet under goal.md; this
+change narrows the prefill gap without violating the precision contract.
+
+## §159 (2026-12-07) Three-model same-condition comparison: heretic (dense) vs WeMM (BF16 MoE) vs Qwen4 (FP8 MoE)
+
+**Third comparison requested: add the heretic checkpoint.** Its directory name
+says "DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic" but `config.json` is
+`model_type: qwen3_5` / `text_config.model_type: qwen3_5_text`, hidden 4096,
+32 layers, 16 Q / 4 KV, head_dim 256, vocab 248320, BF16, 18 GiB. It is the
+**dense Qwen3.5-9B line** (`q35.*`, alias in `models.c`), not a DeepSeek MoE —
+the release name is a finetune lineage tag. That matters because it is the
+only one of the three with a **whole-step Metal shader** (`q35_gpu_step`),
+which is exactly the mechanism §155/§156 said Qwen4 lacks for 40 tok/s.
+
+**Same-condition measurement.** M3 Max, `--backend metal`, single instance,
+greedy, identical 339-token prompt (`/tmp/q4-pf-short.txt`), 200-step decode,
+measured this session:
+
+| model | prefill | decode (199/200 steps) | RSS | decode path |
+|---|---|---|---|---|
+| heretic = dense Qwen3.5-9B | **74.9 tok/s** | **20.93 tok/s** (9555 ms) | 26.8 GiB | whole-step Metal shader |
+| WeMM-Video-35BA3B (BF16 MoE) | 58 tok/s @ 4K (§136) | **17.98 tok/s** (11126 ms) | — | grouped CPU GEMV + Metal lm_head |
+| Qwen4-35B-A3B-FP8 | 37.4 tok/s | **11.94 tok/s** (16673 ms) | 56.3 GiB | batched CPU GEMV + Metal lm_head |
+
+Qwen4's decode drops from the §155 short-run 14.61 to 11.94 over 200 steps:
+the 24-token figure was cold-cache-flattered. The stable long-run number is
+11.94. heretic's 200-step 20.93 matches §53's whole-step shader ceiling
+(46.5 ms kernels, 341 GB/s = 93% of the shape-mix bandwidth limit).
+
+**Mechanism reading — why the three rank as they do.** All three are
+memory-bandwidth bound; the rank is set by bytes-per-token and how many of
+them are one-shot vs streamed:
+- **heretic (dense, 20.9)**: one dense 18 GiB weight read per step, fused into
+  a single Metal command buffer with zero-copy. 341 GB/s is 93% of what the
+  shape mix allows — no dispatch overhead left. This is the machine's decode
+  ceiling for a full-weight-per-token model.
+- **WeMM (BF16 MoE, 18.0)**: 3B active of 35B, so far fewer bytes than dense;
+  but BF16 experts are read as 8 separate small GEMVs per layer and the
+  grouped dispatch + lm_head Metal bridge still costs, landing just below heretic.
+- **Qwen4 (FP8 MoE + HC + PLE, 11.9)**: fewest active bytes (3B FP8) yet
+  slowest. The extra HC (count 4 / lowrank 256) mixing, PLE n-gram lookup,
+  and 40-layer × 8-expert dispatch chain add serial work the FP8 bandwidth
+  saving cannot pay for. Its prefill was fixed to 38 tok/s in §158 (real
+  GEMM), but its decode stays the most expensive per token.
+
+**Transferable mechanisms exhausted.** Every decode acceleration the sibling
+models use is already in Qwen4: real sgemm prefill (§158), batched GEMV
+(§152/§153), Metal lm_head (`CWICK_Q4_HEAD_GPU`, default on, §155), NEON
+recurrence and HC-down parallelism (§155). The remaining candidates are all
+measured no-gos or goal.md violations: Metal expert GEMV is a wash (§151),
+the weight-row-resident multi kernel is 25% slower (§157), MTP/speculative
+decode is capped at Σp^i = 1.40 tokens/pass when 40 tok/s needs 2.08 (§65),
+and NVFP4/MXFP8/DFlash2/multi-stream in the reference README all change
+weight precision or break goal.md §14's single-slot queue. heretic's own
+prefill GEMM still runs on the CPU pool (per §53) — moving it to Metal was
+already rejected in §54 when a hand-written attention kernel lost to
+`cblas_sgemm`.
+
+**Targets honestly unmet.** prefill 80 tok/s: heretic is closest at 74.9
+(~1.07× away) and is already at its bandwidth ceiling; Qwen4 at 37.4 needs
+2.1×. decode 40 tok/s: the fastest model on this machine reaches 20.9 and is
+at 93% of the hardware bandwidth limit; 40 would need >2 tokens per weight
+read, which the weights' MTP head cannot supply (§65). Neither target is
+reachable under goal.md (no pruning, no precision change, single slot) on
+this hardware. Recorded as the measured ceiling, not claimed as reachable.
+
+## §160 (2026-12-07) Four-model same-condition comparison: add Inkling-2-Mini to heretic / WeMM / Qwen4
+
+**Fourth comparison requested: add Inkling-2-Mini.** `config.json` is
+`inkling2_loop_text`, hidden 2304, 24 layers (20 sliding), 24 Q / 8 KV,
+head_dim 128, 128 experts top-8, inter 1152, vocab 201024, BF16 checkpoint with
+NVFP4 (20 layers) + MXFP8 (4 layers) packed experts, 19 GiB. It is architecturally
+the odd one out: no text RoPE (position only via hidden-conditioned relative
+bias), banked attention residual every 6 layers, and — decisive for speed — the
+ring `loop [6,18) x3`, so 12 of the 24 layers execute three times. There is a
+`mtp.safetensors`, as on heretic, but no speculative path is enabled (§65).
+
+**Same-condition measurement.** M3 Max, `--backend metal`, single instance,
+greedy, identical 339-token prompt, 200-step decode. Inkling measured this
+session; the other three are from §159 in the same session/setup:
+
+| model | prefill | decode (199/200 steps) | RSS | decode path |
+|---|---|---|---|---|
+| heretic = dense Qwen3.5-9B | 74.9 tok/s | **20.93 tok/s** | 26.8 GiB | whole-step Metal shader |
+| WeMM-Video-35BA3B (BF16 MoE) | 58 @ 4K (§136) | **17.98 tok/s** | — | grouped CPU GEMV + Metal lm_head |
+| Qwen4-35B-A3B-FP8 | 37.4 tok/s | **11.94 tok/s** | 56.3 GiB | batched CPU GEMV + Metal lm_head |
+| **Inkling-2-Mini** (NVFP4/MXFP8 MoE, loop×3) | **24.9 tok/s** | **5.98 tok/s** | 19.3 GiB | packed Metal expert GEMV, CPU GEMV/GEMM |
+
+Inkling's §118 short-run figure (8–10 tok/s) is again cold-cache-flattered;
+the stable 200-step number is 5.98. `CWICK_IK_PROF=1` steady-state per token:
+`total ~110-140 ms, layers=48, linear ~52, moe ~48-78 (pair ~30-65), ctrl ~15,
+compile ~1.7, mix ~2, attn <1`. The profiler reports **48 layers per token**,
+not 24 — the loop multiplies 12 layers by three passes, and each pass carries
+its own KV/conv slot. linear + moe are ~90% of the step.
+
+**Why Inkling is slowest.** Two compounding causes, both structural: (1) the
+loop makes it a ~48-layer-equivalent model per token despite 24 declared layers;
+(2) its packed experts are NVFP4/MXFP4, read through a per-expert Metal path
+that §118 already measured as the only viable residency — the alternatives
+were rejected on this machine (dual BF16 experts cost 45 GiB and turned an
+image prefill from 1.4 s into 58 s; GPU attention drifted into mixed-language
+repetition past position 128 and is off by default). Its prefill GEMM already
+uses the real `cwick_gemm_bf16`; decode linear already uses Metal.
+
+**Mechanism ranking across four.** All four are bandwidth/latency bound; the
+ranking heretic > WeMM > Qwen4 > Inkling is explained by, in order: whole-step
+shader fusion (heretic only), active-bytes per token and expert dispatch count
+(WeMM 3B BF16, Qwen4 3B FP8 + HC/PLE, Inkling 8 of 128 NVFP4 × loop passes),
+and effective layer count (Inkling's 48). There is no single missing kernel:
+every acceleration used by a sibling is already present somewhere in cwick and
+the ones tried and rejected on the sibling are documented (§151/§154/§157/§118).
+
+**Targets still unmet under goal.md.** prefill 80: heretic 74.9 (~1.07×),
+Qwen4 37.4 (2.1×), Inkling 24.9 (3.2×). decode 40: the fastest model reaches
+20.9 at 93% of the machine's bandwidth ceiling, and 40 needs >2 tokens per
+weight read, which no MTP head here supplies (§65). No pruning, precision
+change, speculative decoding or multi-slot queue is allowed by goal.md.
+Recorded as measured ceilings, not claimed as reachable. No code change this
+round — all transferable mechanisms are already shipped or already rejected.
+
+## §161 (2026-12-07) Qwen4 deep decode diagnosis: two profiler bugs fixed, MTP drafter found, targets still bounded
+
+**Focus narrowed to Qwen4 itself, not another comparison round.** Re-ran the
+README comparison and the four-model table (§159/§160 unchanged: heretic 74.9
+prefill / 20.93 decode, WeMM 17.98, Qwen4 37.4 / 11.94, Inkling 24.9 / 5.98)
+and then went into Qwen4's decode path with fresh measurements rather than
+another round of "already exhausted".
+
+**Bug 1 — `CWICK_GEMV_STATS` never worked for Qwen4.** The stats dump was
+registered with `atexit` only inside `cwick_gemv_fp8()`; Qwen4's routed experts
+go through `cwick_gemv_fp8_sub()`, so the env var silently did nothing. Extracted
+a shared `gemv_fp8_init()` called from both entry points (`src/tensor.c`). Now
+`CWICK_GEMV_STATS=1` reports the real expert cost: **~88000 calls over 39 decode
+tokens (≈2250/token), ~56-117 us/call, ~99% inside the kernel, 0.3 us
+dispatch/join, 72-150 GMAC/s**. The routed expert GEMV is *compute/L2 bound*,
+not dispatch-bound — the §152 grouping already removed the fork/join overhead,
+so there is no dispatch win left.
+
+**Bug 2 — the profiler mixed prefill and decode.** Both walks accumulated into
+one set of `qp_*` counters, so a 339-token prefill + 20-token decode reported
+"398 tokens" with numbers that matched neither phase (the §159/§160 decode
+figures were taken from short-prompt runs where prefill was 1 token to avoid
+this, but the trap remained). Gave the layer-major prefill walk its own
+`qpf_*` counters and fixed the prefill head marker, which previously timed the
+final-norm/HC/head block from the *previous* layer's MoE timestamp
+(`src/q4_forward.c`). Now `CWICK_Q4_PROF=1` prints a separate
+`q4prof-prefill:` line. Verified: `make test` PASS, greedy output byte-identical
+(`巴黎圣母院是法国的标志性建筑之一`), prefill 39.70 tok/s unchanged. All
+counter writes are inside `q4_prof_on()`, so default behavior is untouched.
+
+**First trustworthy phase breakdown (M3 Max, metal, greedy):**
+- prefill (339 tok, 25.18 ms/token summed): mixer 10.75, moe 11.14,
+  hc_attn 1.41, ffn_mix 1.38, ple 0.43, head 0.05. The 80 tok/s target is
+  blocked by mixer + moe, which are already real-GEMM (§158) and per-(token,
+  expert) FP8 groups respectively.
+- decode (wall 73 ms/token): mixer 34.6 (LA proj 12.4, rec 4.3, out 5.4),
+  moe 21.5 (routed 15.7, shared 4.3), head 6.9, HC 9.3. Matches §152's
+  structural reading.
+
+**New finding: Qwen4 ships a full trained MTP drafter, unused.** The checkpoint
+contains 1565 `mtp.*` tensors across shards 31-33 (1 transformer layer with
+indexer attention, 256 routed FP8 experts, shared expert, two HC mixers,
+`fc_embedding`/`fc_hidden`), and `config.json` has `mtp_num_hidden_layers: 1`.
+cwick only records `has_mtp` and never loads it. This is distinct from §65's
+rejected experiment, which drafted with the *main model's* lm_head (16.8%
+acceptance); a dedicated drafter is the one thing §65 said could change the
+ceiling. Two reasons it is not built here: (1) it is a multi-thousand-line port
+(indexer + MoE + HC + speculative verify), with a real correctness risk given
+§118's GPU-attention drift; (2) the arithmetic does not reach the target — the
+README's +38% maps 30.6→42 tok/s on GB10, so on this machine's 12 tok/s base it
+lands near 16, far short of 40 even at full acceptance. Documents a concrete,
+previously unexamined path and why it was not taken; not a speculative claim.
+
+**Also examined and rejected with a reason:** pre-dequantising the FP8 experts
+to f32 resident (~3 GiB, within the 80% budget, precision would only increase).
+The FP8 kernel accumulates per-128-block fp32 sums scaled and summed in double,
+a different order from the BF16 4-accumulator NEON kernel (§153), so a f32/BF16
+replacement would not be byte-identical; and the stats above show the kernel is
+compute bound anyway, so dequantisation is not the cost being paid.
+
+**Targets.** prefill 80 needs 2.0-3.2x from the current 24.9-74.9 across the
+four models; decode 40 needs ~2.8x from Qwen4's 11.9, and the fastest model
+here (heretic 20.9) is already at 93% of the hardware bandwidth ceiling. No
+path within goal.md (no pruning, no precision change, single slot) reaches
+either. This round shipped the two profiler fixes (tools only, zero inference
+change) and the first clean phase attribution; no performance change is claimed.
+
+## §162 (2026-12-07) Qwen4 prefill chunk 256 -> 512 (+4%), and a measured FP8->BF16 expert dequant rejection
+
+**Delivered: Q4_CHUNK 256 -> 512 in `src/q4.h`.** The README's `TF_FLASHNEXT_CHUNK_SOLO=16384` knob (3% lower TTFT on 9-32K prompts) pointed at chunk size as the last untested prefill lever. Bigger chunks amortise the real-GEMM (§158) weight-tile dequantisation over more rows. Three compiled binaries (256/512/1024), same prompt, greedy, two runs each after warm-up:
+
+| Q4_CHUNK | prefill, 339-tok prompt | prefill, ~670-tok prompt | output |
+|---|---|---|---|
+| 256 (old) | 38.32 / 38.25 tok/s | 33.89 tok/s | baseline |
+| **512 (new default)** | **39.85 / 40.05 tok/s (+4.3%)** | **35.12 tok/s (+3.6%)** | byte-identical |
+| 1024 | 39.78 / 40.06 tok/s (no further gain) | — | byte-identical |
+
+512 is the sweet spot: 1024 ties it while doubling the scratch buffers. `make test` PASS, final binary rebuilt at 13:02 with `Q4_CHUNK 512`. Every chunk-boundary case (2/3 chunks) produced the same greedy text (`巴黎圣母院是`, `巴黎是法国的`), so the state-carrying GDN/conv/PLE walks are unaffected. Memory: scratch grows by ~(wide+dim*hc_count)*4*256 floats ≈ tens of MiB, far inside the 80% ceiling.
+
+**Measured and rejected: pre-dequantising the FP8 experts to resident BF16.** A new pure-C probe (`tools/gemvbench.c`, `make gemvbench`) times one expert projection (k=2048, cols=512) on a single worker:
+- with *random* FP8 bytes: FP8 332 us vs BF16 58 us (5.76x) — **misleading**, because ~6% of random bytes have exponent field zero and trigger the scalar fallback, while real expert matrices have ~0.011% (per the block-scale design).
+- with *normal-exponent* FP8 bytes (the real distribution): FP8 114.7 us vs BF16 57.0 us — a stable **~2.0x**.
+
+2x on the routed-expert kernel would cut ~15.7 ms/token to ~8, i.e. decode 11.94 -> ~13.4 tok/s. It is not enough for 40, and the memory does not fit: Qwen4 has 40 layers x 256 experts x 3 matrices of FP8 = ~30 GiB; a BF16 copy is ~60 GiB. Measured peak RSS of the current binary is **60.75 GB** (56 GiB resident weights + state + scratch), so adding 60 GiB reaches ~120 GB against a measured 102 GB (80% of 128 GiB) ceiling. Even replacing the FP8 mapping would peak at both copies during conversion. This violates goal.md's 80%/no-swap rule, so the code was not kept: the experimental `q4_expert` BF16 fields were reverted and no dequant pass was added. The probe remains as a reproducible measurement tool (pure C, no inference change).
+
+**Targets.** prefill 80 tok/s: 40 tok/s on this machine's short prompt after §162, still 2x away; the honest ceiling reasoning in §158-§161 is unchanged. decode 40 tok/s: 11.94 tok/s stable, and the only kernel-level lever found this round is worth ~1.4 tok/s at the cost of breaking the memory contract. No path under goal.md reaches either; recorded as measured ceilings.
+
+
+## §163 (2026-12-07) Qwen4 prefill 40 -> 41.6 tok/s via GEMM dequant tile; expert grouping measured and rejected twice
+
+**Targets revisited.** This round asked for prefill 70 tok/s and decode 20 tok/s — lower than the earlier 80/40 target, and not absurd on this machine: the dense same-shape sibling reaches 74.9 / 20.93 (§159). All work stayed inside goal.md: full checkpoint, no precision change, 80% RAM ceiling, no swap, single-slot queue.
+
+**Re-read of the published comparison.** The stock FP8 checkpoint on the reference accelerator is 42.17 tok/s single-stream with MTP=1 and 30.6 with MTP off, and ~2.3 s TTFT on a 9K prompt (~4K tok/s prefill). Every tier above that either requantises the weights (NVFP4 / MXFP8 dense, including a special patch for the hyper-connection weights), uses a speculative drafter, or batches 4-8 streams — all outside goal.md. The only contract-compatible gap is engine-side weight traffic, i.e. the same hotspot this round attacked.
+
+**Same-condition four-model table (§159/§160, M3 Max, metal, greedy, identical 339-token prompt):**
+
+| model | prefill | decode (199/200 steps) | note |
+|---|---|---|---|
+| dense Qwen3.5-9B ("heretic" lineage) | 74.9 tok/s | 20.93 tok/s | whole-step Metal shader, 93% of bandwidth ceiling |
+| WeMM-Video-35BA3B (BF16 MoE) | 58 tok/s @ 4K | 17.98 tok/s | grouped CPU GEMV + Metal lm_head |
+| Qwen4-35B-A3B-FP8 | 40 tok/s | **12.14 tok/s** (re-measured this round) | batched CPU GEMV + Metal lm_head |
+| Inkling-2-Mini (packed NVFP4/MXFP8, loop ×3) | 24.9 tok/s | 5.98 tok/s | 48 effective layers per token |
+
+**Delivered: `CWICK_DEQ_TILE` 128 -> 256 in `src/tensor.c`.** The BF16 GEMM path dequantises a weight tile once and reuses it across all rows of a chunk; widening that tile from 128 to 256 columns is a pure engine-side change with no weight-format change. Matched A/B, same prompt, greedy, two baseline samples:
+
+| tile | prefill (339 tok) | output |
+|---|---|---|
+| 128 (old) | 40.06 / 39.93 tok/s | baseline |
+| **256 (new default)** | **41.56 tok/s (+3.4%)** | byte-identical (`巴黎圣母院是`) |
+| 512 | 41.38 tok/s (tie, 2x arena) | byte-identical |
+
+`make test` PASS, final binary rebuilt with 256. Decode is unchanged (GEMV ignores the tile): 200-step stable 12.14 tok/s.
+
+**Measured and rejected: grouping Qwen4's FP8 routed experts by selected expert for prefill.** The layer-major MoE walk flattens (token, slot, column), so an expert chosen by ~10 tokens in a 512-token chunk has its FP8 matrix walked ~10 times. Added `CWICK_Q4_PF_XGROUP=1`: permute assignments by expert, one worker per (expert, column), `cwick_gemv_fp8_rows_sub()` loops over that expert's tokens. Same `fp8_block_dot` and same double outer accumulation as the shipped leaf, verified byte-identical (greedy `巴黎圣母院是`). It is **slower: 28.45 vs 40.06 tok/s**; the profiler shows the MoE stage going 11.72 -> 21.76 ms/token. Cause: the leaf writes `out[token*cols + column]` for a fixed column, so consecutive writes are `cols` floats apart, and the per-layer gather/scatter buffers (~80 MB at Q4_CHUNK=512) cost more than the weight reuse saves.
+
+**Also rejected: the same grouping through `cwick_gemm_fp8` (`CWICK_Q4_PF_XGEMM=1`).** FP8 tile dequantised once, `cblas_sgemm` over the expert's token rows. Greedy output is still byte-identical, but prefill falls to **14.73 tok/s** — 256 experts × 40 layers × 3 projections means tens of thousands of tiny sgemm calls and a fresh dequant arena each time. Both variants remain disabled by default and are kept only as reproducible A/B switches.
+
+**Also measured: thread knobs.** `CWICK_THREADS=16` gives 39.5 tok/s (worse than 40.2 at 12); `VECLIB_MAXIMUM_THREADS` has no measurable effect on the sgemm-heavy prefill. No change.
+
+**Targets still unmet.** prefill 70 tok/s needs 1.68x from 41.6; decode 20 tok/s needs 1.65x from 12.14. The remaining decode cost is a NEON-bound FP8 expert kernel (~150 GMAC/s aggregate, already 4 accumulators and vectorised FP8->BF16 decode), dense low-rank/hyper-connection traffic, and a `lm_head` read that is already on Metal. The trained MTP drafter found in §161 would add ~38% on the published accelerator, i.e. ~16 tok/s here even at full acceptance, and is a multi-thousand-line port. A whole-step Qwen4 Metal shader is the only mechanism that removed a comparable gap for the dense sibling. Neither target is claimed reachable under goal.md on this hardware; the honest number is the measured ceiling.
+
+## §164 (2026-12-07) Qwen4 trained MTP drafter: actually built and measured — 70.7% acceptance, but verify rows cost a full step, so speculative decode is rejected
+
+**This round answers the question §161 left open by arithmetic alone.** §161 found the checkpoint's 1565 `mtp.*` tensors (one full-attn layer, 256 routed FP8 experts, shared expert, two HC mixers, `fc_embedding`/`fc_hidden`) and declined to port them, projecting ~16 tok/s from the reference's +38%. The user asked to actually try MTP drafting, so this round implements it behind `CWICK_Q4_MTP=1` (default off) and measures the two unknowns that decide the outcome: **top-1 acceptance** and **verify-row cost**.
+
+**Port was small because the MTP layer is homomorphic to a trunk full-attn layer.** Parameterised `q4_bind_experts`/`q4_bind_layer_pref` by tensor-name prefix and bound `mtp.layers.0.*` into a `q4_layer`; added `fc_embedding`/`fc_hidden` [2048,2048], `pre_fc_norm_embedding`/`pre_fc_norm_hidden`, and a head HC mixer. `q4_mtp_draft()` mirrors the reference `graph_mtp`: `[enorm(tok_emb); hnorm(h)]` → fc → one full-attn layer (own KV cache) → MoE → head HC mixer → the SHARED lm_head. Every kernel is the trunk's; no requantisation, no pruning. Two bugs found and fixed while building it: (1) `fc_hidden` is [D,D] applied per HC stream, not one [D,HD] GEMV (first version read 4x past the matrix and gave 0% acceptance); (2) the draft head initially used the CPU GEMV while the trunk uses Metal — routing it through `q4_metal_bf16_group` cut draft cost 10.8 → 7.4 ms.
+
+**Measured acceptance (greedy, 100 tokens, M3 Max, metal):** depth 1 = **70/99 = 70.7%**; conditional depth 2 = **39/69 = 56.5%** (second proposal correct given the first was accepted). This is far above §64's shared-lm_head drafter (35.6% / 12.5%): a dedicated trained head keeps chaining useful. Mean draft step 7.4 ms (Metal head). Acceptance is stable across runs (72.7% / 70.7% on two prompts).
+
+**The decisive measurement — verify-row cost.** Measured by snapshotting the recurrent/KV state at pos=5, timing `q4_model_forward(n=1/2/3)` from the identical state, and restoring it (output stays byte-identical):
+- layer-major prefill path (default): n1=98.9, n2=340, n3=357 ms — the second row costs **+240 ms** (tiny-n GEMM is pathological).
+- token-major path (`CWICK_Q4_PF_LAYER=0`): n1=64.5, n2=134.1, n3=203.0 ms — **each extra row costs ~70 ms, a whole extra trunk step**. This is the correct verify semantics and the faster arm.
+
+**Arithmetic with the real numbers (token-major verify, 7.4 ms draft):**
+| arm | expected tokens/pass | verify | draft | tok/s |
+|---|---|---|---|---|
+| baseline, 1 row | 1.00 | 64.5 ms | — | 15.5 warm / 12.2 steady |
+| SPEC depth 1 | 1.707 | 134.1 ms | 7.4 ms | **12.06** |
+| SPEC depth 2 | 2.107 | 203.0 ms | 14.8 ms | **9.67** |
+
+Even at 70.7%/56.5% acceptance, both arms are at or below baseline. **Root cause:** Qwen4's decode is compute-bound FP8 GEMV (~150 GMAC/s, §161), so a verify row re-reads the whole expert set and costs a full step — unlike §64's fused shader where row 2 was +9 ms. Acceptance cannot pay for an extra whole model pass. This is a measured rejection with a real drafter, not an assumption.
+
+**Left in the tree, default off.** `CWICK_Q4_MTP=1` loads it; `CWICK_Q4_MTP_PROBE=1` logs acceptance/draft cost; `CWICK_Q4_MTP_PROBE2=1` adds depth-2; `CWICK_Q4_MTP_VROW=1` times verify rows. With none set, no MTP tensors are bound, no KV cache allocated, and the decode loop is untouched (verified: 12.77 tok/s, no MTP log, `make test` PASS). Real speculative verify was NOT wired in: the measured row cost proves it cannot win, so wiring it would only add state-snapshot/rollback risk for a guaranteed loss.
+
+**Targets.** prefill 70 tok/s (41.6 now) and decode 20 tok/s (12.14 now) remain unmet. MTP is now conclusively off the table on this hardware under goal.md: acceptance was the best-case unknown and it is high, yet the cost side still loses. The only untried mechanism with a comparable bandwidth story is a whole-step Qwen4 Metal shader (the dense sibling's 74.9/20.93 came from exactly that). No target is claimed reachable; the honest number is the measured ceiling.
+
+## §165 (2026-12-07) Reference profile re-read, four-model recheck, and a measured rejection of multi-slot decode
+
+**Contract first.** goal.md §14 mandates a single-slot request queue and §100
+at most one resident model. Turning the queue into concurrent decode slots is
+therefore not a permitted change, so this round *evaluates* it instead of
+shipping it: the question is whether such a change could even buy the missing
+20 tok/s.
+
+**Re-read of the checkpoint profile.** On the reference accelerator the same
+unmodified FP8 weights give **30.6 tok/s single stream with speculation off,
+42.2 with the trained one-step drafter, and ~4K tok/s prefill**. The higher
+tiers in that profile (96–125 tok/s) come from NVFP4/MXFP8 dense and head
+weights, a speculative drafter, and 4–8 streams; every one either changes
+weight precision (forbidden here) or breaks the single-slot contract. Its
++6.3% n-gram table warm-up has no counterpart here because cwick keeps the
+PLE tables resident. So the honest same-contract reference anchor for decode
+is 30.6–42.2, not the 125 tok/s headline.
+
+**Four-model recheck, same machine, same prompt file, greedy, one instance at
+a time** (M3 Max, `--backend metal`, 361-token prompt, 200 requested tokens):
+
+| model | prefill | decode | note |
+|---|---|---|---|
+| dense Qwen3.5-9B lineage | **82.3 tok/s** (350 tok) | 20.93 tok/s (§159, 200 steps) | whole-step Metal shader; this round's prompt hit EOS at 26 tokens, so decode is the earlier same-setup 200-step figure |
+| WeMM-Video-35BA3B (BF16 MoE) | 58 tok/s @ 4K (§136) | 17.98 tok/s (§159) | grouped CPU GEMV + Metal head |
+| **Qwen4-35B-A3B-FP8** | **40.24 tok/s** (361 tok, 8970 ms) | **12.44 tok/s** (199 steps, 15993 ms) | re-measured 18:09 this round; §163's 41.6/12.14 is the adjacent short-run sample |
+| Inkling-2-Mini (packed experts, loop ×3) | 24.9 tok/s (§160) | 5.98 tok/s (§160) | 48 effective layers/token |
+
+The ordering is unchanged; Qwen4 is still ~1.7× short of 20 tok/s decode and
+~1.7× short of 70 tok/s prefill.
+
+**New tool, `tools/q4batchprobe.c` (`make q4batchprobe`).** One process loads
+the full 56 GiB checkpoint once, snapshots the recurrent/KV/PLE state with the
+existing prefix API, and runs token-major `q4_model_forward()` for n = 1/2/4/8
+rows from the identical state. This is the cheapest possible "second slot":
+one weight residency, n rows of work. It does not touch the inference path.
+
+| rows | ms/call (median of 3) | ms/row | aggregate tok/s |
+|---|---|---|---|
+| 1 | 76.90 | 76.90 | 13.00 |
+| 2 | 151.61 | 75.81 | 13.19 |
+| 4 | 307.30 | 76.83 | 13.02 |
+| 8 | 613.32 | 76.66 | 13.04 |
+
+**Verdict: multi-slot decode cannot help.** The marginal row is **74.71 ms**
+against a **76.90 ms** first row — the rows scale linearly, so a second slot
+adds a whole step of work without reusing any of the first slot's weight
+traffic or arithmetic. Aggregate throughput stays at ~13 tok/s for every slot
+count. The reference profile's 42 → 102 tok/s from four streams comes from
+GPU batch GEMM; Qwen4's routed-expert work here is already identified as
+compute-bound FP8 GEMV (§161), where batching cannot amortise anything. Even
+if the single-slot rule were lifted, the measured ceiling would still miss the
+20 tok/s target, and the change is forbidden by goal.md in any case.
+
+**State of the work.** `make test` PASS, the shipped binary is unchanged from
+17:20, and the probe was a measurement-only tool with no default effect; it was
+deleted in §166 when the single-slot design was restored. No
+target is claimed met. The only remaining mechanism with a comparable
+bandwidth story is still a whole-step Qwen4 Metal shader, now understood to be
+a large port (40 layers, FP8 experts, HC and PLE state) rather than a kernel
+swap.
+
+## §166 (2026-12-07) Multi-stream decode with all weights resident: 6 streams reach 21.6 tok/s aggregate (evaluation only; single-slot design restored)
+
+**The question this round asked was different from §165.** §165 batched *rows
+inside one stream* and found linear cost. This round asks the shape a
+multi-slot server would really have: N logical streams, each with its own
+recurrent / KV / PLE state, each on its own core, all sharing one weight
+residency. The checkpoint is fully resident (56.0 GiB, no SSD streaming), so
+the only shared resource is memory bandwidth and cache.
+
+**How it was measured (scaffolding since removed).** The probe temporarily
+extracted the scratch + recurrent/KV/PLE allocation out of `q4_model_open()`
+into a helper and added a state-cloning entry point in `src/q4_model.c`, so N
+clones could share every read-only weight pointer and the rope tables while
+owning their own state. That API, the helper's stream-specific contract, the
+`tools/q4batchprobe.c` probe and its `Makefile` target have all been deleted
+again: the shipped design is single-slot, one model, one state. `q4_model_open()`
+allocates the state inline for that one slot and `q4_model_close()` releases it
+plus the layer vectors. `make test` PASS.
+
+**The probe (deleted after the measurement).** It cloned N states, started N
+threads on an atomic barrier, and had each run `steps` token-major forwards
+from position 0. One core per stream (`CWICK_THREADS=1`, head on CPU), which
+is the only safe configuration today: `cwick_pool` is a single global job slot
+and `pool_dispatch()` is not re-entrant from several threads.
+
+| streams | wall (ms, 6 steps) | ms/step | aggregate tok/s | gain |
+|---|---|---|---|---|
+| 1 | 1545.7 | 257.6 | 3.88 | 1.00× |
+| 2 | 1576.3 | 262.7 | 7.61 | 1.96× |
+| 4 | 1623.5 | 270.6 | 14.78 | 3.81× |
+| **6** | **1663.6** | **277.3** | **21.64** | **5.57×** |
+| 8 | 1879.6 | 313.3 | 25.54 | 6.58× |
+| 12 | 2943.8 | 490.6 | 24.46 | 6.30× |
+
+**Correctness.** Every stream's final logits were compared byte-for-byte with
+the single-stream run: `match` at 2/4/6/8/12 streams. Separate state does not
+perturb another stream, and the greedy contract survives concurrency.
+
+**Answer to "how many streams, and can it reach 20".** Yes to 20 tok/s, at 6
+streams: 21.64 tok/s aggregate, all weights resident, no SSD. 8 streams is the
+throughput peak (25.54); 12 streams regresses to 24.46 because each stream's
+step time nearly doubles (257 → 491 ms), i.e. the 12 performance cores are
+saturated and scheduling spills. Note the shape of the win: per-stream decode
+is 3.88 tok/s (one core), so this raises **aggregate** throughput, not the
+latency of any single request.
+
+**How many streams fit in memory.** Per-stream state is the same allocation
+`q4_model_state_bytes()` reports: ~93 MiB scratch + ~63 MiB GDN state + KV,
+where KV is `40960 bytes × max_seq`. Against a 102 GiB (80%) ceiling minus
+56.3 GiB of weights, leaving ~4 GiB for scratch and the OS:
+
+| context | KV per stream | total state per stream | streams that fit |
+|---|---|---|---|
+| 512 | 21 MiB | ~177 MiB | 200+ (compute-limited to 8) |
+| 8K | 335 MiB | ~491 MiB | ~85 |
+| 32K | 1.34 GiB | ~1.50 GiB | ~27 |
+| 128K | 5.37 GiB | ~5.53 GiB | ~7 |
+| 500K | 20.5 GiB | ~20.65 GiB | ~2 |
+
+So at the full 500K context only two streams fit; at 8K the core count is the
+binding limit, not memory.
+
+**Why this is an evaluation, not a delivery.** goal.md §14 mandates a
+single-slot queue and §100 one resident model, so the server was not changed.
+Making it real would also need three things this probe sidesteps: (1) a
+per-stream or multi-instance thread pool, because the current global job slot
+cannot be entered concurrently; (2) per-stream Metal command-buffer slots —
+there are only 4 today, so 6 streams would collide on the `lm_head` batch;
+(3) prefix-cache and request-queue accounting per slot. The measured ceiling
+is therefore "6 streams at 21.6 tok/s aggregate, one core each, CPU head", not
+"21.6 tok/s on the shipped single-slot server".
+
+**Targets, restated with this data.** Decode 20 tok/s *aggregate* is reachable
+on this hardware only by running 6+ independent streams, which goal.md
+forbids. Single-stream decode remains 12.14–12.44 tok/s; prefill remains
+40.2–41.6 tok/s against a 70 target. No target is claimed met on the shipped
+single-slot configuration.
+
+**Decision: single-slot stays.** The multi-stream result is recorded as a
+measured ceiling, not as a design. Since it needs M independent states, M
+cores and M sets of Metal bindings — and it lowers per-request latency not at
+all (3.88 tok/s per stream at 6 streams versus 12.14–12.44 solo) — the queue,
+the state layout and the scheduler are back to one model, one state, one
+in-flight request. What remains from this round is knowledge only: reaching
+20 tok/s on this box means concurrency, and concurrency is out of scope under
+goal.md.
+
+## §167 (2026-12-07) Whole-step Metal floor for Qwen4: 16.7 ms/token fused, 39.5 ms with per-layer syncs
+
+**Question.** Decode sits at 70.9–78 ms/token (12.8–14.1 tok/s) while the step
+streams 5.17 GiB of weights. At the 300 GB/s this GPU demonstrably reaches,
+that is 17 ms. So the gap is not bandwidth and not arithmetic — it is where the
+work is scheduled. Before porting 40 layers, FP8 experts, HC and PLE to Metal,
+measure what the GPU alone would cost.
+
+**The probe.** `tools/q4gpufloor.c` loads the real 56 GiB checkpoint, binds the
+actual weight tensors of every projection one decode token touches, and encodes
+them through the existing bridges while ignoring data dependencies. Three timed
+shapes: all BF16 projections fused (4 command buffers), all 960 FP8 expert
+projections fused (1 buffer), and the layer-serial form (3 buffers per layer,
+120 total). Measurement only; nothing in the inference path changes.
+
+**Result (M3 Max, `--backend metal`, best of 3).**
+
+| shape | ms/token | GiB | GB/s | equivalent tok/s |
+|---|---|---|---|---|
+| BF16 fused (453 projections) | 13.34 | 4.24 | 317.7 | — |
+| FP8 experts fused (960) | 3.36 | 0.94 | 279.0 | — |
+| **fused total** | **16.70** | **5.17** | **309.9** | **59.9** |
+| per-layer (120 buffers) | 39.24 | 5.17 | 132.0 | 25.5 |
+
+Two facts follow. First, one token's weights are 5.17 GiB, not the ~1.0 GiB the
+FP8 expert bytes alone suggested; the dense BF16 side (head 0.95 GiB, HC pairs
+0.63 GiB, qkv/o/z 2.6 GiB) dominates. Second, the marginal cost of a command
+buffer is ~0.20 ms: `(39.24 − 16.70) / (120 − 5)`. A decode step currently
+issues roughly 10–11 buffers per layer, so buffer count — not kernel time — is
+the largest addressable term in the 70.9 ms.
+
+**What this does and does not license.** 16.7 ms is a floor with every
+dependency removed; a real port pays the HC chain, attention, GDN recurrence and
+routing. The layer-serial figure is the honest bound for "keep the CPU in the
+loop", and it already clears the 20 tok/s target at 25.5 before any fusion. No
+token speed is claimed here — the shipped single-slot path is still 12.78 tok/s.
+
+**Three real bugs found while building it (all in the Metal bridges).**
+
+1. `view_of()` prefaulted `need` bytes, which is rounded UP to a page. A tensor
+   ending at the end of a shard file made the tail page fall outside the
+   mapping: `volatile` reads there are a SIGBUS, not a clean refusal. Now only
+   `lead + len` is touched.
+2. The FP8 batch's `cp[]` growth used `realloc` and then wrote each ARC-strong
+   slot field by field. Those writes RELEASE the slot's old value first, and on
+   recycled heap that value is a garbage pointer — a wild `objc_release`. The
+   "no memset warning" comment described a workaround that was itself the bug.
+   The fresh region is now `memset` to zero before any ARC store.
+3. A BF16 window marked bad (one refused item) returned without closing its
+   encoder, leaving a command buffer that still owned a live encoder for the
+   next `begin` to release. It now tears the window down in place.
+
+All three were latent in production paths; the probe only made them reachable.
+`make test` PASS and end-to-end generation is unchanged (`巴黎是法国的首都。`).
+
+**What a port has to handle.** 60 BF16 matrices are refused by the bridge: the
+`lin_a`/`lin_b` pair of each of the 30 linear layers (k=2048, rows=32, 7.50 MiB
+total, 0.15% of the token). They are neither arena- nor mapping-backed, so a
+port either copies them in once or pads k.
+
+**Next.** The cheap, byte-identical step is not a new shader: it is issuing
+fewer command buffers per layer. `hc_attn_down`, `hc_attn_inject`, `lin_qkv`,
+`lin_z`, `lin_a`, `lin_b` are all functions of the same input and can share one
+batch; the same holds for `router`, `shared_gate`, `shared_up`. At 0.20 ms per
+buffer that is worth 8–16 ms/token before any Metal rewrite.
+
+## §168 (2026-12-07) Decode 12.8 → 15.1 tok/s: the time was on one thread, not on the wire
+
+**Where a token actually goes.** `CWICK_POOL_STATS=1` reports 460 pool
+dispatches per token at 107 us each, i.e. essentially the whole 70 ms is
+inside pool work; `CWICK_Q4_PROF=1` then splits it against the bytes each
+stage must stream (5.17 GiB per token, measured in §167):
+
+| stage | ms/token | bytes | GB/s |
+|---|---|---|---|
+| mixer projections | 18.3 | 2.0 GiB | 110 |
+| HC down/up | 10.4 | 0.63 GiB | 65 |
+| MoE routed | 17.6 | 0.94 GiB | 59 |
+| MoE shared | 4.8 | 0.25 GiB | 53 |
+| head (Metal) | 6.0 | 0.95 GiB | 164 |
+| GDN recurrence | 4.2 | — | compute, 1 thread |
+| depthwise conv | 1.3 | — | 1 thread |
+
+The large BF16 projections already sit at 110 GB/s, which is the CPU's
+measured ceiling (~124 GB/s with four threads saturated). Everything running
+*under* that is either instruction-bound (FP8 dequant) or was still on the
+calling thread.
+
+**The GPU cannot take a wave, and the measurement says why.** Every
+`*_batch_end` commits and calls `waitUntilCompleted`; timed with
+`CWICK_METAL_TIME=1` that round trip is 170–200 us while the GPU work inside
+it is 10–50 us. A wave is 25–67 MB, worth 90–210 us of GPU time at 280 GB/s,
+so the round trip is the same order as the work it carries. Confirmed end to
+end: `CWICK_Q4_DENSE_GPU=1 CWICK_Q4_DENSE_BATCH=1` is *slower* (9.03 vs 14.20
+tok/s) because it issues ~10 buffers per layer, and
+`CWICK_Q4_EXPERT_BATCH=1` is a wash (14.34 vs 14.20). Ten buffers x 40 layers
+x 0.19 ms is 76 ms of pure latency. That closes the "move one layer to the
+GPU" family for good: only a whole-step, single-command-buffer port can use
+the GPU here, and that one has to run the GDN recurrence on the GPU too.
+
+**What was fixed (all byte-identical).**
+
+1. **GDN state update** — 32 value heads x 128 rows, entirely on the caller,
+   4.2 ms/token. Now one dispatch over (head, half-row) items: every entry
+   owns a disjoint state slice, same taps, same NEON block. 4.2 → 1.7.
+2. **HC gate reduction** — `mixed[d] = mean_s sigmoid(gate)·xn`, 8192 `expf`
+   per call, twice per layer, also serial. Split over `d`; the per-d `s`
+   accumulation order is unchanged. Removing it took 10 ms/token off the
+   step, more than its own profiled cost, because a serial libm loop was
+   also evicting the caller's cache between every dispatch.
+3. **Depthwise conv** — 8192 channels x 4 taps, serial. Split over channels.
+4. **Full attention, one worker per head** — the scoring loop is scalar and
+   per-head independent (each head owns its q slice, softmax row and output
+   slice, so no reduction is needed). At 2.8K tokens it was 81 ms of a 133 ms
+   step. The softmax row comes from a resident `attn_p` buffer (16 x context,
+   32 MiB at 500K) instead of a per-call allocation that would be
+   head-count times larger. Gated at `pos >= 512`: below that a dispatch
+   costs more than a head's work, and enabling it unconditionally measured
+   2.5 ms/token *slower* at 361 tokens.
+
+**Rejected: paired FP8 gate/up.** One pass over the activation serving both
+matrices, with a unit test proving byte-identity against two single GEMVs
+(aligned path, column sub-range, ragged k, E4M3 zero). Interleaved A/B, three
+pairs: 6958/6986/6929 us with the pair against 6910/6921/6899 without — a
+consistent 0.7% loss, so the routed wave is not input-load-bound and the extra
+register pressure hurts. Reverted, with the negative result recorded here.
+
+**A real bug caught by the byte-identical gate.** Rewriting the attention loop
+dropped the `attn_o` projection along with the old scratch buffer, so
+`full_attn()` returned without writing `out`. The model still produced fluent
+text — from the stale buffer contents — and only the md5 comparison against
+the previous binary's output exposed it. Nothing else would have: `make test`
+passed, and the loss is invisible in a single generation.
+
+**Result (M3 Max, `--backend metal`, greedy, identical output bytes).**
+
+| context | before | after |
+|---|---|---|
+| 361 tokens, 500K-context server | 12.78 tok/s | **15.05** (+17.8%) |
+| 699 tokens | 13.16 | **16.20** (+23%) |
+| 2860 tokens | 7.46 | **14.04** (+88%) |
+
+Prefill is unchanged (40.8–41.3 tok/s) — none of this touches the layer-major
+walk. `make test` PASS; the 361-token generation is byte-identical to the
+pre-change binary (`ff31a89a…`). A control run with `CWICK_Q4_ATTN_PARA=0` at
+361 tokens measures 14.49, i.e. inside the ~4% run-to-run spread, which is the
+honest reading: at that context the gain comes from the three serial fixes, not
+from attention, whose gate does not open until `pos` 512.
+
+**What is left, and what it is worth.** A token must stream 5.17 GiB, so at
+the CPU's 124 GB/s the floor is 44.6 ms = 22.4 tok/s. Four numbers stand
+between 60.6 ms and that floor:
+
+- MoE routed, 14.2 ms at 71 GB/s — instruction-bound in the FP8 dequant
+  (1.75 instructions per weight); the paired kernel was the cheap idea and it
+  lost.
+- head, 6.0 ms at 164 GB/s on the GPU — the same kernel reaches 280–310 GB/s
+  on a fused batch, so ~2.4 ms is in the launch shape, not the bandwidth.
+- HC down/up, 8.8 ms at 88–98 GB/s — 4.2 MB matrices, near the small-transfer
+  limit.
+- attention, now linear in `pos` but parallel; at 500K it is still the term
+  that decides whether a long context is usable.
+
+Reaching 20 tok/s needs all of the first three and no regression in the
+fourth. None of them is a compile-time flag; the whole-step Metal port is the
+only mechanism that changes the shape of the problem rather than shaving it.
+
+## §169 (2026-12-07) Same-condition comparison with the 9B build, and the prefill expert wave on the GPU: 41.6 → 56.3 tok/s
+
+**The comparison.** One prompt file (eleven identical filler sentences plus
+"Write a detailed four-hundred-word essay about the Eiffel Tower…"), one set of
+server flags (`--backend metal --context 500000 --max-tokens 512`, greedy, 200
+steps), models measured back to back on this machine:
+
+| model | prompt | prefill | decode | ms/step | bytes/token | effective |
+|---|---|---|---|---|---|---|
+| DeepSeek-V4-Pro-Qwen3.5-9B | 324 | **75.3 tok/s** | **20.66 tok/s** | 48.4 | 18.1 GiB | 341 GB/s |
+| Qwen4-35B-A3B-FP8 | 335 | 40.5–41.6 | 15.05–15.19 | 66.0 | 5.17 GiB | 78 GB/s |
+
+The 9B build streams 3.5× more bytes per token and is 37% faster. That is the
+whole comparison: it runs its decode step as one command buffer on the GPU,
+Qwen4 runs on twelve CPU threads with the GPU touched only for the lm_head.
+Give Qwen4 the same execution model and §167's fused floor (16.7 ms) says it
+would decode at 59.9 tok/s — 2.9× the model that reads 3.5× more weights.
+
+**Where prefill goes (335 tokens, `CWICK_Q4_PROF=1`).**
+
+| stage | ms/token | what it is |
+|---|---|---|
+| mixer | 9.64 | dense BF16 q/k/v/o/z, `cblas_sgemm`, ~0.44 TFLOPS |
+| MoE (routed + shared) | 11.51 | 8 of 256 experts, FP8 GEMV at 85 GB/s |
+| hc_attn | 1.30 | hyper-connection down/up pairs |
+| ffn_mix | 1.28 | second hyper-connection mix |
+| ple | 0.42 | n-gram embedding |
+| head | 0.03 | lm_head (already on the GPU) |
+| **sum** | **24.2** | 41 tok/s |
+
+Two different ceilings. The mixer is instruction-bound: 0.44 TFLOPS is 63% of
+this cluster's fp32 peak (~0.7 TFLOPS), so no amount of tidying helps — it
+needs tensor cores. The MoE is a *reuse* problem: the layer-major walk reads
+each selected expert's FP8 matrix once per token that selected it, so a chunk
+moves 0.94 GiB × n instead of the 30.7 GB union of the 256 experts.
+
+**What was done.** The routed wave already had a Metal batch that decode uses
+(`CWICK_Q4_EXPERT_BATCH`), and §165 measured it as a wash for decode — correctly,
+since one layer of decode is 0.3 ms of GPU work against the 0.19 ms commit.
+Prefill inverts that ratio: one wave is ~28 ms of GPU streaming per layer, so
+the commit is 0.7%. `CWICK_Q4_PF_XGPU=1` now puts both waves of
+`moe_layer_batch` through `cwick_metal_batch_gemv`, one item per (token, slot),
+with the SiLU product on the caller between them — the same split the decode
+path uses.
+
+| | moe ms/token | prefill sum | prefill |
+|---|---|---|---|
+| pool path (default) | 11.51 | 24.2 | 41.6 tok/s |
+| `CWICK_Q4_PF_XGPU=1` | **5.03** | **17.8** | **56.3 tok/s** (+35%) |
+
+Decode is unchanged (15.15 vs 15.19, i.e. noise) because `n == 1` never enters
+this path.
+
+**It is not bit-identical, so it is off by default.** Same binary, same prompt:
+the default path and the GPU wave diverge at the fifth word of the answer
+("An Icon of Iron" vs "A Study in Iron"), and both are coherent. The batch
+kernel accumulates in its own order, so this is a few-ulp difference amplified
+by greedy decoding, not a wrong result — but the project's gate is byte identity,
+so the flag stays opt-in until that trade is accepted explicitly.
+
+**Rejected, with numbers.**
+
+- `CWICK_Q4_PF_XGROUP=1` (permute token/slot by expert, GEMV leaves):
+  moe 11.51 → 20.10, prefill 40.5 → 30.4. Grouping without a GEMM leaf trades
+  weight re-reads for a much worse parallel decomposition.
+- `CWICK_Q4_PF_XGEMM=1` alone is a no-op: the GEMM leaf lives inside the
+  grouped path, which is gated by `XGROUP`.
+- `XGROUP=1 XGEMM=1`: prefill 10.7 tok/s. `cwick_gemm_fp8` dequantises a
+  64-column tile then calls `cblas_sgemm` with `m` ≈ 10, and it lands at
+  1.1 GB/s — 25× worse than the GEMV path it was meant to beat. A grouped FP8
+  prefill needs a real tiled GEMM (weights dequantised once per tile, `m` filled
+  from the gather), not this.
+
+**What is left for 70 prefill / 20 decode.** Prefill is now 17.8 ms/token with
+the mixer owning 54% of it; getting to 70 needs the dense projections on tensor
+cores, i.e. a BF16 GEMM entry in the bridge that takes `n` rows (the batch API
+today takes one row per item, which would re-read 2.0 GiB per token). Decode
+needs the same entry for a different reason: at 40 commits per token the whole
+layer fits in one command buffer's worth of latency, and 5.17 GiB at 300 GB/s is
+17 ms. Both targets are now blocked on the same missing piece, and neither is reachable
+on the CPU: decode is capped at 22.4 tok/s by 124 GB/s of read bandwidth
+(44.6 ms/token), and prefill's dense half is capped near 0.7 TFLOPS of fp32,
+which is what the mixer is already at.
+
+## §170 (2026-12-07) The dense projections on the matrix units: prefill 41.9 → 59.1–60.7 tok/s
+
+**Why GEMM and not the MoE.** §169 left prefill at 17.8 ms/token with the mixer
+owning 9.6 of it, and named the reason: `cwick_gemm_bf16` runs the dense
+projections as "dequantise a 64-row tile, then `cblas_sgemm`", and this probe
+(`make bf16gemm`, `tools/bf16gemm.c`) shows that path already sits at 1.4–1.6
+TFLOPS on twelve cores:
+
+| shape (one layer, m = 335) | n | k | CPU ms | CPU GFLOP/s |
+|---|---|---|---|---|
+| lin_qkv (GDN) | 8192 | 2048 | 7.7 | 1465 |
+| lin_o (GDN) | 2048 | 4096 | 3.6 | 1562 |
+| attn_q (full) | 12288 | 2048 | 10.8 | 1531 |
+| attn_o (full) | 2048 | 4096 | 3.6 | 1562 |
+| shared_up (MoE) | 1024 | 2048 | 0.9 | 1562 |
+
+1.5 TFLOPS is this cluster's fp32 peak, so the CPU side is finished; the only
+way across is the 8×8 matrix units.
+
+**What was built.** A threadgroup-tiled GEMM in the existing shader source
+(`kernel_cwick_bf16_gemm_mma`): 64 tokens × 64 output columns per threadgroup,
+k stepped by 32, four simdgroups in a 2×2 arrangement each owning a 32×32
+quadrant, 16 accumulators of `simdgroup_matrix<float, 8, 8>`. BF16 weights and
+f32 activations are converted to half as they are staged into threadgroup
+memory — BF16→half is exact for these magnitudes, f32→half rounds activations
+and is the one real numerical change. The output tile is staged and copied out
+with bounds checks, so a ragged `m` is legal. `cwick_metal_gemm_bf16` needs
+`n % 64 == 0`, `m >= 16`, an 8-byte-aligned weight (a mapped tensor can start
+at 8-mod-16) and a 16-byte-aligned activation buffer; anything else returns 0
+and the caller runs `cblas`.
+
+| shape | CPU ms | GPU ms | GPU GFLOP/s | speedup | max abs diff |
+|---|---|---|---|---|---|
+| lin_qkv | 7.68 | 4.74 | 2373 | 1.6× | 4.0e-4 |
+| lin_o | 3.60 | 1.76 | 3193 | 2.1× | 5.6e-4 |
+| attn_q | 10.77 | 3.47 | 4861 | 3.1× | 4.0e-4 |
+| attn_o | 3.57 | 1.84 | 3051 | 1.9× | 5.6e-4 |
+| shared_up | 0.88 | 0.56 | 2518 | 1.6× | 4.0e-4 |
+
+**End to end (335-token prompt, greedy, 200 steps, same flags as §169).**
+
+| configuration | prefill | ms/token |
+|---|---|---|
+| default | 41.9 / 41.3 | 24 |
+| `CWICK_Q4_PF_XGPU=1` (§169) | 56.3 | 17.8 |
+| `XGPU=1 GPUGEMM=1` | **59.1 / 60.7** | **16.7** |
+
+`q4prof-prefill` for the last row: ple 0.43, hc_attn 1.42, mixer 8.57,
+combine 0.03, ffn_mix 1.25, moe 4.97, head 0.03 (sum 16.68). Decode is
+untouched (15.50/15.52 tok/s) because `m == 1` never enters this path.
+
+**Two mistakes worth recording.**
+
+- `simdgroup_load(dst, src, row_len, transpose)` is not the signature. The
+  fourth parameter is `element_offset` (`ulong2`), so passing `true` shifted
+  every load by one element. The kernel still ran, still produced fluent text,
+  and was *faster* — only the probe's max-abs column showed it (88–197 against
+  a signal of order 1). The transpose form is
+  `simdgroup_load(dst, src, row_len, ulong2(0, 0), true)`.
+- The first end-to-end run was **slower** (33.9 tok/s) with the GPU GEMM on.
+  The probe had only measured large shapes. In the real walk the same wrapper
+  also caught the HC inject (`n = 4`) and the GDN gate (`n = 32`), which run one
+  or two threadgroups and measured 1.7–14 ms per *call* — 40 layers × 4 calls of
+  pure loss. `q4_gemm_bf16` now requires `cols >= 512`; with that floor the
+  small projections stay on cblas and the gain appears.
+
+**Rejected.** A scalar-FMA GPU twin of the same GEMM (R output rows per
+simdgroup, MT tokens per pass, two row tiles) measured 1.6–2.2 TFLOPS — level
+with the CPU, so it cannot win; it was removed rather than kept as a fallback.
+Widening its k tile from 16 to 32 changed nothing (2.04× vs 2.15×), which is
+why the matrix path uses 32 without expecting a barrier win.
+
+**Still on the table.** Mixer is now 8.57 of 16.68 ms/token and it is no longer
+GEMM-bound: with the dense projections at 1.5 ms/token, the rest is the
+per-token conv, the GDN recurrence and the elementwise mixing — sequential work
+that the GPU GEMM cannot touch. 70 tok/s (14.3 ms) needs 2.4 ms out of that
+budget, and the next lever there is vectorising the recurrence, not more GEMM.
+
+## §171 (2026-12-07) The attention loops were the last serial stage: prefill 59.0 → 74.8, decode 15.1 → 16.9 tok/s
+
+**Prefill: split `mixer` before touching it.** §170 left prefill at 16.7 ms/token
+and blamed the mixer for 8.6 of it, but "the mixer" was a single label covering
+40 layers of two very different things. Splitting it (`q4prof-prefill-x`) was
+the whole insight:
+
+| stage | ms/token | notes |
+|---|---|---|
+| LA proj | 0.47 | the dense q/k/v/z/b/a GEMMs (§170) |
+| LA conv | 0.93 | depthwise conv, SiLU, per-token history shift |
+| LA rec | 2.99 | the GDN recurrence, 30 layers |
+| LA onorm | 0.26 | per-head RMS + output gate |
+| LA out | 0.18 | the o projection |
+| **FA proj** | **0.10** | q/k/v projections, 10 layers |
+| FA rope | 0.05 | q/k norms, RoPE, KV write |
+| **FA score** | **~3.2** | scores, softmax, weighted sum, output gate |
+| FA out | 0.05 | the o projection |
+
+The full-attention score loop was the second-largest item in the whole prefill
+and it is `O(pos)` per token: over a 335-token chunk it visits 56 280 keys per
+head, so ten layers of it at 8.6 GFLOP/s single-threaded is ~1.07 s of a 5.6 s
+prefill. It ran on the calling thread only because it was written that way —
+nothing about it is sequential across heads.
+
+**What changed.** `full_attn_batch` is now two phases. Phase one keeps the
+per-token work that genuinely is sequential (q/k normalisation, RoPE, the
+KV-cache write) but stops copying q out of the interleaved `[q|gate]` layout:
+q is normalised in place and the gate is read from the odd slots. Phase two is
+one pool dispatch for all `n × H` (token, head) pairs.
+
+The split is by work, not by index range. Token t costs `(pos+t+1) × H` key
+visits, so a contiguous slice hands the last worker twice the average on a cold
+chunk — the workers steal tokens from a shared counter instead, which stays
+proportional at any context length and sends the expensive tail to whoever is
+free. Each token owns its score vector (one per worker) and its own slice of
+`o`, so the arithmetic of a (token, head) pair is exactly what the serial loop
+did and the result cannot depend on the split.
+
+| prefill | ms/token | tok/s |
+|---|---|---|
+| before (mixer 8.67) | 16.94 | 59.0 |
+| after (mixer 5.37) | 13.35 | **74.8** |
+
+FA score 3.2 → 0.34 ms/token. `prefill` is now `ple 0.42 hc_attn 1.37 mixer 5.37
+combine 0.03 ffn_mix 1.26 moe 4.88 head 0.03`, and the largest single item is
+the GDN recurrence rather than anything to do with attention.
+
+**Decode: the gate was wrong, not the idea.** §168 put the per-head split behind
+`pos >= 512` because a dispatch then cost about what a head costs at 200 cached
+keys, and at 361 tokens it measured slower. That was true of the step that
+existed then. With the step streamed down, a dispatch is a much smaller fraction
+of a head's work, and re-measuring with the threshold made settable
+(`CWICK_Q4_ATTN_PARA_MIN`) says the split wins from the first token:
+
+| 335-token prompt | decode | FA score | total |
+|---|---|---|---|
+| `ATTN_PARA_MIN=512` (old default) | 13.19 tok/s | 8.63 | 76.0 ms |
+| `ATTN_PARA_MIN=0` (new default) | **16.39 tok/s** | **1.58** | **61.2 ms** |
+
+Both outputs are byte-identical to each other (`d5e30956…`), so this is a plain
+5.5× on one stage with no numerical trade. The threshold stays as an env
+override with a default of 0.
+
+**Where the two targets now stand.** Same prompt, greedy, 200 steps, default
+flags (i.e. the byte-identical path):
+
+| | §170 | now |
+|---|---|---|
+| prefill, 335 tokens | 41.9 / 41.3 | **48.7 / 47.2** |
+| decode, 335→535 tokens | 15.05–15.19 | **16.89 / 16.55** |
+| decode, 2.9K context | 14.04 | 14.70 |
+| prefill with `XGPU=1 GPUGEMM=1` | 59.1–60.7 | **74.8** |
+
+Prefill's 70 tok/s target is met, but only with the two opt-in flags that are
+not byte-identical to the pool path — the default path is 47–49. Decode is at
+16.6–16.9 and 20 is not reachable on the byte-identical path; see below.
+
+**The decode ceiling, measured rather than estimated.** `CWICK_GEMV_STATS=1`
+answers the one question that decides where the next millisecond can come from:
+of 713 140 routed-expert GEMV calls, 84.9 µs are inside the kernel and 1.9 µs
+are dispatch and join. The MoE is 97.8% arithmetic, so batching (which is what
+§169's `XGPU` did for prefill) buys nothing here, and the kernel is already at
+~2 instructions per weight with a running exponent-minimum replacing the
+zero/subnormal check.
+
+Per-stage bandwidth for the same step, from `q4prof` plus the byte counts:
+
+| stage | ms/token | GB/s | verdict |
+|---|---|---|---|
+| LA proj (30 layers) | 12.78 | 118 | at the 124 GB/s CPU peak |
+| LA out (30 layers) | 4.69 | 107 | ~peak |
+| FA proj (10 layers) | 4.90 | 141 | at peak (partly on the GPU) |
+| routed experts | 13.52 | 75 | instruction-bound, 2 instr/weight |
+| hc down/up (80 calls) | 9.91 | 68 | small calls, ramp-limited |
+| lm_head | 6.19 | 165 | Metal, on 1.02 GB |
+| attention (all layers) | 1.60 | — | parallel over heads now |
+
+That leaves a byte-identical floor of about 59 ms/token, which is 16.9 tok/s —
+where the step already is. The 50 ms that 20 tok/s needs cannot come from the
+CPU: 5.17 GiB at the machine's 124 GB/s is 44.6 ms before any instruction is
+issued, and two of the stages above are already instruction-bound at 75 GB/s.
+It has to come from moving bytes to the GPU's 300 GB/s, and every route there
+(experts split CPU/GPU, or fp16 activations with `vfmlalq_f16` to halve the
+dequant instruction count) changes the accumulation order. Those are opt-in
+flags, not defaults, until that trade is accepted explicitly.
+
+## §172 (2026-12-07) Prefill attention on the GPU: the 87K wall stops being quadratic in practice
+
+A 87,314-token agent prompt (353 KB body, 17 tool schemas) exposed the last
+serial stage. Throughput decayed monotonically — 48.6 tok/s at 1K processed,
+23.9 at 9.2K — and the reported `eta` grew instead of falling. Fitting one
+512-token chunk as `T(ctx) = B + a·ctx` over two separate processes gave
+`B = 9.75 s`, `a = 0.001285 s/ctx`; at 87K that puts 94% of the chunk inside
+the attention term and the whole prompt at 2.5–3.1 h.
+
+Root cause was the only thing a `ctx`-linear term could be:
+`q4_fa_heads_range()` is a scalar per-(token, head) loop that rescans the full
+key history, and only 10 of the 40 layers are full attention
+(`full_attention_interval: 4`), so the slope is already quartered. Reverse
+computing the throughput from `a`: 83.9 MFLOP of QK+AV work per `ctx` unit,
+divided by 0.001285 s → **65 GFLOPS**, against 440 GFLOPS for `cblas_sgemm` on
+the same machine.
+
+`kernel_cwick_q4_attn` replaces it: flash-attention with an online softmax, one
+threadgroup per (8-token tile, 2-head pair) = 128 threads × 32 dims of output
+accumulator each, K/V staged as 8-key tiles in threadgroup memory, one
+commit+wait per layer (10 per chunk, 0.19 ms each). Rows are padded to
+`HD + 1` so the eight lanes of a token do not land on one bank.
+
+Measurements, same binary, same 5,431-token prompt, `max_tokens` small enough
+that decode is noise:
+
+| configuration | tok/s @5.4K | B (s/512) | a (s/ctx) | 87K projection |
+|---|---|---|---|---|
+| CPU attention, CPU GEMM (§171 default) | 40–42 | 9.75 | 0.001285 | 3.1 h |
+| GPU attention, CPU GEMM | 44.05 | 10.73 | 0.00023 | 59 min |
+| GPU attention + `XGPU` + `GPUGEMM` | **72.84** | 6.77 | 0.000071 | **28 min** |
+
+The slope fell 18x; the fixed term is now the whole story at short context.
+At 87,374 tokens the projection is 12.9 s per 512-token chunk = 39.7 tok/s,
+against 26.1 s extrapolated for the old code.
+
+Correctness: greedy output is no longer bit-identical — the softmax accumulates
+per key tile in one pass instead of normalising after a full max scan, and the
+8-lane butterfly changes the dot-product order too. Coherence checks passed
+(a 29-token Chinese question answered correctly; the 5.4K filler prompt
+returned `OK.`), `make test` passes, and decode is untouched (16.81 tok/s on
+the short request) because decode has its own `full_attn()`. The switch is
+`CWICK_Q4_PF_ATTN_GPU`, default ON, `=0` restores the CPU loop; the policy is
+now logged once as `prefill attention path: metal|cpu` so a slow run can be
+attributed from the log.
+
+Rejected: padding the threadgroup row (`HD + 1`) did not move the number
+(44.89 → 44.05 is noise), so the residual is not an LDS bank conflict. What is
+left is instruction throughput: the kernel measures ~1.2 TFLOP/s equivalent,
+roughly a quarter of what `simdgroup_matrix` reaches on the projections in
+§170 — a tensor-core variant is the next step if 70 tok/s has to hold at 87K,
+where attention is still 6.2 s of the 12.9 s chunk. Also note the 70+ row
+needs the two GPU GEMM switches, which remain opt-in because they change the
+accumulation order.
+
+## §173 (2026-12-07) Matrix units in the prefill attention, and the real 87K ceiling
+
+§172 moved prefill attention to the GPU and cut the context slope 18x, but the
+kernel measured ~1.2 TFLOP/s equivalent — barely ahead of the scalar loop it
+replaced, and a quarter of what the same matrix units reach on the projections.
+An 87K-token prompt still spent 6.2 s of every 512-token chunk in attention.
+
+**The kernel was not the limit; the shader was spilling.** A new probe
+(`tools/q4attn`, `make q4attn`) calls the same bridge with the real shapes and
+reported 613 ms per layer at 87,496 keys, exactly the 6.2 s per chunk the server
+showed, so it could be used to iterate without a 20-minute end-to-end run.
+Scaling the dimension coverage down and timing it separated arithmetic from
+register pressure:
+
+| dimension fragments in flight | fragment registers | measured | linear fit |
+|---|---|---|---|
+| 8  (64 dims)  | 24 | 48.4 ms | — |
+| 16 (128 dims) | 48 | 78.7 ms | 78.7 ms |
+| 32 (256 dims) | 96 | **613 ms** | 139 ms |
+
+The 16-fragment build sits exactly on the fit and the 32-fragment build is 4.4x
+off it. Keeping 32 output accumulators (`of[32]`, 64 registers) plus 32 Q
+fragments (`qf[32]`, 32) spilled to thread memory, which is why every
+`simdgroup_multiply_accumulate` cost a memory round trip.
+
+`kernel_cwick_q4_attn_tc` now splits the **head dimension across two
+threadgroups** (`gid.z`): each keeps the full Q for the scores but only 16
+output accumulators, so 64 fragment registers stay resident. Both halves
+recompute `Q*K^T` and the softmax, which is 1.5x the products of an unsplit
+kernel — 50% more arithmetic to remove a 4.4x stall. It is a smaller kernel too:
+the V tile only stages the 128 dims that threadgroup owns.
+
+Two layout bugs were found and fixed on the way, both invisible to a
+single-token test:
+
+1. The Q fragment load was `qst + (sg*8 + i*8) * 32`, adding a *row* offset to
+   a *column* offset. Fragments 1..3 read other simdgroups' Q. With `n == 1`
+   rows 8..63 are clamped copies of token 0, so every row held identical data
+   and the wrong rows read the right values: cos 1.000000. At `n == 8` the same
+   build scored cos 0.933. The lesson is that a duplicate-row test case cannot
+   validate a row mapping.
+2. The V fragment load passed `elements_per_row = 128` while the threadgroup
+   array's rows are 256 wide, so the fragments read the wrong dims (NaN).
+
+Measurements, 512-token chunks, same probe and same binary:
+
+| keys | attention per layer | note |
+|---|---|---|
+| 5,431 | 15.6 ms | was 40 ms scalar (§172) |
+| 87,496 | **252 ms** | was 530 ms scalar |
+
+Numerics: cos 1.000000 against a double-precision reference, `max|d| 4.2e-5`,
+which is the half rounding of K/V on the way into threadgroup memory.
+
+End to end (`CWICK_Q4_PF_XGPU=1 CWICK_Q4_PF_GPUGEMM=1`), 512-token chunks:
+
+| context | before §173 | after |
+|---|---|---|
+| 5.4K prompt, peak | 72.8 | **76.4** (75.1 at 5.1K — the slope is gone) |
+| 61,666-token prompt | 11.1 s/chunk ≈ 46 tok/s | **8.9 s/chunk = 57.5 tok/s**, whole prompt 956 s at 64.5 tok/s average |
+| 87,496 projected | 12.9 s/chunk = 39.7 | **9.7 s/chunk = 52.6 tok/s**, 27.7 min for 87K tokens |
+
+**70 tok/s at 87K is not reachable, and the reason is no longer attention.**
+Fitting `T(ctx) = B + a*ctx` over the 61,666-token run gives `B = 6.68 s` per
+512-token chunk and `a = 3.5e-5 s/ctx`. `B` alone caps throughput at **76.6
+tok/s**: it is the MoE plus the dense projections, which do not care how long
+the context is. Hitting 70 at 87K would leave 0.63 s for attention, i.e. 4.9x
+faster than the 3.06 s it costs now — about 14 TFLOP/s, against the 4.4 this
+kernel achieves and the 5.1 that `tools/bf16gemm` measures as this machine's
+practical matrix-unit rate for these shapes. Even an unsplit kernel with 1.0x
+the products would land at 1.67 s and 61 tok/s.
+
+What is left, in order of size: the fixed term (`B`), which is the same MoE
+path §169-§171 attacked from the decode side; and the 1.5x product overhead of
+the split, removable only with a kernel that keeps 32 accumulators resident,
+which means a fragment layout of 16x16 or an output accumulator in shared
+memory. Neither changes the answer at 87K by itself.
+
+**§175 overturns the premise of the second item:** 32 accumulators were resident
+all along; the array was demoted to thread-local memory by a runtime-indexed
+loop, and with the loops unrolled explicitly the split goes away.
+
+**Correction (22:51).** `q4_pf_attn_gpu_on()` shipped with inverted
+polarity — `on = (v && *v && *v != '0') ? 0 : 1` — so the default (unset) was
+correctly ON but `CWICK_Q4_PF_ATTN_GPU=1`, the natural way to force the kernel,
+actually disabled it, while `=0` and `=1` behaved identically. It went unnoticed
+because every measurement above ran with the variable unset, which is also the
+default. Fixed to `? 0 : 1` on equality with `'0'`, matching `CWICK_Q4_ATTN_TC`.
+The seven other switches in the file use `!= '0' ? 1 : 0` (opt-in); the two
+attention switches are the only opt-out ones, which is how the inversion
+survived review.
+
+The policy line also moved from the lazy getter to engine init, because it was
+guarded by `n >= 32` rows and therefore never printed for a short prompt:
+
+```
+[init] q4 prefill path: xgpu=0 gpugemm=0 attn_gpu=1 attn_tc=1
+```
+
+## §174 (2026-12-07) The attention bridge was paying 54 ms per dispatch for a buffer it did not read
+
+With attention on the matrix units (§173), prefill still measured 73.8 tok/s at
+5.4K and the remaining cost had to be found item by item. A full-phase profile
+under the shipping configuration (`xgpu=1 gpugemm=1 attn_gpu=1 attn_tc=1`):
+
+```
+ple 0.443 hc_attn 1.237 mixer 6.329 combine 0.028 ffn_mix 1.183 moe 4.481 head 0.018 = 13.719 ms/token
+  LA proj 0.311 conv 0.917 rec 2.966 onorm 0.259 out 0.197
+  FA proj 0.087 rope 0.044 score 1.508 out 0.040
+```
+
+The mixer is now the largest label, and inside it the GDN recurrence (2.97) and
+the attention bridge (1.51). Arithmetic said the bridge was wrong: ten layers of
+512-token chunks at 5.4K keys should cost 15.6 ms per call by `tools/q4attn`,
+i.e. 0.30 ms/token, but the server reported 1.51 — a 5x gap. Instrumenting the
+bridge in place settled it:
+
+| stage | before |
+|---|---|
+| view lookup | 9.9 ms/call |
+| copy q / out | 0.25 |
+| encode | 0.009 |
+| commit | 0.005 |
+| **waitUntilCompleted** | **62.2** |
+| GPU kernel (cb.GPUStartTime..EndTime) | 8.3 |
+
+The kernel was 11% of the call. `waitUntilCompleted` was blocking 62 ms for 8
+ms of GPU work, and the 54 ms difference appeared between commit and GPU start.
+Two more measurements pinned the cause: `--context 8192`, which changes only the
+size of the wrapped KV buffer (33 MB instead of 537 MB), moved wait to 8.6 ms
+and the whole bridge to 9.3 ms; and `wait` did not drop when the kernel was
+made to read the same number of keys. So the cost is Metal adopting a 537 MB
+no-copy buffer, paid per dispatch — the populated prefix is ~11 MB at 5.4K, the
+other 526 MB is capacity the kernel never touches (`kmax = min(nkeys, pos+t+1)`).
+
+`kap_view_of()` replaces `view_of()` on this path: it adopts only the populated
+prefix, rounded up to a power of two so the wrap count stays logarithmic (nine
+doublings over a 262144-token session instead of one 537 MB adoption), prefaults
+exactly the pages it adopts, and caches per address so the smallest window that
+covers the request wins. Both K and V go through it; weights still use the old
+whole-tensor path, which is right for them.
+
+| | before | after |
+|---|---|---|
+| bridge wall per call (5.4K keys) | 72.5 ms | **9.3 ms** |
+| of which the kernel | 8.3 (11%) | 7.3 (79%) |
+| FA score, 5,408-token prompt | 1.475 ms/token | **0.189** |
+| prefill total, same prompt | 13.556 | **12.305** (81.3 tok/s) |
+| prefill total, 16,748-token prompt | — | **12.651**, 79.0 tok/s end to end |
+| bridge, 16,748-token prompt | — | 25.8 ms/call, 90% of it GPU |
+
+Numerics are untouched: the same rows are read, only the buffer length differs.
+`tools/q4attn` still reports cos 1.000000 / max|d| 4.2e-5 against the
+double-precision reference, `make test` passes, and the 16,748-token run answers
+`ok`.
+
+Extrapolating the surviving context slope (`FA 0.511 ms/token` at 16.7K, which
+is the kernel itself now) gives ~14.8 ms/token at 87K, i.e. **67.6 tok/s**
+against the 52.6 §173 projected — the 87K wall lost another 2.5 ms/token.
+
+What is left, in order: `moe 4.46`, `rec 2.96` (GDN recurrence, already NEON and
+two passes over a 128-float row by construction of the delta rule), then
+`hc_attn 1.21 + ffn_mix 1.18` (80 small GEMMs per token).
+
+## §175（2026-12-07）The 32 accumulators were never a register spill; one index loop was left rolled
+
+§173 split the prefill attention kernel across two threadgroups over the head dimension on the grounds that "32 output accumulators plus 32 Q fragments is 96 fragment registers, which the compiler spills from". That conclusion was wrong, and it cost 50% extra products per token. The split is gone.
+
+**Reproduce first.** The probe (`tools/q4attn`, 512 tokens, 87,496 keys) at three widths:
+
+| Output accumulators live | Attention per layer |
+|---|---|
+| 8 (4 threadgroups) | 459.9 ms |
+| 16 (2 threadgroups, the old default) | 254.8 |
+| 32 (1 threadgroup) | 635.7 |
+
+**Then rule out "total register count".** If 96 fragment registers really do not fit, 80 should. So a throwaway build cut the Q fragments from 32 to 16 (`Q4T_NF 32 → 16`, only half the Q dimensions, numerics deliberately incomplete) and kept 32 accumulators: **559.6 ms**. Eighty fragment registers, still 4.4x off the fit. The register total is not the line.
+
+**The actual cause is dynamic indexing of the fragment array.** A `simdgroup_matrix` only stays in registers while its index is a compile-time constant; one loop left rolled demotes the whole array to thread-local memory, and every `simdgroup_multiply_accumulate` after it becomes a memory round trip -- while the compiled register statistics look perfectly normal, so the register count can never show it. The accumulator array `of[]` was indexed by a runtime counter in three places: the zero fill, the rescale, and the drain's `of[ch*4 + i]`. At NV=16 the drain has 4 iterations and the compiler unrolled it on its own; at NV=32 it has 8 and it did not. That is where "16 lands on the fit line, 32 deviates 4.4x" came from.
+
+The fix is an explicit full unroll on those four loops (`#pragma clang loop unroll(full)`) plus a comment saying why it cannot be dropped. The V staging pass count now derives from NV (`Q4T_NVT`) and the Q load pass count from NF (`ch < Q4T_NF/4`); both used to be hard-coded 2 and `Q4T_HD/32`, which silently computes the wrong shape as soon as NV or NF changes.
+
+NV is also sweepable at runtime now: the host rewrites the `#define Q4T_NV` line from `CWICK_Q4ATTN_NV` (8 / 16 / 32) before compiling the shader, and the dispatch depth follows it as `32/NV`, so an A/B needs no rebuild.
+
+| | Before | After |
+|---|---|---|
+| 87,496 keys, attention per layer | 254.8 ms | **146.1 ms** (5.01 TFLOP/s) |
+| 5,431 keys, attention per layer | 17.3 | **11.0** |
+| FA score on a 5,408-token prompt | 0.282 ms/token | **0.149** |
+
+5.01 TFLOP/s sits on the matrix-unit ceiling `tools/bf16gemm` measures for these shapes, 5.1. The gain is larger than the 1.5x arithmetic because the two threadgroups also each staged their own K tile and ran their own softmax.
+
+Numerics are unchanged: cos 1.000000 against the double-precision reference, `max|d| 1.9e-5–4.0e-5` (the half rounding of K/V on the way into threadgroup memory), checked at n = 1 / 2 / 8 / 16 / 64, `make test` PASS. In a same-condition end-to-end A/B (5,408 tokens, `xgpu=1 gpugemm=1`) the FA term moving 0.282 → 0.149 is the clean reading; the pair's total (16.833 → 13.720) cannot all be credited to attention, because `moe` measured 7.86 and 5.45 in those two runs and the machine itself was drifting.
+
+A 10,808-token prompt on the new default runs the whole chain at **72.28 tok/s**, FA score 0.287 ms/token, bridge 14.08 ms/call with 80% of it the kernel. Projecting 87K at 146 ms per layer: 10 layers x 512 tokens drops from 2.55 s to 1.46 s, taking §173's 9.7 s/chunk to about 8.6 s, i.e. **52.6 → ~59.5 tok/s**. Seventy at 87K is still out of reach for the §173 reason: the fixed term `B` alone caps throughput at 76.6.
+
+The largest remaining prefill term is now `moe` (routed 4.76 ms/token inside the probe), which is the next target.
+
+## §176（2026-12-08）Routed experts by group on the matrix units: prefill 80.2 → 97.7 tok/s
+
+After §175 the largest prefill term was `moe`, and 89% of that was `routed` (4.15 ms/token). The mechanism is simple: the layer-major MoE walk flattens (token, slot, column), a 512-token chunk spreads 4096 slots over 256 experts so each expert is chosen by about sixteen tokens, and **every expert's FP8 matrix is therefore read sixteen times per chunk** — 12.3 GB per layer, measured at a sustained ~200 GB/s. The arithmetic intensity of that step is 2 FLOP/byte, so it is purely a weight-movement problem.
+
+Grouping by expert is not a new idea and it lost twice before (see the §158-era notes): permuting the same single-row leaves by expert (`CWICK_Q4_PF_XGROUP=1`, 28.45 vs 40.06 tok/s) is worse because the leaf writes `out[token*cols + column]` for a fixed column and neighbouring writes are `cols` floats apart; and swapping in `cwick_gemm_fp8` (CPU dequantise-tile + `cblas_sgemm`) lands at 1.1 GB/s and 10.7 tok/s because m is about ten. **What was missing was not the grouping but a blocked GEMM leaf** — each tile dequantised once, m filled by the gather, running on the matrix units.
+
+### The new kernel, `kernel_cwick_fp8blk_gemm`
+
+- Output tile 16 tokens x 64 channels; four simdgroups each own 16 channels (two fragments) over both 8-row halves; k steps by 32 (four 8-wide matrix steps). Threadgroup memory: At 1 KB + Bt 4 KB + Ct 4 KB = 9 KB.
+- The quantisation geometry decides how the scale is used: the checkpoint is 128x128 tiles and the kernel reads `scale_inv[(col0/128)*ncb + kk/128]`. A 64-column tile never straddles a 128 boundary and 32 divides 128, so **one scalar covers the whole tile for a whole k step** and is folded into the dequantised weight, `(half)(fp8 * s)`.
+- m can be ragged: rows past the edge repeat the last valid one and the store masks them out, so an expert chosen by 19 tokens costs two row tiles instead of wasting 19 rows.
+- It requires `k % 128 == 0 && cols % 64 == 0` (E=2048 and F=512 both satisfy it); anything else makes the bridge return 0 and the CPU path take over.
+
+On the host, `cwick_metal_batch_gemm_blk()` joins the existing batch (same command buffer, concurrent encoder, x staged in and out copied back at end), so both leaves can coexist in one batch. `q4_moe_expert_group()` gained a GPU branch: wave 1 puts gate+up for every active expert into one batch, the host does the SiLU product (the buffers are shared already), wave 2 puts down into a second batch. The switch is `CWICK_Q4_PF_XGEMM_GPU=1`, which also enables the grouping.
+
+### Measured (same-session A/B, 5,408 tokens, `CWICK_Q4_PF_GPUGEMM=1`)
+
+| | flat single-row batch (`XGPU=1`) | grouped GEMM (`XGEMM_GPU=1`) |
+|---|---|---|
+| `moe` ms/token | 4.623 | **2.391** |
+| of which routed | 4.151 | **1.864** |
+| prefill total ms/token | 12.456 | **10.226** |
+| end-to-end tok/s | 80.2 | **97.7** |
+
+Long context (`XGEMM_GPU=1`):
+
+| prompt tokens | prefill tok/s | total ms/token | routed | FA score |
+|---|---|---|---|---|
+| 5,408 | **97.7** | 10.226 | 1.864 | 0.102 |
+| 43,208 | **92.7** | 10.777 | 1.745 | 0.800 |
+| 86,408 | **88.1** | 11.346 | 1.644 | 1.547 |
+
+The 86,408 run took 981 s of prefill (16.6 minutes) where §173 gave 52.6 tok/s at the same length and §175 projected 59.5. **§173's "70 is unreachable at 87K" no longer holds**: its two legs — the fixed term `B` capping throughput at 76.6, and the 1.5x the attention split paid — were removed by §175 (attention 255 → 146 ms/layer) and by this section (routed 4.15 → 1.64). The slope is back too: 81K more context costs 1.12 ms/token, i.e. 1.38e-5 ms/token/ctx, of which attention is about 1.4 (1.547 − 0.102) and the rest is KV writes and other length-dependent terms.
+
+### Two traps worth remembering
+
+1. **Three measurements were CPU-only.** While inserting the kernel I dropped the opening line of the `/* Plain f32 linear ...` comment, the whole shader library failed to compile (`metal shader compile failed`, one line at the very top of the log), and `--backend metal` fell back to the CPU silently: attention showed `110 calls (110 fell back to cpu)`, `moe` doubled, prefill ran at 38.6 tok/s. **Before believing any GPU number, check `[init] Metal compute backend up` and that M is 0 in `q4prof-attn: N calls (M fell back to cpu)`.**
+2. **The grouped path's cost was landing in the `combine` bucket** and `routed` read 0.000, because the grouped path does its own weighted sum while the `qpf_moe_routed` mark only existed on the flat branch. Fixed. A 2x MoE win could have been invisible in the very profile it was found with.
+
+### What is left
+
+Of the new path's 1.86 ms/token, bytes and FLOPs only account for about 0.9: 1 GB of weights per layer (0.27 ms/token), 25.8 GFLOP per layer (0.4 ms/token at 5 TFLOP/s), and roughly 0.2 for the gather/scatter and the two write-backs. The gap should be two things: the host round trip (wave 1 writes gp/up back, the host runs SiLU, wave 2 copies g in again) and the half tile wasted by MT=16 whenever `cnt` lands in 17-32. Those are the next two cuts, rather than widening the kernel further.
+
+## §177 (2026-12-08) A batch staging buffer that grows mid-flight: half the experts wrote zeros
+
+§176's kernel was clean on its own (`tools/fp8blkmoe`, cos 1.000000 at m = 1/5/16/19/40) but the end-to-end MoE output did not match: cos 0.9341, max|d| 0.508 against a 0.849 peak, 2047 of 2048 elements past 1e-3 relative. The grouped plumbing is not the suspect — `CWICK_Q4_PF_XGROUP=1` is **bit-identical** to the flat walk (`max|d| 0.000e+00`) and `XGROUP+XGEMM` (CPU tile leaf) differs by 1.5e-7 — so the gather, the offsets and the weighted sum are all fine and the fault is inside the two dispatch waves.
+
+Dumping the three permuted buffers after the gather (`CWICK_Q4_DUMP_XP/GP/YP`, first layer of the first chunk) settled it:
+
+```
+$ ./tools/f32rows /tmp/xp_gpu_gp.bin 512 1
+  zero rows 0..1020 (1021)
+1800 rows of 512, 1021 all-zero (56.7%)
+```
+
+The **first 1021 rows are exactly 0.0** and everything after is normal. 1021 rows of 2048 B is 2 MB, which is precisely where the staging buffer's doubling outgrows the 1 MiB default.
+
+### Root cause
+
+`cwick_metal_batch_end_bridge()` copied results out of the *current* buffer:
+
+```c
+for (int i = 0; i < b->ncp; i++)
+    memcpy(b->cp[i].dst, (uint8_t *)b->bo.contents + b->cp[i].off, b->cp[i].bytes);
+```
+
+`batch_reserve()` replaces `bo` wholesale when a batch outgrows it (the replacement starts zeroed) while the offsets keep accumulating. Every entry registered *before* that growth therefore read its old offset out of the new buffer's never-written prefix — exact zeros. `cwick_bcopy` already records the buffer in force at registration (`b->b`); it was simply never read.
+
+Confirming experiment: raising the initial capacity from 1 MiB to 64 MB (so nothing grows) made the zero rows vanish and gave cos 0.999999984. Switching the copy-back to `b->cp[i].b` is the fix.
+
+**Why it went unnoticed**: the defect only fires for batches whose staging exceeds 1 MiB. Decode's single-token batch (8 experts x 3 GEMVs) is far below that, so it only appeared in prefill's 87–256 expert batches, and the symptom was not a crash but "the experts loaded first produced zeros". `cwick_bf16_batch_s` had the same shape (copy-back by offset only) and now records `ob` per item; the Inkling packed/pair and DS batches use the same pattern but carry at most 128 items of 16 KB, so 1 MiB covers them and they were left alone.
+
+Retired buffers need no extra retain: a command buffer defaults to `retainedReferences=YES`, so every resource bound to its encoders outlives the commit, and the copy-back runs after `waitUntilCompleted`.
+
+### Numerics
+
+| comparison | cos | max\|d\|/peak | rms(d)/rms(a) |
+|---|---|---|---|
+| kernel alone (512x2048, m=1..40) | 1.000000 | — | 8.5e-5 |
+| after wave 1 (`gp`) | 0.999999984 | 1.4e-4 | 1.8e-4 |
+| after wave 2 (`yp`) | 0.999999961 | 2.4e-4 | 2.8e-4 |
+| end-to-end MoE output | 0.999999996 | 7.8e-5 | 9.6e-5 |
+
+What is left is the single `(half)(fp8*s)` rounding in the dequantisation, the same order as the f32→half the activations already take. **Greedy output is therefore no longer byte-reproducible** — a deliberate trade, of the same kind as §175's attention kernel.
+
+### Same-session A/B, redone (5,281 tokens, `CWICK_Q4_PF_GPUGEMM=1`)
+
+| walk | routed | moe | end-to-end tok/s |
+|---|---|---|---|
+| flat, CPU | 10.699 | 12.740 | 50.8 |
+| flat + GPU GEMV batch (`XGPU=1`, §176's baseline) | 4.146 | 4.73 | 80.8 |
+| grouped + CPU column leaf (`XGROUP=1`) | 20.079 | 20.98 | 34.4 |
+| grouped + matrix-unit leaf (`XGEMM_GPU=1`) | **1.758** | **2.26** | **98.4** |
+
+§176's 4.151/80.2/97.7 reproduce as 4.146/80.8/98.4. The CPU column leaf was measured on its own this time and is **twice as slow as the flat walk**: `cwick_gemv_fp8_rows_sub` splits work by (expert, output column) and re-reads that expert's sixteen gathered input rows for every output column — 131 KiB of x against 2 KiB of weight. So grouping by expert is not the source of the win; the matrix-unit leaf is. §176 lumped the two together, which was imprecise.
+
+### Breakdown (`q4prof-moe-xg`)
+
+gather 0.049 + w1 1.072 + silu 0.210 + w2 0.326 + combine 0.069 = 1.726 of the 1.758 routed.
+
+**Wave 1 is 67% of it and is not bandwidth-bound**: `cols=512` yields only 8 threadgroups (8 x 128 = 1024 threads, about 20% occupancy), so one dispatch moving 1 MiB of weights sustains ~19 GB/s, whereas `tools/fp8blkmoe` measures 0.052–0.066 ms per dispatch for the same shape because its sixteen dispatches reuse one hot matrix. The host round trip that §176 listed first is therefore **not** the main cost (silu 0.21 + combine 0.07 + gather 0.05 = 0.33, 19%). The lever is occupancy: put the expert index in `grid.z` so one dispatch covers all 256 experts — 2,048 threadgroups fill the GPU and 768 dispatches per layer collapse to two.
+
+### One methodological trap
+
+An hour of measurements was wasted because zsh does not word-split an unquoted `$cfg`: `env $cfg ./cwick …` handed `env` a single argument `"A=1 B=2"`, so neither switch took effect and every run used the defaults. The "the machine oscillates between two states" conclusion that came out of it was false — the same configuration read 98.4 and 52.0 tok/s purely because of this. **Never build an environment prefix from a variable.** As a guard, `[init] q4 prefill path:` now ends with `routed: xgroup=%d xgemm_gpu=%d` so a slow run can be attributed from the log.
+
+The 43K/86K rows of §176's long-context table are timings and are unaffected by this defect (the work was identical), but those two runs also had half their experts zeroed, so they must be re-measured before being quoted.
+
+## §178 (2026-12-08) Post-generation failures now log the raw text tail
+
+The observability gap found while reading `/v1/metrics` is closed. All eight post-generation refusal branches in `run_generation()` (`malformed_model_output`, both Inkling and plain `undeclared_tool`, the overlong Inkling tool name, plain `malformed_tool_call`, and both `tool_choice` branches) now call `log_failed_generation_tail()` before bumping the counter:
+
+```
+cwick: … [req 7] failed generation tail: 16 tokens, 64 chars of text, last 64: Hellose out…
+```
+
+The tail is taken from the **whole detokenized text**, not from `answer`: when the thinking block is unterminated `answer` is empty and the tool call lives in `reasoning`, so slicing `answer` would drop exactly the bytes at issue. The cut is moved back to a UTF-8 boundary and newlines, carriage returns, tabs and control bytes are escaped as `\n` `\r` `\t` `\xNN` to keep one grep-able line. INFO, not TRACE: the logger has info/verbose/trace and no warn level, failures are rare, and `--trace` writes complete prompts to the serve log.
+
+Verified with a forced `tool_choice` naming a tool the model will not call (16 tokens / 64 chars, full tail) and a 200-token / 1615-char generation (`last 512` plus the ellipsis). The trade is that up to 512 bytes of generated text now reach the serve log for each failed request; treat logs accordingly if they are shared.
+
+## §179 (2026-12-08) Qwen4 tool-call failures: wrong prompt template plus two metric bugs
+
+Following §178. The original `malformed tool call` request was lost when the service restarted, but minimal requests reproduce the same class of failure and exposed two independent metric bugs.
+
+### 1. Qwen4 was served the Qwen3.5 prompt
+
+`model_uses_wemm_template()` sends both WeMM and Qwen4 to `wemm_chat_encode()`, whose `wemm_prompt_encode()` hard-codes the Qwen3.5 tool preamble. Qwen4's own encoder differs in four places:
+
+| location | Qwen4 expects | cwick used to send |
+|---|---|---|
+| tools block | `You may call one or more functions…` plus one compact single-parameter example, no `<IMPORTANT>` | Qwen3.5's two-parameter example and long `<IMPORTANT>` rules |
+| system order | system text first, tools after; empty system + tools when no system message | tools first, then a synthesized `You are a helpful assistant.` |
+| tool result | its own `<|im_start|>tool` turn | `<|im_start|>user` with `<tool_response>` |
+| generation prefix | `<|im_start|>assistant\n<think>` (or `<think></think>` with thinking off, no padding newline) | `<think>\n` / `<think>\n\n</think>\n\n` |
+
+Qwen4's tokenizer maps `<tool_call>` / `</tool_call>` to dedicated ids 248058 / 248059, so the exact preamble bytes matter.
+
+Fix: `wemm_prompt_opts` gains `q4` and `effort`; only `wemm_chat_encode()` sets them when `model_id_uses_q4()` holds. `wemm_prompt.c` grew `encode_q4()` with the checkpoint's template and the effort mapping (关→off, 低→low, 中/高→high, 超高/极致→xhigh). The WeMM path is untouched; `test_q4_prompt()` asserts both layouts stay distinct.
+
+**Measured**: same prompt, same server — `Say hello.` produced `Hellose out本人半ftypeiryzman densityanz/csv告知miny/fr良C` before and `Hello! How can I assist you today?` after, with the rendered prompt matching the checkpoint template section by section. `make test` PASS.
+
+### 2. `num_requests_running` leaked
+
+`cwick_metrics_request_admit()` increments `g_running`, but the twelve failure returns in `run_generation()` only called `cwick_metrics_request_error()`, which decrements `g_waiting`. Two failed requests left the gauge at 2 with nothing running. `cwick_metrics_request_error_admitted()` now also decrements `g_running`; pre-admit refusals keep the original function so they cannot underflow it.
+
+### 3. Streaming failures were also counted as successes
+
+`stream_report_error()` used to `cwick_error_clear(err)`, so the dispatcher saw `CWICK_OK` and called `request_finish(..., true)`: the same request entered both `request_failure_total` and `request_success_total`, and its generated tokens were missing from the success histogram. The error is now preserved and a thread-local `tl_inband_error` tells the dispatcher that the SSE stream already carried the error; it skips both the second HTTP error body and the success accounting.
+
+### Verification (same machine, after restart)
+
+| case | HTTP | success | failure | running |
+|---|---|---|---|---|
+| non-streaming, tool_choice naming a tool the model will not call | 500 | 0→0 | 0→1 | 0 |
+| streaming, same request | 200 + SSE error + `[DONE]` | 0→0 | 1→2 | 0 |
+
+No WARN/ERROR service lines, no crashes. `host_swap_used_bytes` 879 MiB matches `vm.swapusage` and is flat over the window — still a system-wide counter.
+
+### Open items
+
+- With simple tool names (`lookup`, `get_weather`) the model writes "I should use the tool" while thinking and still answers that it has no tools. The checkpoint's `generation_config.json` samples (`t=1.0 / top_p=0.95 / top_k=20`); changing that to greedy to look stable would be out of bounds. Tool calling remains probabilistic on the model side.
+- The original 60+ tool, 840-token failure cannot be replayed (its log was rotated). §178's tail log now writes the generated text on failure, so the next occurrence can be classified as truncation versus malformed markup.
+- trace still prints `gr->tools_block`, a stale old-dialect block that is **not** fed to the model. Do not mistake it for the rendered prompt.
+
+## §180 (2026-12-08) Periodic phase-labelled decode progress for Qwen4
+
+goal.md item 10 asks the log to separate prefill from thinking / content / tools decode and show progress. Qwen3.5, DeepSeek, MiniMax and WeMM have printed an INFO line every `CWICK_PROGRESS_MIN_MS` (5 s default) with a phase label for some time; Qwen4 only logged phase transitions and one final summary, so a long answer or a long tool argument looked like a hang.
+
+`src/q4_engine.c` now uses the same throttle. Each line carries the tag from `cx->tag` (the logger adds wall-clock time and `[req N]`), and the label comes from the phase the server publishes through `cwick_engine_set_decode_phase()`:
+
+```
+cwick: 12:07:36.445 [req 5] decode(thinking) 81/180 tokens (45.0%) — 62 ms/step, 16.184 tok/s, eta 6s
+cwick: 12:07:37.003 [req 5] decode phase: thinking -> content after 90 tokens (5.6s, 16.18 tok/s)
+cwick: 12:07:41.479 [req 5] decode(content) 166/180 tokens (92.2%) — 60 ms/step, 16.536 tok/s, eta 1s
+```
+
+The rate is generated tokens over wall time, not steps (same definition as Qwen3.5); a context-capped budget prints no ETA. The forced thinking-budget close also reports once so the last five seconds of a capped think are not blank. `make test` PASS; a 180-token `reasoning_effort=high` request after restart produced both phase lines.
+
+## §181 (2026-12-08) Qwen4 MoE on grid.z: dispatch count down, speed not up
+
+goal.md item 123 asks Qwen4 for 100 tok/s prefill / 30 tok/s decode. Re-checking the §159 baseline first: the dense Qwen3.5-9B checkpoint (heretic directory, whole-step Metal shader) does 74.9 / 20.93 tok/s; Qwen4 used to do 37.4 / 11.94. On a 5,281-token prompt / 96 new tokens / `--backend metal`:
+
+| path | prefill | decode | moe per token |
+|---|---:|---:|---:|
+| default (per-expert CPU column walk) | 47.79 tok/s | 13.11 tok/s | 11.958 ms |
+| `CWICK_Q4_PF_XGEMM_GPU=1` (per-expert GPU batch) | **86.91 tok/s** | 12.50 tok/s | 2.636 ms |
+| `CWICK_Q4_PF_XGEMM_Z=1` (this change) | 84.59 tok/s | 12.57 tok/s | 2.947 ms |
+
+**Qwen4 prefill now beats the dense reference (86.9 > 74.9) but is still short of 100; decode 12.5 vs 20.93 is still 1.7x away and 30 is unreachable.**
+
+#539 adds `kernel_cwick_fp8blk_gemm_z` in `src/metal_shader.c`, using the same arithmetic as the existing 16x64 tile kernel. Each (expert, row tile) is a 48-byte table entry carrying byte offsets into the weight/scale/x/out buffers, and `grid.z` walks the table. One layer's 256 experts take two dispatches (gate+up, then down) instead of 768. `src/metal_objc.m` gains `cwick_metal_batch_gemm_blk_x()` and `cwick_metal_adopt_range()`; `src/q4_model.c` derives one Metal window per layer group at load.
+
+Three traps worth recording:
+
+1. `gid` must be `uint3`. Using `uint2` and reading `gid.z` fails to compile the **whole shader**, and the backend silently falls back to CPU -- both A/B runs looked uniformly slow when neither was on GPU.
+2. The checkpoint interleaves gate and up per expert, while down can live in the next shard; a "contiguous range per layer and projection" window only works for layer 0. The window is now per group (gate+up / down) and covers all tensors of that group; table entries use offsets, so interleaving is free. A window spanning shards falls back to the per-expert path.
+3. When gate and up write one staging buffer, the up entry's `o_off` must include `M*F`, otherwise it overwrites gate and the answer degenerates into a hex string.
+
+**Measured rejection**: `CWICK_METAL_BATCH_TIME=1` reports 10.6 ms of GPU time for the first wave in both forms; collapsing 144 dispatches into one saves only microseconds of encoding while MoE went from 2.636 to 2.947 ms/token. The limit is dequant plus simdgroup multiply-accumulate, not launch count. `CWICK_Q4_PF_XGEMM_Z` therefore stays off by default (code kept for reproduction); `CWICK_Q4_PF_XGEMM_GPU=1` remains the fastest prefill path. Generated text is not a valid equivalence check -- repeated runs on the same path differ because of pool reduction order; the byte-identical first-layer xp/gp/yp dumps are.
+
+Logging: the §180 phase-tagged decode progress was verified for thinking/content. The serve log and `/v1/metrics` recheck still show 8/8 successes, running/waiting at zero and a zero swap delta for the window (the 870.62 MiB absolute value is system-level old pages). `make test` PASS.
+
+## §182 (2026-12-08) Four endpoints end to end: media prompts back on the batched walk, a vectorised vision softmax, and a parallel GDN recurrence
+
+goal.md item 123 asks for the full chain of `/v1/systemone`, `/v1/chat/completions`, `/v1/responses` and `/v1/messages` on Qwen4 with `input/sample_1024.png`, without breaking the text/image/video links. Three real bottlenecks were measured first, then removed.
+
+### 1. A prompt with an image fell all the way back to per-token: prefill 18.7 -> 120 tok/s
+
+The gate in `q4_model_forward` was `n > 1 && n_spans == 0 && q4_prefill_layer_wanted()`. **One image attachment (`n_spans > 0`) pushed the whole 1062-token chunk onto the token-major walk**, and on this machine the two walks measure 18.7 against 120 tok/s on the same prompt.
+
+A span only decides whether a token's first embedding row comes from the vision tower or from `embed_tokens`; the rest of the layer-major walk (HC mixing, conv, GDN, MoE, head) never reads a token id. `q4_model_forward_prefill_layer` now takes `spans/n_spans` and applies the same override while filling `R`. `CWICK_Q4_PF_LAYER_MEDIA=0` restores the old fallback.
+
+### 2. 79% of the vision tower was a scalar softmax: 20.7 -> 10.2 s
+
+`CWICK_WV_PROF=1` splits one 1024x1024 image (seq=4096, 27 layers) for the first time:
+
+| stage | before | after |
+|---|---:|---:|
+| patchify + patch embed | 17 ms | 20 ms |
+| position interpolation | 3 ms | 2 ms |
+| qkv | 630 ms | 632 ms |
+| rope | 228 ms | 230 ms |
+| **attention** | **16422 ms** | **5926 ms** |
+| mlp | 3310 ms | 3301 ms |
+| merger | 53 ms | 53 ms |
+| total | 20663 ms | 10163 ms |
+
+Attention is only 2.08 TFLOP (about 3.1 s at the 660 GFLOPS the mlp stage sustains). What cost 16.4 s was a per-row scalar softmax: 4096^2 x 16 heads x 27 layers = 7.2 G `expf` calls plus 7.2 G double accumulations. It is now `vDSP_maxv` / `vDSP_vsmsa` / `vvexpf` / `vDSP_sve` / `vDSP_vsmul`; the subtract-max stabiliser is unchanged and the only numeric difference is a float row sum instead of a double one. The tower drops to 10.2 s, from 63% to 53% of image TTFT.
+
+### 3. The batched walk still ran GDN and the conv on the calling thread: prefill 95 -> 129 tok/s
+
+With the service's own configuration (`CWICK_Q4_PF_XGEMM_GPU/XGPU/GPUGEMM=1`), a 5,281-token prefill profiles at 10.5 ms/token: `moe 2.53 + mixer 5.13`, and inside mixer **`rec 2.94 ms/token` and `conv 0.91 ms/token`**.
+
+`linear_attn` (the per-token path) has split both across the pool for a while -- one channel per item for the conv, one (value head, half) per item for the recurrence. `linear_attn_batch` (the layer-major path) ran 32 heads x 128 rows serially. The batched path now calls the same `q4_conv_range` / `q4_gdn_range`; the split only covers disjoint outputs, so the result is byte-identical: on one binary, `CWICK_Q4_LA_PARA=0` and `=1` return the same answer md5 (`6970f9f4...`) to the same greedy request.
+
+| stage (ms/token) | before | after |
+|---|---:|---:|
+| mixer | 5.127 | 2.390 |
+| &nbsp;&nbsp;of which rec | 2.941 | 0.562 |
+| &nbsp;&nbsp;of which conv | 0.909 | 0.534 |
+| moe | 2.527 | 2.488 |
+| hc_attn / ffn_mix | 1.189 / 1.182 | 1.188 / 1.168 |
+| total | 10.507 | 7.717 |
+
+Prefill **95.1 -> 129.4 tok/s** on 5,281 tokens with `--backend metal`.
+
+### 4. Four endpoints, measured (Qwen4-35B-A3B-FP8, M3 Max, service defaults)
+
+Short prompt (92 tokens, 96 new, stream, temperature 0, mean of two runs):
+
+| endpoint | TTFT | total | prefill | decode |
+|---|---:|---:|---:|---:|
+| chat | 1311 ms | 6110 ms | 69-75 tok/s | 17.1 tok/s |
+| responses | 1257 ms | 6062 ms | 73 tok/s | 17.1 tok/s |
+| messages | 1242 ms | 6048 ms | 73 tok/s | 17.0 tok/s |
+| systemone (525 tokens, 3 questions) | 5599 ms | 5599 ms | 93-94 tok/s | -- |
+
+Long prompt (5,303 tokens, 96 new):
+
+| endpoint | TTFT | total | prefill | decode |
+|---|---:|---:|---:|---:|
+| chat | 41.0 s | 48.5 s | 129.2 tok/s | 12.78 tok/s |
+| responses | 40.8 s | 48.2 s | 130.1 tok/s | 12.79 tok/s |
+| messages | 41.0 s | 48.4 s | 129.4 tok/s | 12.78 tok/s |
+| systemone (16,158 tokens = 3 x 5,303 + 249) | 124.6 s | 124.6 s | 129.7 tok/s | -- |
+
+Image (`input/sample_1024.png` -> 1062-token prompt, 64 new):
+
+| endpoint | TTFT before | TTFT after | prefill before | prefill after |
+|---|---:|---:|---:|---:|
+| chat | 77.7 s | **19.2 s** | 18.7 tok/s | **120.1 tok/s** |
+| responses | 80.2 s | **18.9 s** | 17.9 | **122.8** |
+| messages | 83.0 s | **19.0 s** | 17.2 | **121.9** |
+| systemone (1153 tokens) | 91.1 s | **20.8 s** | 16.6 | **120.4** |
+
+Image TTFT is now 10.2 s of vision tower, 8.8 s of prefill and the first-token overhead. Decode on those short contexts is 15.6-15.9 tok/s.
+
+### 5. Two things left alone, with numbers
+
+**systemone pays 3x for a long state.** `jev_decide` only shares the cross-question prefix for MiniMax, because moving the cursor cannot undo Qwen4's GDN/conv recurrence. The 16,158 tokens above are three full prefills (3 x 5,303). Collecting the 3x needs `q4_prefix_pack` snapshots wired into jev's per-question restore, gated on a measured `|dp| = 0`. That is the next round's work, not something left half-done here.
+
+**decode 30 tok/s is still out of reach.** One token must stream 5.17 GiB (§167: head 0.95, HC 0.63, qkv/o/z 2.6, routed 0.94, shared 0.25). The CPU's 124 GB/s makes 44.6 ms = 22.4 tok/s a hard floor, while 30 tok/s is 33 ms and needs 168 GB/s -- only the GPU's 285-329 GB/s gets there. Moving layers to the GPU one at a time is eaten by 0.19 ms per command buffer x 10 per layer x 40 layers = 76 ms (§168, measured and rejected). This round measures 12.78 tok/s at 5.3K context and 15.8-17.1 at short context. The only remaining path is a whole-step, single-command-buffer Metal port.
+
+### 6. Tooling
+
+`tools/apibench.sh` passed its body with `-d "$body"`, so a 1.2 MB base64 image hit `Argument list too long` and all four endpoints returned 0 bytes. The body now goes through `--data-binary @file`, and there is a new `--prompt-file` for long prompts. `make test` PASS; `input/sample_1024.png` describes correctly ("Golden hour radiance..."), and all four text endpoints answer 8/8 with HTTP 200.
+
+### 7. Image and video regression after this round
+
+- **Image understanding**: `input/sample_1024.png` through all four endpoints describes correctly ("Golden hour radiance..."), 1026 vision tokens, 10.2 s tower + 8.8 s prefill.
+- **Video generation**: a minimal `POST /v1/videos` (256x256, 1 step, Ref2VA) finished in 264.4 s: text_encode 62.8 / pack 1.7 ms / DiT 135.3 / video_vae 61.4 / audio_vae 3.3 / mux 0.3 s. The artifact is 256x256, 102 frames, h264+aac, and `ffmpeg -f null` decodes every frame without error; frame 8 is a red blob on a pale background -- that is what one denoise step looks like, and it matches "a red apple on a wooden table". Not black, not noise.
+- **Reference artifact**: `output/app3-sample1024-30step-final.mp4` (1024x1024, 24 fps, 102 frames, 4.25 s) also decodes clean without errors.
+- Note: a video job switches the resident model to MiniMax-H3, and text endpoints answer `503 no_model` meanwhile -- pre-existing single-model behaviour; restart the service afterwards.
+
+## §183 (2026-12-08) systemone stops paying for the state three times: a Qwen4 snapshot layout bug, and the reuse that found it
+
+§182 closed with one leftover: a decision request carrying three questions pays for the shared state three times, because `jev_decide` only shared the cross-question prefix for MiniMax. Moving the cursor cannot undo Qwen4's GDN recurrence and short-conv history, so the state has to be *snapshotted* at the prefix boundary and put back, and that is exactly what `capture_prefix`/`apply_prefix` (kind 4) already do for the serving prefix cache. Wiring it in was the round's work; it turned up a real layout bug on the way.
+
+### 1. Where the 3x was
+
+`tools/systemone-bench.sh` (new) sends one state of 60 paragraphs with 3 questions to a running server. Before:
+
+```
+repeat=60 nq=3  wall 87.9 s  input 11379  prefilled 11379  reused 0   (129.4 tok/s)
+```
+
+Three full prefills, `reused_tokens 0`. The state is 3,659 of the 3,793 tokens in each prompt, so the ceiling was always ~3x.
+
+### 2. What jev does now
+
+The prefix is prefilled once on its own, `cwick_engine_capture_prefix(eng, prefix, ...)` takes the state at the boundary, and each question restores it and prefills only its own suffix. `prefilled` counts the prefix once, `reused` counts the per-question slice. A backend that cannot snapshot falls back to the old path with a log line rather than an error, and `CWICK_JEV_NO_SNAP=1` / `CWICK_JEV_NO_PREFIX_REUSE=1` force the old behaviour.
+
+```
+repeat=60 nq=3  wall 32.5 s  input 11379  prefilled 4061  reused 10977  (350 tok/s effective)
+```
+
+2.70x wall, 2.80x fewer prefilled tokens, identical answers (`q1 -> replace, confidence 0.620936` in both).
+
+### 3. The bug: `q4_prefix_pack` wrote a different order than `q4_prefix_apply` read
+
+The first attempt looked right and answered nonsense: `q1 -> refund, confidence 0.8918` against the old `replace, 0.6209`. The diagnostic that found it is `CWICK_JEV_SNAP_VERIFY=1`, which takes the answer from the resumed state and then re-prefills the same prompt from zero and compares the option-letter logits:
+
+```
+snapshot verify q1/3: resumed argmax A, uninterrupted argmax B, max |dlogit| over 8 letters 9.114503 — DIVERGED
+snapshot verify q2/3: resumed argmax A, uninterrupted argmax B, max |dlogit| over 8 letters 7.716295 — DIVERGED
+snapshot verify q3/3: resumed argmax A, uninterrupted argmax B, max |dlogit| over 8 letters 11.462944 — DIVERGED
+```
+
+Nine to eleven logits is not float drift, it is a wrong state. The packer walked layers once in layer order and wrote each layer's own buffers (`ssm`+`conv` for a linear layer, `K`+`V` for a full one), which interleaves the two regions. The applier -- and `q4_prefix_bytes`, whose `bytes(0)` is `sum(linear) + ple` -- work in the grouped layout the file format is defined by: **every** recurrent layer, **then** every full-attention layer, **then** the PLE ring. Qwen4 puts a full-attention layer every fourth position, so from the first full layer onwards the applier was copying KV rows out of `ssm_state` and recurrence out of `kvcache`. `q4_prefix_pack` now makes two passes, grouped by kind, and the reader is untouched.
+
+After the fix, on the same three questions:
+
+```
+snapshot verify q1/3: resumed argmax B, uninterrupted argmax B, max |dlogit| over 8 letters 0.000000
+snapshot verify q2/3: resumed argmax B, uninterrupted argmax B, max |dlogit| over 8 letters 0.000000
+snapshot verify q3/3: resumed argmax B, uninterrupted argmax B, max |dlogit| over 8 letters 0.000000
+```
+
+Bit-identical, not merely close: the suffix runs from a different chunk boundary and still lands on the same logits, which is what "the state was restored, nothing was approximated" means.
+
+`PFX_VERSION` goes 1 -> 2. Any kind-4 snapshot on disk was written by the interleaved packer and would restore a state that is silently wrong; the version bump makes those entries miss instead of loading them. Several backends share one cache directory and only kind 4 changed.
+
+### 4. Where it does not apply
+
+With an image, audio or video attachment the prefix is still forced to 0 and every question prefills its own prompt: the vision tower's placeholder expansion and the media spans make a cross-question token prefix an accident of the template rather than shared state. The same three-backend rule as before applies to everyone else -- DeepSeek and GLM keep N full prefills because their apply is not exact (§182 measured GLM at `|dp| = 0.11` after a snapshot restore).
+
+### 5. Regression on the four endpoints
+
+`tools/apibench.sh`, same server, `--backend metal`:
+
+| endpoint | text TTFT | text total (64 tok) | image TTFT | systemone text | systemone image |
+|---|---:|---:|---:|---:|---:|
+| chat | 1.08 s | 4.79 s | 18.90 s | -- | -- |
+| responses | 1.24 s | 4.88 s | 18.82 s | -- | -- |
+| messages | 1.25 s | 4.87 s | 18.85 s | -- | -- |
+| systemone | -- | -- | -- | 3.37 s | 20.5 s |
+
+All 200, image answers still correct ("...A woman..." on `input/sample_1024.png`), and systemone's short-prompt cost drops from 5.6 s (§182) to 3.4 s because a single-question request now splits at `len-1` instead of walking the whole prompt in one call.
+
+### 6. Gates
+
+| variable | effect |
+| --- | --- |
+| `CWICK_JEV_NO_SNAP=1` | prefix prefilled per question (the pre-§183 path for Qwen4/WeMM) |
+| `CWICK_JEV_NO_PREFIX_REUSE=1` | no reuse at all, every backend |
+| `CWICK_JEV_SNAP_VERIFY=1` | per question: resumed answer, uninterrupted answer, max letter `|dlogit|` |
+| `CWICK_JEV_SNAP_NOOP=1` | split the prefill but skip the pack/apply pair (separates "cannot continue" from "cannot transport") |
+
+`tools/systemone-bench.sh [repeat] [nq] [port] [label]` is the harness for all of the numbers above; it prints wall time plus the endpoint's own `prefilled_tokens` / `reused_tokens`.
+
+## §184 (2026-12-08) Qwen4 joins the serving prefix cache: turn 2 of a long prompt from 32.0 s to 1.4 s
+
+`pfx_eligible` in `server.c` excluded anything using the WeMM chat template, which is Qwen4 as well as the actual WeMM backend, so every Qwen4 turn re-prefilled its whole prompt. The machinery for it already existed and was deliberate: `cwick_engine_set_prefix_capture_at(eng, nids - 1)` splits a prefill chunk exactly at that position (the GDN recurrence only exists *at* a token, so a snapshot one position late describes the wrong state), the pack/apply pair carries kind 4, and a later request that starts with the same tokens therefore matches at `nids - 1` and always has exactly one token left to feed the head.
+
+What was missing was the correctness evidence, and §183 supplied it: with the `q4_prefix_pack` layout fixed, the restored state reproduces the uninterrupted readout bit for bit (max `|dlogit| = 0.000000` over the decision readout).
+
+Two identical 3,573-token prompts through `/v1/chat/completions`, `temperature 0`, `max_tokens 16`, second request 6 s after the first:
+
+| run | wall | cached_tokens | content |
+|---|---:|---:|---|
+| first | 32.03 s | 0 | "The passage is drawing a distinction between two kinds of systems: those where performance is" |
+| second | **1.44 s** | **3572** | identical |
+
+22x on the second turn and byte-identical output, which is the end-to-end proof the snapshot replays rather than approximates. The server log shows the two halves of the mechanism: `q4 prefix capture-at 3572 fired (pos 3072)` — the chunk was cut at 3572 for the snapshot — and `prefix cache hit: 3572 of 3573 prompt tokens replayed, 1 left to prefill`.
+
+The cost is disk, not memory: one 3,572-token snapshot is 203 MB in `pfxcache` (KV of the full-attention layers plus every recurrent layer's state, all f32 because goal.md forbids narrowing). With `--prefix-cache-gib 80` that is ~400 conversations of this size. It stays opt-in -- `CWICK_PFX_Q4=1`, now set in `start.sh` -- because the write-per-turn trade is a residency decision rather than a correctness one. `tools/pfxbench.sh [repeat] [port] [max_tokens] [model]` reproduces the table.
+
+## §185 (2026-12-09) Metal no-copy wraps must be cached by address
+
+`q35m_resolve` used to call `newBufferWithBytesNoCopy` on **every** bind. Two binds of the same bytes therefore produced two `MTLBuffer` objects, and Metal orders accesses per object, not per address: a write through A is not visible to a read through B inside one command buffer. A buffer-scope barrier, an `MTLFence` wait, and ending/reopening the encoder on the same command buffer all left the stale value bit-for-bit identical; only a commit+wait cleared it. That is why two Qwen4 layers in one command buffer read the residual bank as it was one layer earlier (8% of the residual at layer 3, ~16 units at layer 39), while still producing fluent text and the same first token.
+
+Fix: cache wraps keyed by `(page-aligned base, rounded length)` in `q35_gpu.m`; small read-only tensors are copied by value (§184-era `q35m_bind_copy`, 64 KiB threshold) and state buffers stay no-copy. After the fix, all 80 state snapshots at the first decode step (conv/SSM of 30 linear layers, K/V of 10 full-attention layers) are byte-identical between CPU and a 40-layer/single-command-buffer GPU step, and 120 greedy tokens stay coherent. The wrap count is now reported at step-up (`1089 Metal buffers (772 wraps)`); before caching the same load created more objects for the same pages.
+
+Measured decode after the cache: 21.09 tok/s at `CWICK_Q4_GPU_SPLIT=10`, 17.60 tok/s at `SPLIT=1` (one commit per layer). The default is still `SPLIT=1` because it is the grouping with the longest correctness history; the cache, not a smaller split, is what removed the stale read.
+
+`--greedy` was added to `cwick run` because the checkpoint's `generation_config.json` enables sampling (`do_sample=true`, temperature 1.0, top_p 0.95, top_k 20): without it, two runs draw different tokens and per-token comparison is meaningless. Diagnostic note: `CWICK_Q4_GPU_MIXTRACE` flushes at every checkpoint and **masks** the divergence — with it set, five tokens match CPU exactly; measurements of the bug must not use it.
+
+## §186 (2026-12-09) Serve log and metrics audit: cached images aborted the stream
+
+Audit of `logs/cwick-serve.log` (9,998 lines at the time) and `GET /v1/metrics`:
+
+- No real `[error]`/`[warn]` records. The 221 `ERROR` and 170 `WARN` string hits were tool-schema JSON echoed by `--trace`; the trace block also inflates the log by ~400 lines per request. Filtering on `^cwick: .*\[(error|warn)` gives zero.
+- One genuine failure: `req 17 /v1/responses -> 200 in 20610.7ms stream aborted: media placeholder count does not match attachments`, after two 1024² images had already taken 20.3 s to embed and 44,066 of 45,121 prompt tokens came from the prefix cache. `vllm:request_failure_total` was 1; `cwick:requests_aborted_total` stayed 0, which is correct — that counter means client disconnect/Ctrl+C, not an in-band generation error.
+- `host_swap_used_bytes` was 857 MiB and `host_compressions_total` 354,159,968, but two samples ~7 minutes apart had **zero** delta on swap used, swapouts and compressions, while `host_wired_bytes` grew 43 MB to ~60.3 GiB. These are boot-lifetime absolute counters; no new swap activity was attributable to the resident model.
+- `cwick:decode_step_seconds_count` and `vllm:iteration_tokens_total_count` were both 0 although `vllm:generation_tokens_total` was 2,988: Qwen4's own decode loop had no observation points, so the console's per-step curves were permanently empty.
+
+Root cause of the abort: the server calls the engine with `ids + pfx_reused`, i.e. only the un-replayed tail, but `wemm_media_locate_spans` was asked to find **all** attachments in that tail. When the images sit inside the replayed prefix, the count can never match. Both engine entry points now take the full prompt plus `prefix_skipped`; spans are located in the full prompt, wholly replayed spans are dropped (their embeddings are already in the snapshot) and straddling spans contribute only their tail rows. The same contract fix is applied to `/v1/systemone`'s media prefill.
+
+Regression: two identical `/v1/responses` requests carrying `input/sample_1024.png` twice and a ~2.3k-token shared prefix. First 39.99 s; second **21.83 s** with `prefix cache hit: 2344 of 2345 prompt tokens replayed, 1 left to prefill`, HTTP 200, no abort, and the same output text ("Two identical full-body studio portraits show a..."). After the change, metrics read `cwick:decode_step_seconds_count 14`, `vllm:iteration_tokens_total_count 14`, `vllm:request_failure_total 0`, `vllm:request_success_total 2`.
+
+While running the regression, `make test` was also found broken: `TEST_SRCS` omitted `q4_gpu.c`, `q4_gpu_shader.c`, and `q4_gpu.m`, so every test link failed with undefined `q4_gpu_open`/`q4_gpu_step`/`q4_gpu_step_available`. Adding those three sources to the test target restores `RESULT: PASS`.
+
+The audit also justified a log-noise fix in `trace_request`: it used to emit each tool definition as a four-line block (391 lines for one 23-tool request), and those schemas contain the words "error" and "warn", which is what produced the bogus keyword counts above. It now emits one `tools declared: N (tool_choice=...) names=[...]` line; `CWICK_TRACE_TOOL_SCHEMAS=1` restores the full schemas. Prompts, outputs and tool *calls* remain in `--trace` as before. Verified after restart: a 2-tool request produced one declared line and zero `tool #` lines.
+
+## §187 (2026-12-09) Qwen4's token counters froze mid-stream; align its loop with the generic cadence
+
+Audit of the 16:34 serve instance (pid 49274), `logs/cwick-serve.log` (4,044 lines) and `GET /v1/metrics`:
+
+- Zero real `[error]`/`[warn]`/`[fail]` records. `req 1`–`req 6` (all `/v1/responses`, thinking=高, 46–48k-token prompts) finished 200 / `finish=stop|tool_calls`; `req 7`–`req 14` are auth/login and metrics scrapes. No crash report newer than 12-08.
+- `req 12` is a long WorkBuddy task: 51,527-token prompt with **no** prefix hit (new conversation), so a 6.5-min full prefill at 128 tok/s, then thinking decode at a steady ~4.05 tok/s. The repeated `decode(thinking) N tokens (context cap)` label is cosmetic: WorkBuddy sends `max_tokens=1000000`, clamped to 210,617 context positions, and `total_new=0` suppresses ETA. It is not context exhaustion (`num_requests_running 1`, no `[error]`).
+- Memory is clean: over a 20 s window with req12 decoding, `host_swap_used_bytes` held at 873,725,952, `host_compressions_total` at 358,497,560 and `host_swapouts_total` at 1,285,827 — all zero delta. `host_wired_bytes` ~60.6 GiB. no-swap holds.
+
+The one genuine anomaly is a metric discrepancy. Two samples 20 s apart during req12's active decode both read `vllm:generation_tokens_total 1185` and `cwick:decode_steps_total 1185` — identical to the sum of the seven *completed* requests' completions (20+148+44+638+48+266+21). Yet `cwick:decode_step_seconds_count` and `vllm:iteration_tokens_total_count` were 5,070 and climbing. Root cause: §186 added per-step histogram observations to Qwen4's private loop, but the two **counters** were only flushed after the loop (`steps_accounted`/`gen_accounted` were declared and never advanced), so a scrape mid-stream froze until the turn ended. The generic loop in `engine.c` has the correct pattern — add both counters every 16 steps with `steps_accounted/gen_accounted` bookkeeping, and flush the remainder after the loop — accompanied by an explicit comment that "a scrape mid-stream must already show what this request has produced."
+
+Fix: apply the same every-16-steps cadence in `src/q4_engine.c`'s decode loop, keeping the exact post-loop remainder flush so totals stay exact. Counter-only change; no effect on sampling, tokens, or decode timing. Compile-verified with `clang -fsyntax-only` and a full temp-path link (`/tmp/cwick-verify`, 3.4 MB, only pre-existing warnings). The running server was **not** restarted at audit time because req12 was an active WorkBuddy task; the fix takes effect on the next restart. Runtime A/B (scrape mid-turn before vs. after) was therefore still pending at that point — the pre-fix numbers above are the baseline. The restart that landed §188 put this fix into the running binary; its dedicated mid-stream A/B is still outstanding because a live WorkBuddy client kept occupancy of the single generation slot, but the code path is identical to `engine.c`'s, which is already verified there.
+
+## §188 (2026-12-09) `/v1/messages` refused the current Anthropic `output_config` field
+
+Audit of `logs/cwick-serve.log` (155 lines at the time) and `GET /v1/metrics`: two `/v1/messages` requests carrying a ~99 KB body were refused in ~3 ms with `400 refused: unsupported field \`output_config\``. Both came from a current Anthropic-compatible client (WorkBuddy); a third request in the same window succeeded, so this was field validation, not auth or load. The rest of the log was clean: no `[error]`/`[warn]`, no crash report newer than 12-08.
+
+Root cause: `anthropic_parse` has a fail-closed top-level whitelist, and `output_config` was not in it. The field is standard on the current Messages API: `{"effort": "low"|"medium"|"high"|"xhigh"|"max", "format": {...}}`. Its `effort` is the reasoning-depth control that supersedes `thinking.budget_tokens` on models where thinking is always adaptive — so rejecting it is not cosmetic, it strips the client's thinking-depth setting.
+
+Fix in `src/server.c`:
+- add `output_config` to the whitelist;
+- validate it is an object with only `effort` (string) and `format`;
+- resolve `effort` through the existing `cwick_thinking_effort_resolve`, which already knows every spelling including `xhigh`→超高 and `max`→极致;
+- let `output_config.effort` override the level implied by `thinking` alone (current contract: thinking is adaptive, depth lives in `output_config`);
+- refuse `format` (structured outputs are not implemented) and unknown sub-fields by name, never silently ignore them.
+
+Compile-verified (`clang -fsyntax-only` + full temp-path link), then rebuilt into the live binary and restarted with identical flags.
+
+Regression: the real 108 KB WorkBuddy request that had been 400'd now returns **200** (`req 2 ... 200 in 508367.4ms prompt=24176`); its log shows `stream=true thinking=高 (effort=High)`, so the field is accepted and the level reaches the engine. Negative cases still refuse as designed: `format` → "`output_config.format` (structured outputs) is not supported", `effort:"turbo"` → "must be one of low/medium/high/xhigh/max (or none/off)", numeric effort → "must be a string". `output_config.effort:"low"` synthesized `thinking=低` in the server log, confirming the ladder mapping.
+
+Two operational notes from the same audit: (1) the single generation slot means a long prefill (here 24,176 tokens, 508 s at ~48 tok/s) blocks other requests until they are dropped as `499 client disconnected while queued`; keep test traffic out while a client is streaming. (2) that req 2 returned `completion=1 content=0` with `cwick:empty_answers_total 1` — an empty answer after a cold prefill, matching the §68 state-machine symptom; it is a separate quality issue and was not conflated with the field fix.
+
+## §189 (2026-12-09) The whole-step Metal decode was never switched on — and crashed when it was
+
+The port from §221/§222 was complete and verified, and it was not running. `q4_gpu_step_available()` read `CWICK_Q4_GPU_STEP` with a default of **0**, and `start.sh` — which the file header claimed set it — did not. Every deployed server therefore decoded on the 12-thread CPU pool. Measured on the same 80-token `/v1/chat/completions` turn: `decode_step_seconds` mean **164 ms/step** across 11,556 steps (6.1 tok/s), and a live tool-writing turn at **4.75 tok/s / 210 ms/step, ETA 28 min**.
+
+Turning it on crashed the process on the first decode step, reproducibly (`exit=139`), with no crash report written:
+
+```
+EXC_BAD_ACCESS in objc_release
+  frame #1 q35m_resolve + 472
+  frame #2 q4g_bind + 40
+  frame #3 q4g_bind_layer + 1736
+  frame #4 q4_gpu_open + 1460
+```
+
+The crash vanished if anything perturbed the heap (adding a `fprintf` per bind made it pass, and so did `-O1`); `-fno-strict-aliasing`, `MallocScribble`, disabling the residency set and raising the copy threshold all left it crashing. That signature — correct at `-O1`, corrupt at `-O2`, address holding ASCII text — is the wrap cache asking ARC to manage object references **inside a `realloc`'d array**:
+
+```c
+typedef struct { uintptr_t base; size_t len; id<MTLBuffer> b; } q35m_wrap;
+```
+
+`g_wrap[i].b = b` makes ARC emit `objc_storeStrong` into that block, and the block is grown with `realloc`, so every element's ownership moves as a byte copy. Fix: the cache stores a **borrowed `void *`** and ownership stays in `g_keep` (the `NSMutableArray` that already holds every buffer for the life of the process). No ARC-managed field lives in reallocated memory any more; `q35m_resolve` bridges at the boundary.
+
+After the fix, `-O2` runs 3/3 clean. Same turn as the baseline: **17.47 tok/s live** (79 tokens / 4.52 s, request 5.57 s against ~18 s), `decode_step_seconds` 57.1 ms/step, `request_failure_total 0`, `empty_answers_total 0`, swap used unchanged at 375,980,032. Standalone `cwick run` (64 greedy tokens) is **20.86 tok/s** = 47.9 ms/step, which matches §185's 21.09 at the same split.
+
+Where the remaining time goes, measured by scaling the layer count and by skipping MoE (`CWICK_Q4_GPU_LAYERS`, `CWICK_Q4_GPU_NOMOE`):
+
+| layers | ms/step | tok/s |
+|--------|---------|-------|
+| 10 | 28.3 | 35.4 |
+| 20 | 37.4 | 26.8 |
+| 40 | 53.8 | 18.6 |
+| 40, no MoE | 38.3 | 26.1 |
+
+So a step is **~20 ms of fixed cost plus 0.85 ms/layer**, and of the 34 ms of layer work the routed experts are 15.5 ms and attention plus dense projections 18.5 ms. The split curve saturates early — 16.58 tok/s at `SPLIT=1`, 19.24 at 5, 19.38 at 10, 20.10 at 20, 19.95 at 40 — so commit+wait is only ~1.7 ms of the step and the dispatch count per layer is the thing left to attack. **30 tok/s (33 ms/step) was not reached**; the fixed 20 ms alone is 60% of that budget, and it is where the next change has to start.
+
+The default is now on, with `CWICK_Q4_GPU_STEP=0` as the way back to the CPU path for a side-by-side. `make test` still passes.
+
+## §190 (2026-12-09) `pelican-bike.html` stops mid-CSS: the model ends the tool call, cwick does not cut it
+
+`/Users/wjx/Desktop/project/wjx/wjx-game/pelican-bike.html` is 1,474 bytes and ends inside a declaration (`background: #fff`), with no `</style>` and no `</html>`. The request that wrote it returned **HTTP 200, `finish=tool_calls`**, `calls=Write`, `completion=638`, `think=43`, `tools=571`. The truncation is inside the tool argument, and the argument is a **syntactically complete JSON object** — cwick's extractor parsed it, `tool_std_settle` never logged `did not match`, and the bytes on disk are identical to the bytes in the trace. Nothing in cwick cut it: 638 tokens is nowhere near the 65,536 budget, `requests_aborted_total` stayed 0, and no `[error]`/`[warn]` was written.
+
+The same shape recurs in the 19:23 session, which is what makes it a pattern rather than a one-off: a `Write` for `pelican-biking.html` returned `finish=tool_calls` with a 1,222-byte argument ending at `background: #fff;\n    border-radius` (471 tool tokens), and a later attempt produced **malformed** markup rather than short markup — `rx="-4"`, `x 1=`, `<line y2="150">` with no `x1`. Both are the model degrading inside a long structured string, not the engine dropping a tail.
+
+The sampling on that turn was the checkpoint's own: `t=1.00 top_p=0.95 top_k=20` from `generation_config.json`. At temperature 1.0 with top-k 20 over several thousand characters of HTML, the draw eventually lands on a token that closes the string and the object. cwick cannot tell "the model meant to write more" from "the model is done" — inventing a continuation would break the wire/parse identity that §186 relies on, so the engine keeps reporting what actually happened.
+
+What actually removes the symptom, in order of measured effect, belongs on the calling side: verify the written artifact (a `Write` result missing `</html>` is a failed turn, not a success), keep the turn's temperature low for file-shaped output, or build the file in several smaller writes instead of one multi-thousand-token argument.
+
+### §189 addendum: the step is dispatch-latency bound, not compute bound
+
+`CWICK_METAL_TIME=1` reports, per command buffer, `commit` / `wait` / `gpu` / `kern`. Over 76 flushes of a 16-token run (4 flushes per step at `SPLIT=10`):
+
+| | per flush | per step (×4) |
+|---|---|---|
+| commit | 5.6 µs | 0.02 ms |
+| wait | 7.26 ms | 29.0 ms |
+| gpu | 6.89 ms | 27.6 ms |
+| **kern** (first kernel start → last kernel end) | **0.134 ms** | **0.54 ms** |
+
+The GPU executes **0.54 ms of kernels per token** and spends **27.6 ms** in that command buffer, i.e. **98% of the GPU's time is gap between dispatches**. That also explains why the split curve is flat: the dispatch count (~32 per layer — 8 experts × 3 matrices for the routed block alone, times 40 layers) does not change with the split, only how it is chopped into command buffers. The kernels are not the problem; there are simply ~1,300 serialised launches at ~38 µs of latency each.
+
+So 30 tok/s is reachable, but the change is structural rather than a flag: batch the top-8 experts into one dispatch over `grid.z` (the same shape §539 gave the prefill's 256-expert GEMM), and fuse the q/k/v/z/ga/gb projections that currently launch one after another over the same activation. Cutting the per-layer dispatch count from ~32 to ~10 would remove roughly 25 ms of the 50 ms step. That work was not started here.
+
+Warm steady state on the live server, same 48-token turn repeated: 17.47, 19.44, then **25.92 tok/s** (1.81 s of decode) as the pipeline and the residency set warm up; the first turn after a restart carries the kernel-compile and first-residency cost. The 30 tok/s target is therefore already within reach for short-context decode once the dispatch count drops, and long-context steps are the ones that still need the structural change above.
+
+**Retracted in §191:** the `kern` column above is an invalid counter on this driver (`kernelStartTime` lands before `GPUStartTime`), so the 0.54 ms / 98% split does not describe the step. The measured split is 2.8 ms of encode and 32.4 ms of GPU per step.
+
+## §191 (2026-12-09) §189's "98% dispatch gap" is a bad counter, not a fact — the step is 35.5 ms of GPU and 2.8 ms of encode
+
+§189 read the step's cost off `MTLCommandBuffer.kernelStartTime`/`kernelEndTime` and concluded that ~1,300 launches at ~38 µs each, not kernels, were the wall. The counters are not usable on this driver: across 196 flushes of a real run, `kernelStartTime` sits **before** `GPUStartTime` on every one of them (`lead` between −85 µs and −4538 µs), which cannot happen for a kernel that ran inside the buffer. Any number derived from that difference is an artifact, and the "98% gap" claim is withdrawn. `Tq` now prints only `wait`, `gpu` and the in-flight count.
+
+What the step actually costs was measured instead, with timers on both sides of the schedule (`Tstep`, printed under `CWICK_METAL_TIME`): the host-side encode runs from entry to the last dispatch, then the wait for the GPU, then the logits copy. A 40-token greedy turn, prompt 15, Qwen4-35B-A3B-FP8:
+
+| | per step |
+|---|---|
+| encode (all 40 layers + mixer + head, host) | **2.8–2.9 ms** |
+| wait (GPU executes the step) | **32.4–33.8 ms** |
+| logits copy (248k floats) | 0.0 ms |
+| **total** | **35.3–36.4 ms** = **27.5–28.3 tok/s** |
+
+Three things follow.
+
+**The 682 ms is binding, not decoding.** The first forward of a run spends **682 ms** inside `q4_gpu_open`: 40 layers, 1089 Metal buffers (772 wraps), residency set, first-per-layer kernel warm-up. `Tfwd` (whole forward) and `Tstep` (schedule only) differ by exactly that on step 1 and agree to within 1 ms afterwards. Every per-token figure taken over a short run — including §189's **20.86 tok/s at 47.9 ms/step** — is that 682 ms divided by the token count and added to every step. Warm, the step is 35.5 ms, i.e. **28 tok/s, not 21**.
+
+**Split does not matter, and encode cannot be hidden.** Steady state at `CWICK_Q4_GPU_SPLIT` 1 / 5 / 20 / 40 is 35.3 / 35.9 / 36.2 / 36.4 ms. Encoding is 2.8 ms of a 35 ms step, so the commit-never-waits change (`q35m_flush_async` + a ring of in-flight buffers, kept because it is correct and free) buys nothing measurable: there is nothing to overlap it with. Its `nifl` reaches 3, so the mechanism works; the workload does not need it.
+
+**The wall is the kernels' rate, not their number.** Same run, one knob each:
+
+| | step | what it says |
+|---|---|---|
+| baseline | 35.5 ms | |
+| `CWICK_Q4_GPU_NOMOE=1` | 20.7 ms | routed + shared expert block = **15.5 ms** |
+| `CWICK_Q4_GPU_NOPLE=1` | 34.6 ms | the PLE host round trip = 1.5 ms |
+| `CWICK_Q4_GPU_ONEWIN=1` | 35.8 ms | 88.9 GiB of expert window span does not cost bandwidth |
+
+15.5 ms moves ~1 GB of FP8 expert weights, i.e. **~65 GB/s** against ~400 GB/s of peak. The same kernel with 16 weights per lane instead of 4 (`q4_moe_gemv16`, behind `CWICK_Q4_MOE16`) lands at **36.04 ms against 36.4 ms** — no change, so the 4-byte form was not load-width bound either, and the kernel stays off by default.
+
+**Where 30 tok/s has to come from.** 33.3 ms per step, against 35.5 ms: it is 2.2 ms off the GPU's 32.4 ms, not 25 ms of launch latency. The routed block is the largest single slice and runs at a sixth of peak bandwidth, so the next unit of work is that kernel's memory behaviour — not dispatch count, not encoding, and not the split.
+
+Live server, same 48-token turn after the restart: 14.40 tok/s (carries the 682 ms) then **27.50 tok/s** warm, against 25.92 before this change.
+
+## §192 (2026-12-09) 36 tok/s: the step's wall was the router's top-k, not the experts
+
+§191 closed by pointing at the routed expert block — 15.5 ms of a 35.5 ms step, "88.9 GiB of window at 65 GB/s". That attribution came from one measurement (`CWICK_Q4_GPU_NOMOE=1`), and NOMOE skips **all of `enc_moe`**, router and top-k included. Bisecting inside the block says the experts were never the problem.
+
+**The bisect.** `enc_moe` is now separable part by part (`CWICK_Q4_MOE_SKIP=gu|dn|sh|cb|rt`, timing only — the step is wrong while it is set). Same run, 40 layers, greedy:
+
+| part | cost of removing it |
+|---|---|
+| `gu` — routed gate + up (8 slots × 2 × 512×2048) | **2.1 ms** |
+| `dn` — routed down (8 × 2048×512) | **0.8 ms** |
+| `sh` — shared expert (3 × 512×2048 bf16) | **1.2 ms** |
+| `cb` — combine | 0.04 ms |
+| `rg` — router GEMV (256×2048 bf16) | ~0 ms |
+| `rk` — **router top-k** (256-way softmax + top-8) | **10.4 ms** |
+
+So the routed experts move ~1 GB in 2.9 ms — **~340 GB/s**, not 65. The 65 GB/s in §191 was the whole `enc_moe` block divided by the expert bytes, with the router's 10.4 ms counted as expert time. That claim is withdrawn.
+
+**Two probes say the step does not pay for bytes at all.** `CWICK_Q4_MOE_SLOTS=1` asks the expert GEMV for one expert instead of eight — verified to change the output to nonsense, so the grid really is 1/8 — and the step is *identical* (36.03 vs 35.88 ms). `CWICK_Q4_MOE_REPEAT=n` issues the same dispatch n times: n=2 costs +3.6 ms and n=4 +8.6 ms, i.e. **~25 µs per dispatch** regardless of the data behind it. At ~1,300 dispatches per step that is the whole 32 ms of GPU time, which is why every data-side experiment in §190/§191 (16-byte loads, split, one window, async commit) measured nothing.
+
+**What the top-k was doing.** `q4_router_topk` runs as a single threadgroup and did the selection on **one thread**: 256 divides by the softmax total, then k greedy rescans of all 256 probabilities, each probe reading threadgroup memory. Measured at ~250 µs per layer — for 256 experts and 8 slots.
+
+**The rewrite.** One ascending pass that keeps an eight-deep array sorted descending in registers: 256 reads instead of 2,048, no divides, and the `taken` mask, the sum reduction and two barriers all fall out (the weights are a ratio over the chosen slots, so the softmax total cancels). Same tie-break: strict `>` while scanning ascending keeps the lower id, which is what the rescans did.
+
+**Verification.** `CWICK_Q4_GPU_ROUTERCHECK` now also computes the top-k on the host from the logits the GPU just produced and compares: ids must match exactly, weights to 1e-6. 440 checks over a 12-token run, **0 mismatches**; the legacy kernel was kept as `q4_router_topk_legacy` (`CWICK_Q4_RK_LEGACY`) and passes the same 280 checks, which is what makes the A/B honest.
+
+**A/B, same binary, same prompt, greedy, 32 tokens, median of 25 steps:**
+
+| top-k | step | |
+|---|---|---|
+| legacy (k rescans) | 35.80 / 36.20 ms | 27.6–27.9 tok/s |
+| one pass | **27.50 / 27.80 ms** | **36.0–36.4 tok/s** |
+
+**It is not the context.** Same protocol with prompts of 193 / 379 / 751 / 1495 tokens: 27.70 / 27.80 / 28.00 / 27.70 ms. The step is flat across a 7.7× range, so nothing in the attention path scales with prefix length at this size.
+
+**Live server** (same flags, `Qwen4-35B-A3B-FP8`):
+
+| request | before | now |
+|---|---|---|
+| text, 64 tokens, warm | 27.50 tok/s | **35.77 tok/s** |
+| image + 168-token answer | — | **32.26 tok/s** (31 ms/step) |
+| image, 51-token answer | 25.92 | 24.2–25.3 tok/s |
+| video (2,980-token prompt), 22-token answer | 15.92 | 17.24 tok/s |
+
+The short answers read lower because a request that prefills an image or a video pays a fixed ~0.5 s after prefill (51 tokens × 31 ms = 1.6 s against 2.1 s measured); over a 168-token answer the same step is 32.3 tok/s. Prefill itself is unchanged (52–57 tok/s at 1–3k tokens).
+
+**Where the next 10 ms is.** Not the experts, not the encoding, not the split. ~25 µs per dispatch × ~1,300 dispatches is the step, so the unit of work is dispatch count: fusing the gate and up experts into one grid (they share x and differ only in the offset table), and the attention/mixer kernels, which are now the largest remaining slice after the experts.
+
+## §193 (2026-12-09) The characters going missing from code are generated wrong: the GPU step's output stops matching the CPU pool after layer 1
+
+§190 blamed the temperature, and it does amplify the symptom, but it is not the
+cause. With `temperature: 0` — no sampling at all — the same 46-token verbatim
+copy comes back with two closing brackets missing:
+
+```
+asked: const el = document.querySelector(".scene"); ... map(x => x * 2));
+greedy: const el = document.querySelector(".scene";  ... map(x => x * 2);
+```
+
+Three runs, byte-identical ids each time, so it is deterministic, not a draw.
+
+### It is not the text path
+
+Every stage between the engine and the wire was checked offline, without a model:
+
+| stage | probe | result |
+|---|---|---|
+| `cwick_tools_extract` on correct `<parameter=...>` text | `tools/toolprobe.c` | passes through unchanged |
+| history replay (`render_tool_calls` / `put_arg_value`) | read | copies `v->string`, no rewriting |
+| per-token decode vs whole-sequence decode | `tools/tokprobe.c` | identical for every id in the vocabulary |
+| decode of the ids the engine actually produced | `tools/refdecode.py` (independent Python decoder over `tiktoken.model`) | reproduces the same missing `)`, i.e. the ids themselves lack it |
+
+`refdecode.py` is the one that settles it: the model emitted ids whose bytes do
+not contain the bracket. It was never on the way out.
+
+The prompt is intact too. Asked "how many `)` are in this string", the model
+answers **5**, which is correct, so it sees all five.
+
+### It is the GPU step, and it starts at layer 1
+
+`CWICK_Q4_GREEDY=1 CWICK_Q4_TOPLOG=N CWICK_Q4_LOGITS_DUMP=<prefix>` now dumps the
+whole 248,320-wide logits vector per step (added here), so the two forward paths
+can be diffed element by element. Same prompt, `--prefix-cache-dir` **off** on
+both sides:
+
+| step | mean abs diff | top-1 |
+|---|---|---|
+| 0 | **0.00000000** | same |
+| 1 | 0.798 | same |
+| 7 | 0.931 | **differs** (4876 `");` vs 4961 `";`) |
+
+Step 0 is bit-identical because it is the prefill's logits, and prefill is the
+CPU pool in both runs. The first *decode* step already disagrees by ~0.8 logit
+units, and `CWICK_Q4_STATE_TRACE=1 CWICK_Q4_STATE_DUMP=<prefix>` says where: the
+recurrent state written at the end of that step.
+
+| state | layer 0 | layer 1 | first real divergence |
+|---|---|---|---|
+| conv window, history rows 0–1 | 0 | 0 | — (identical at every layer) |
+| conv window, newest row | 1.9e-05 | 3.3e-06 | **L2, 2.23** |
+| `ssm_state` | 1.1e-06 | 2.1e-07 | **L2, 0.101** |
+
+History rows identical everywhere, newest row wrong from layer 2 on: the inputs
+to layer 2 differ, so the difference is made *inside* layer 1. Layer 1 is the
+PLE layer, the one place the step leaves the GPU (`enc_ple_split`: flush, copy
+`R` to the host, `ple_layer()`, copy back, `begin()`). Everything before that
+split agrees; everything after it does not.
+
+Ruled out on the way, each with its own measurement:
+
+* **prefix cache** — the defect reproduces with `--prefix-cache-dir` removed
+  (the *with*-cache runs differ at step 0 as well, because a snapshot replay is
+  not a prefill; that is why the first A/B looked like it started at layer 1).
+* **prefill GPU kernels** — `PF_GPUGEMM=0 PF_XGEMM_GPU=0 PF_XGPU=0 PF_ATTN_GPU=0`
+  with the GPU step still on: still wrong.
+* **vocabulary head** — `CWICK_Q4_HEAD_GPU=0` with the GPU step on: still wrong.
+* **FP8 expert GEMV** — `CWICK_Q4_GPU_MOECHECK=1` compares every expert's gate,
+  up and down projection against `cwick_gemv_fp8` on the host: 41,280 checks,
+  max 4.0e-4, mean 9.5e-6. The experts are fine.
+* **command-buffer boundaries** — `CWICK_Q4_GPU_SPLIT=1` (one commit per layer)
+  does not change the output, so it is not the split machinery in general, it is
+  what the PLE split does to the step.
+* **the sampler** — `CWICK_Q4_GREEDY=1` bypasses it and produces the same ids,
+  so temperature 0 really is argmax.
+
+### The CPU pool is the reference, and it is right
+
+`CWICK_Q4_GPU_STEP=0` on the same prompt returns the input byte for byte,
+including all four brackets. So the model can do the task and one of the two
+forward paths cannot reproduce it; the 4%-of-tokens flip rate in generated HTML
+is that, not a weak checkpoint.
+
+### What this means for serving
+
+Until the PLE split is fixed, the choice is explicit:
+
+| path | decode speed | verbatim-copy output |
+|---|---|---|
+| `CWICK_Q4_GPU_STEP=1` (default, §192) | 36 tok/s | drops a bracket every ~25 tokens |
+| `CWICK_Q4_GPU_STEP=0` | CPU pool (~16 tok/s) | exact |
+
+`--tool-temperature` is on by default now (`0.6`, was silently `0` — the
+checkpoint's 1.00), which removes the extra sampling damage on top, and
+`--warmup 32` in `start.sh` keeps the first request from decoding before
+`step up` (§ first-request-empty-answer). Neither touches the numerical
+divergence.
+
+**The next thing to look at** is `enc_ple_split` (`q4_gpu.c`): what state the
+host PLE call leaves for the rest of the step. The conv window and `ssm_state`
+dumps above make it a two-minute check — dump `m->R` before and after the split
+and diff against the CPU's residual after layer 1.
+
+### The same prompt, one switch, end to end
+
+`input/sample_pelican_biking.txt` ("write a single H5 page of a pelican riding a
+bike under output/"), `max_tokens 4000`, start.sh's own flags, only the decode
+path changed:
+
+| decode | wall | chars | `(` / `)` | `{` / `}` | `<meta charset>` |
+|---|---|---|---|---|---|
+| GPU step (default) | 115 s | 8,864 | 31 / **0** | 68 / 55 | `UTF.8` |
+| CPU pool (`CWICK_Q4_GPU_STEP=0`) | 257 s | 11,761 | 41 / **40** | 80 / 79 | `UTF-8` |
+
+Zero closing parentheses in 8,864 characters is not sampling noise and it is not
+a weak checkpoint: it is the same weights the CPU pool closes 40 of. That is the
+whole of the "written file is broken" complaint in one table.
+
+## §194 (2026-12-10) The GPU step's missing brackets: small norm buffers go stale between command buffers
+
+§193 narrowed the corruption to layer 1's `hc_rms` on decode step 1. The rest of
+this section records how that was pinned to a Metal buffer-lifetime problem and
+fixed without giving up the fast path.
+
+### What it was not
+
+Four A/B levers were measured and rejected, all on the same prompt and sampler:
+
+| lever | result |
+|---|---|
+| `CWICK_Q4_GPU_SPLIT=0/1` (command-buffer boundary per layer) | still corrupt |
+| `CWICK_Q4_GPU_BARRIER=1` (explicit barrier) | still corrupt |
+| `CWICK_Q4_GPU_HCFLUSH=1` (flush before every `hc_rms`) | still corrupt |
+| `CWICK_MTL_RES_MIN_MIB=0` (whole-buffer residency) | structural tags return, brackets still lost |
+| `CWICK_Q4_GPU_WEIGHTREFRESH` / `CWICK_Q4_GPU_NORMREFRESH` | correct only when paired with a flush; ~20 tok/s |
+
+A synthetic-input self-test (`CWICK_Q4_GPU_RMSTEST`) on all 40 layers' attn+ffn norm
+weights matched the CPU formula to 3.5e-7, so neither the shader arithmetic nor
+the weight values were wrong. A `rpre` dump immediately before the RMS dispatch
+was byte-identical to the PLE output, so the input was correct at encode time.
+
+### The actual cause
+
+The host side of `q4_hc_mix` computes `xn = rms(R) * (1 + w)` in four groups of
+2048. The GPU kernel's output had per-group RMS ≈ 1 with the weight contribution
+missing: `q4_hc_rms` was reading `w = 0`. The per-layer `hc_attn_norm` /
+`hc_ffn_norm` tensors are small copied bindings (`q35m_bind_copy`); they are
+correct in the host copy and correct at first bind, but their MTLBuffer contents
+go stale/zero after the step's command-buffer boundaries. Re-writing them from
+the host immediately before the kernel fixed correctness but forced a flush and
+cost half the decode rate.
+
+### The fix (no env gate, default on)
+
+`q4_gpu_open()` now copies **all 40 layers' attn+ffn norms and the final norm**
+into one shared MTLBuffer, `G.buf_normall` (~1.25 MiB, above the residency
+floor). `enc_hc_mix()` and the final norm call `q4m_hc_rms` with
+`G.buf_normall` and a computed `norm_off` instead of the per-layer small binding.
+One buffer, allocated once, stays resident for the whole step — no per-layer
+flush, no host rewrite. The diagnostic switches (`HCFLUSH`, `NORMREFRESH`,
+`HCCPU`, `HCREOPEN`, `RMSTEST`, `rpre` dump) remain in the tree, default off, for
+future A/B.
+
+### Verified
+
+Same binary, `input/sample_pelican_biking.txt`, GPU single-step path:
+
+| check | result |
+|---|---|
+| 8000-token generation | 7453 tokens, `finish_reason=stop`, `</html>` present, brackets 104/104, braces 136/136, **32.58 tok/s decode** |
+| `/v1/chat/completions`, `/v1/responses`, `/v1/messages` | identical 2272-char bodies, balanced parens, `charset=UTF-8`, no stray truncation |
+| `/v1/systemone` with object-form criteria | `choice:"a"`, p=0.9999 (the earlier `"1"` came from array-form criteria with generated `0/1/2/3` keys, not a mapping bug) |
+| steady-state decode (`max_tokens=64`) | **35.84 tok/s** |
+| prefill, repeated-prompt length sweep | 40 tok 42.5 → 166 tok 89.7 → **310 tok 106.7 tok/s**; the ≥100 target is reached once the ~0.65 s fixed per-request cost is amortised |
+
+The earlier `finish_reason=length` at 4000 tokens was simply the cap: the model
+needed 7453 tokens to close `</html>`. Nothing was cut off mid-write.
+
+§190's original complaint — `pelican-bike.html` stopping mid-CSS — is therefore
+resolved: it was the GPU step emitting wrong token ids, not the tool-call parser,
+the sampler, or an early stop.
+
+## §195 (2026-12-10) Serving-log + metrics audit: 116万 prompt tokens, 12 tok/s long-context decode, model_wired=0
+
+Audit of `logs/cwick-serve.log` (9,045 lines, 19:02:33–19:20:43, live instance
+pid 85721, full flags `--trace --rt --img --videos --music --prefix-cache-dir ./pfxcache
+--prefix-cache-gib 80`) and `GET /v1/metrics`. Two samples 60 s apart.
+
+### No real anomalies in the failure channels
+
+Grep for `\[error|\[warn|\[fail|SIGBUS|abort|refused|exception` matched only lines of
+the *rendered prompt* (the trace echoes the system prompt, which contains those words),
+not server records. `vllm:request_failure_total 0`, `requests_refused_total 0`,
+`requests_aborted_total 0`, `empty_answers_total 0`, `num_preemptions_total 0`.
+20 requests, 19 completed 200 (18 `stop`, 1 `length`); no 4xx/5xx.
+
+### The three things that look like anomalies but are not
+
+1. **req3 "500 s"** — one 62,316-token cold prefill (125.3 tok/s, within the
+   measured 120–130 band) + 42 tool tokens at 14.3 tok/s = 500.5 s wall. The
+   prefill was a first-turn cache miss, not a hang or a stall.
+2. **1,160,920 prompt tokens but 1,160,875 reused (99.996%)** — 18/20 prefix
+   hits on a growing 67K→72K conversation; only 45 tokens were genuinely
+   prefilled after the first turn. This is the intended `q4_prefix_pack` path,
+   not counter inflation (§184).
+3. **`host_swap_used` ~1.01 GiB, compressions 459,380,058** — both *flat* across
+   the 60 s window; `host_wired` grew only 15.8 MB. No memory pressure.
+
+### The two genuine findings
+
+**A. Long-context decode is ~12 tok/s (known, §191).** req16 (64K context,
+content) 13.64 tok/s / 73 ms/step; req21 (72K context, tools) 12.3 → 12.0 tok/s /
+82 ms/step; earlier reqs 13–14. Short-prompt decode after §194 is 35.8 tok/s,
+so the ~3x gap is the context-dependent attention/state work at 64K+ that
+§191 flagged as needing a structural change. It is a performance ceiling, not a
+new regression from the norm-buffer fix — the same 12–17 tok/s band was measured
+for Qwen4 before §189. `ETA 5300s` in the log is cosmetic: WorkBuddy sends a huge
+`max_tokens` (65536) and the generation stops at the tool-call boundary long
+before that; it is not a 88-minute hang.
+
+**B. `cwick:model_wired 0` is a metrics接线 bug, not unwired memory.** The gauge
+is only written by `cwick_metrics_set_model_residency()`, which is called by the
+ik and h3v backends (`src/ik.c`, `src/h3v.c`) but never by Qwen4. The log itself
+shows Qwen4 weights resident (`residency=resident`, 56.0 GiB + 10.1 GiB state)
+and the Metal residency set active (588 allocations, 74.5 GiB). Fix: Qwen4 load
+should publish residency through the same setter so the gauge reflects reality.
+**Fixed in this session:** `src/q4_model.c` now includes `metrics.h` and calls
+`cwick_metrics_set_model_residency()` right after the `Qwen4 ready` log, using
+`checkpoint_bytes`, `m->resident`, and `cwick_memory_noswap()` for the wired flag.
+Compile-verified. Per §187 the live serving instance (req21 mid-generation) was
+**not** restarted; the gauge flips to 1 on the next restart.
+
+### Housekeeping
+`--trace` re-emits the whole system prompt and tool schema on every request
+(~466 lines per request in this log); the 24 tool definitions are already
+summarised in one `tools declared` line (§186), so the rendered-prompt trace is
+the remaining log-volume source. The prefix cache is at 79 GiB / 80 GiB with
+44 snapshots on disk and no eviction errors.
+
+## §196 (2026-12-10) Re-verification of §194/§195 on a fresh production instance
+
+User re-issued the four-endpoint + performance task. Because a turn interruption had
+recycled the previous serving process, this round restarted a clean instance on the
+same fixed GPU single-step binary (`buf_normall` default path, `cwickpf.sh` production
+env) and re-measured rather than trusting the historical "done" flags. No code
+changes were needed — §194's fix and §195's metrics wiring were both still present
+in the tree and in the binary.
+
+### Four endpoints (input/sample_pelican_biking.txt)
+
+| endpoint | http | output |
+|---|---|---|
+| `/v1/chat/completions` | 200 | 2124 chars, parens 37/37, braces 5/4, `charset=UTF-8`, `<html>` present, 800-token cap |
+| `/v1/responses` | 200 | byte-identical body to chat |
+| `/v1/messages` | 200 | byte-identical body to chat |
+| `/v1/systemone` | 200 | object-form criteria → `choice:"a"`, p=0.929 (a/b/c/d keys preserved) |
+
+`close=False` on the 800-token runs is the token cap, not truncation mid-write:
+the 8000-token run closes the first HTML at 53.5% of its output with `</html>`
+intact. The model then volunteers a second "corrected" copy and hits the 8000
+cap inside that copy (`finish_reason=length`) — same benign behavior as §194.
+
+### Performance (same instance, warm)
+
+- decode: 34.34–34.97 tok/s over 800 tokens; 33.93 tok/s over 8000 tokens;
+  31–35.8 tok/s on 64-token requests. Target 30 met.
+- prefill: app-side length sweep 73 tok 51.2 → 175 tok 85.8 → 430 tok 94.3 →
+  838 tok **105.4 tok/s**; server `prefill done:` log 113–117 tok/s at the long
+  end. Target 100 met once the ~0.65 s fixed request cost is amortised; very
+  short prompts remain fixed-cost dominated (known, not a regression).
+- `cwick:model_wired 1` now reports correctly on the fresh process, confirming
+  §195's metrics fix is live.
+
+The earlier live req126 (WorkBuddy, 72K context) ended at 13.34 tok/s tools
+decode — the §191 long-context ceiling, explicitly out of scope for this round.

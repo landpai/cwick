@@ -382,7 +382,8 @@ static int run_serve(const char *root, const char *host, int port,
                      int jev, const char *password,
                      const char *const *models_dirs, int models_dirs_n,
                      const char *store_path, const char *api_key,
-                     const char *api_key_secret, int64_t warmup, int *ran) {
+                     const char *api_key_secret, int64_t warmup,
+                     float tool_temperature, int *ran) {
     cwick_error err;
     cwick_error_clear(&err);
     /* Capture our own stdout/stderr from here on. It is a tee, not a redirect:
@@ -462,6 +463,7 @@ static int run_serve(const char *root, const char *host, int port,
     sopts.host = host;
     sopts.port = port;
     sopts.max_tokens = max_tokens;
+    sopts.tool_temperature = tool_temperature;
     sopts.prefix_cache_dir = prefix_cache_dir;
     sopts.prefix_cache_gib = prefix_cache_gib;
     sopts.image_dir = image_dir;
@@ -549,7 +551,7 @@ static void cli_arm_think_budget(cwick_engine *eng, const cwick_tokenizer *tok,
 
 static int run_generate(const char *root, const char *prompt, int64_t max_new,
                         int64_t max_context, const char *spine, bool chat,
-                        bool verbose, bool trace) {
+                        bool verbose, bool trace, bool greedy) {
     cwick_error err;
     cwick_error_clear(&err);
     cwick_engine_options opt;
@@ -567,6 +569,7 @@ static int run_generate(const char *root, const char *prompt, int64_t max_new,
         fprintf(stderr, "cwick: %s\n", cwick_error_message(&err));
         return 1;
     }
+    if (greedy) cwick_engine_set_sampler(eng, NULL);
 
     cwick_tokenizer *tok = NULL;
     st = cwick_tokenizer_load(root, cwick_engine_spec(eng), &tok, &err);
@@ -1370,6 +1373,17 @@ static void usage(void) {
            "                  the resident weights. The checkpoint itself allows\n"
            "                  up to 1048576 positions.\n"
            "\n"
+           "agent traffic:\n"
+           "  --tool-temperature T  temperature for a request that declares tools\n"
+           "                  and sets none of its own (default 0.6, 0 = keep the\n"
+           "                  checkpoint's). Qwen4 ships 1.00 there, which is a\n"
+           "                  chat default: at 1.00 the model drops or swaps a\n"
+           "                  quote every few hundred characters of code, and one\n"
+           "                  wrong character in a tool call loops forever.\n"
+           "  --warmup N      generate N tokens before the port opens. Without\n"
+           "                  it the first real request pays the cold decode step\n"
+           "                  (GPU step-up, expert arena) and can come back empty.\n"
+           "\n"
            "memory:\n"
            "  --mem-fraction PCT  share of host RAM cwick may occupy (default 80)\n"
            "  --max-memory GiB    absolute ceiling, wins when smaller\n"
@@ -1436,6 +1450,7 @@ int main(int argc, char **argv) {
         int64_t max_new = 16;
         int64_t max_context = 0;
         bool chat = false, verbose = false, trace = false;
+        bool greedy = false;
         int backend = -1; /* -1=auto/env, 1=metal, 0=cpu */
         for (int i = 2; i < argc; i++) {
             if (strcmp(argv[i], "--root") == 0) root = need_arg(&i, argc, argv, "--root");
@@ -1462,6 +1477,11 @@ int main(int argc, char **argv) {
             }
             else if (strcmp(argv[i], "--spine") == 0) spine = need_arg(&i, argc, argv, "--spine");
             else if (strcmp(argv[i], "--chat") == 0) chat = true;
+            /* The checkpoint's own generation_config.json turns sampling on,
+             * which makes every run draw a different continuation. Two paths
+             * can only be diffed token-for-token under the argmax, so this
+             * restores the engine default for the whole run. */
+            else if (strcmp(argv[i], "--greedy") == 0) greedy = true;
             else if (strcmp(argv[i], "--verbose") == 0) verbose = true;
             else if (strcmp(argv[i], "--trace") == 0) trace = true;
             else if (strcmp(argv[i], "--backend") == 0) {
@@ -1486,7 +1506,7 @@ int main(int argc, char **argv) {
         if (!instance_claim(root)) return 1;
         if (nprompt == 1)
             return run_generate(root, prompts[0], max_new, max_context, spine,
-                                chat, verbose, trace);
+                                chat, verbose, trace, greedy);
         return run_generate_group(root, prompts, nprompt, max_new, max_context,
                                   spine, chat, verbose, trace);
     }
@@ -1630,6 +1650,11 @@ int main(int argc, char **argv) {
         const char *api_key = NULL;
         const char *api_key_secret = getenv("CWICK_API_KEY");
         double mem_pct = 0.0;
+        /* On by default: a request that declares tools and names no
+         * temperature would otherwise inherit Qwen4's 1.00, and at 1.00 the
+         * model drops a quote or a bracket every few hundred characters of
+         * code. Pass --tool-temperature 0 to inherit the checkpoint verbatim. */
+        float tool_temperature = 0.6f;
         uint64_t mem_limit = 0;
         /* The resident (non-expert) weights. int8 halves that budget, which
          * on a 128 GB box is the difference between a ~28% and a ~35% resident
@@ -1666,6 +1691,16 @@ int main(int argc, char **argv) {
                                     "0/absent = off)\n");
                     return 2;
                 }
+            }
+            else if (strcmp(argv[i], "--tool-temperature") == 0) {
+                double t;
+                if (!parse_double(need_arg(&i, argc, argv, "--tool-temperature"),
+                                  0.0, 2.0, &t)) {
+                    fprintf(stderr, "cwick serve: --tool-temperature must be "
+                                    "0..2 (0 = keep the checkpoint's value)\n");
+                    return 2;
+                }
+                tool_temperature = (float)t;
             }
             else if (strcmp(argv[i], "--prefix-cache-dir") == 0)
                 prefix_cache_dir = need_arg(&i, argc, argv, "--prefix-cache-dir");
@@ -1807,7 +1842,7 @@ int main(int argc, char **argv) {
                        rt_dir, music_dirs, music_dirs_n,
                        spine, verbose, trace, web, jev, password,
                        models_dirs, models_dirs_n, store_path,
-                       api_key, api_key_secret, warmup, &ran);
+                       api_key, api_key_secret, warmup, tool_temperature, &ran);
         close_wake_pipe();
         if (!ran) {
             /* Startup never got going: stop the tee before the last lines so

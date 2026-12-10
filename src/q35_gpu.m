@@ -25,6 +25,7 @@
 #include <string.h>
 #include <time.h>
 
+
 #include "cwick.h"
 #include "log.h"
 #include "q35_gpu.h"
@@ -81,10 +82,81 @@ static id<MTLComputePipelineState> g_gemvn[(Q35_GK + 1) * 9];   /* [n][rw] */
 /* Buffers handed to C. The array owns the retain; the pointers C holds are
  * unretained, which is safe because this array outlives them. */
 static NSMutableArray              *g_keep;
+/* Every model buffer, held resident on the queue.
+ *
+ * Metal decides which resources a command buffer needs when it is committed.
+ * For a no-copy buffer over the checkpoint's file mapping that decision costs
+ * a page-table walk of the whole range, and the driver only keeps the *current*
+ * command buffer's set: land four command buffers per token and each one pays
+ * for its own quarter, every token. Measured on Qwen4's 40-layer step that was
+ * 1874 ms per token against 40 ms of kernel time. A residency set states the
+ * answer once -- all 1100 buffers are resident, forever -- and the same step
+ * drops to kernel time. See docs/DECISIONS.md, "residency set".
+ *
+ * nil when the OS is older than 15 or CWICK_MTL_NO_RESIDENCY is set. */
+static id<MTLResidencySet>          g_res;
+static int                          g_res_dirty;
+static uint64_t                     g_res_min;
+static size_t                       g_copy_max;
+static int                          g_res_on;
 static id<MTLCommandBuffer>         g_cb;
 static id<MTLComputeCommandEncoder> g_enc;
 static int                          g_ready;
 static uint64_t                     g_maxtime;
+
+/* Command buffers that are committed but not yet waited on.
+ *
+ * The step used to be commit-then-wait at every split boundary, so the CPU
+ * encoded nothing while the GPU ran: a 2048-byte-visible measurement of the
+ * 40-layer step put 34.8 ms in the GPU and 16.5 ms in encode, and the two were
+ * strictly serial. They do not have to be -- a queue runs its command buffers
+ * in submission order, so encoding the next one while the previous one is
+ * still executing cannot reorder anything the GPU sees. The only thing the
+ * early wait bought was completion of the probe dumps, which need the result
+ * on the host; those call q35m_flush() (wait) and everything else calls
+ * q35m_flush_async().
+ *
+ * Fixed size on purpose, and never realloc'd: an ARC-managed id inside a
+ * realloc'd array is the construct that cost this file a SIGSEGV at -O2 (see
+ * the note on q35m_wrap). A static array of 8 is compiled as plain stores. */
+#define Q35M_INFLIGHT 8
+static id<MTLCommandBuffer>         g_ifl[Q35M_INFLIGHT];
+static int                          g_nifl;
+
+/* Page-aligned wraps, keyed by the range they cover.
+ *
+ * Every resolve used to call newBufferWithBytesNoCopy afresh, so two resolves
+ * of the same memory produced two buffer objects over the same pages. A write
+ * through one is not visible to a read through the other inside a single
+ * command buffer -- a buffer-scope memoryBarrier, an MTLFence and an encoder
+ * boundary all left the stale value in place and only a commit+wait cleared
+ * it -- because Metal orders accesses to a buffer object, not to bytes. That
+ * is what made two layers per command buffer read the residual bank as it was
+ * one layer earlier. Caching makes "same bytes" mean "same object".
+ *
+ * It also removes the per-resolve allocation, which was the bulk of the
+ * per-step time: with the kernels themselves measuring 0.1 ms, a 40-layer step
+ * spent 33 ms creating and retiring thousands of wraps. */
+/* The cached handle is a borrowed (unretained) pointer on purpose.
+ *
+ * It used to be an `id<MTLBuffer>`, which made ARC emit objc_storeStrong into
+ * this array -- and this array is grown with realloc, so every element's
+ * ownership moved as a byte copy. That is exactly the construct the compiler
+ * is allowed to reason about unsafely, and at -O2 it did: the process died in
+ * objc_release inside q35m_resolve, with an object pointer that held ASCII
+ * text, on the first decode step. Ownership lives in g_keep (an NSMutableArray
+ * that holds every buffer for the life of the process), so the cache only has
+ * to remember *which* object, and a void* does that without asking ARC to
+ * manage memory inside a realloc'd block. */
+typedef struct {
+    uintptr_t     base;
+    size_t        len;
+    void         *b;
+} q35m_wrap;
+static q35m_wrap *g_wrap;
+static int        g_nwrap, g_capwrap;
+
+static void q35m_hold(id<MTLBuffer> b);
 
 static double now_s(void) {
     struct timespec ts;
@@ -106,6 +178,47 @@ int q35m_init(void) {
     g_queue = [g_dev newCommandQueue];
     if (!g_queue) return 0;
     g_keep = [NSMutableArray arrayWithCapacity:512];
+    /* Opt out with CWICK_MTL_NO_RESIDENCY=1 to re-measure the cost this
+     * removes: without it the step still works, just an order of magnitude
+     * slower as soon as it is split across command buffers. */
+    if (!getenv("CWICK_MTL_NO_RESIDENCY") && @available(macOS 15.0, *)) {
+        MTLResidencySetDescriptor *rd =
+            [[MTLResidencySetDescriptor alloc] init];
+        rd.initialCapacity = 2048;
+        NSError *rerr = nil;
+        g_res = [g_dev newResidencySetWithDescriptor:rd error:&rerr];
+        /* Only allocations at least this large go in. The set costs a slot in
+         * every command buffer's resource list, and past ~800 of those the
+         * driver refuses the commit outright ("Insufficient Memory"), so the
+         * set holds the multi-hundred-MiB expert windows that actually cause
+         * the churn and leaves the small tensors on the per-commit path.
+         *
+         * The threshold is not an optimisation, it is a correctness boundary.
+         * Listing a 32 KiB no-copy window over heap memory makes the driver
+         * take ownership of those pages, and on this macOS a layer-0 GDN
+         * dispatch then reads back 32 KiB of zeros where layer 1's attention
+         * norm used to be (CWICK_Q4_GPU_WCHECK + CWICK_Q4_GPU_PAGEPROBE pin it
+         * to layer 1's hc_attn_norm). Every multi-megabyte allocation is a
+         * file mapping or a state buffer, none of which is touched by that. */
+        g_res_min = 1u << 20;
+        if (getenv("CWICK_MTL_RES_MIN_MIB"))
+            g_res_min = (uint64_t)atoll(getenv("CWICK_MTL_RES_MIN_MIB")) << 20;
+        /* Tensors below this size are copied into a buffer of our own instead
+         * of being adopted with newBufferWithBytesNoCopy. The threshold is a
+         * correctness boundary for the same reason the residency floor is: a
+         * no-copy view hands the driver the pages behind the view, and a 32 KiB
+         * one over the checkpoint mapping reads back as 32 KiB of zeros from
+         * the second command buffer that touches it onward. Excluding those
+         * views from the resident set was not enough -- the zeros still arrive
+         * (CWICK_Q4_GPU_MIXTRACE, "norm host 0.000000"). A copy costs 4 MiB for
+         * the whole model and takes the mapping off the GPU's resource list. */
+        g_copy_max = 64u << 10;
+        if (getenv("CWICK_MTL_COPY_KIB"))
+            g_copy_max = (size_t)atoll(getenv("CWICK_MTL_COPY_KIB")) << 10;
+        if (!g_res)
+            CWICK_INFO("q35gpu", "no residency set: %s",
+                       rerr ? rerr.localizedDescription.UTF8String : "?");
+    }
 
     NSError *err = nil;
     NSString *src = [NSString stringWithUTF8String:cwick_q35_shader_source()];
@@ -133,14 +246,15 @@ int q35m_init(void) {
     }
     g_maxtime = (uint64_t)g_dev.maxBufferLength;
     g_ready = 1;
-    CWICK_INFO("q35gpu", "%s up: %d kernels in %.0f ms, max buffer %.2f GiB",
+    CWICK_INFO("q35gpu", "%s up: %d kernels in %.0f ms, max buffer %.2f GiB, residency set %s",
                g_dev.name.UTF8String, P_N, (now_s() - t0) * 1e3,
-               (double)g_maxtime / 1073741824.0);
+               (double)g_maxtime / 1073741824.0, g_res ? "on" : "off");
     return 1;
 }
 
 void q35m_shutdown(void) {
     g_enc = nil; g_cb = nil;
+    if (g_res) { [g_queue removeResidencySet:g_res]; g_res = nil; }
     g_keep = nil;
     for (int i = 0; i < P_N; i++) g_pso[i] = nil;
     for (int i = 0; i < (Q35_GK + 1) * 9; i++) g_gemvn[i] = nil;
@@ -149,6 +263,12 @@ void q35m_shutdown(void) {
 }
 
 uint64_t q35m_max_buffer(void) { return g_maxtime; }
+
+/* Bridges for a second kernel family living in another compilation unit:
+ * see q35_gpu.h. Unretained on purpose -- the objects are owned by this
+ * file's globals, which outlive any step. */
+void *q35m_device(void) { return (__bridge void *)g_dev; }
+void *q35m_encoder(void) { return (__bridge void *)g_enc; }
 
 /* A device-private or shared buffer for scratch. Returns an unretained handle
  * and, for a shared buffer, the host pointer the caller can write through. */
@@ -159,6 +279,7 @@ void *q35m_alloc(size_t bytes, int shared, void **host) {
     id<MTLBuffer> b = [g_dev newBufferWithLength:bytes options:opt];
     if (!b) return NULL;
     [g_keep addObject:b];
+    q35m_hold(b);
     if (host) *host = shared ? b.contents : NULL;
     return (__bridge void *)b;
 }
@@ -166,7 +287,19 @@ void *q35m_alloc(size_t bytes, int shared, void **host) {
 void q35m_free(void *h) {
     if (!h || !g_keep) return;
     id<MTLBuffer> b = (__bridge id<MTLBuffer>)h;
+    if (g_res) { [g_res removeAllocation:b]; g_res_dirty = 1; }
     [g_keep removeObjectIdenticalTo:b];
+}
+
+/* Add a buffer to the resident set. The set's own commit is deferred to the
+ * next q35m_begin: allocations happen in batches while a checkpoint loads, and
+ * one apply for the whole batch is both faster and the only thing the queue
+ * needs to see before the first command buffer references them. */
+static void q35m_hold(id<MTLBuffer> b) {
+    if (!g_res || !b) return;
+    if (g_res_min && (uint64_t)b.length < g_res_min) return;
+    [g_res addAllocation:b];
+    g_res_dirty = 1;
 }
 
 /* Adopt a range of the mapped checkpoint as a no-copy buffer.
@@ -175,7 +308,61 @@ void q35m_free(void *h) {
  * in), but a no-copy buffer requires them to be *mapped into the GPU's page
  * table*, which they only are once something touches them. One volatile read
  * per page is the documented way to guarantee that; skipping it showed up as a
- * rare SIGSEGV inside the kernel rather than a clean error. */
+ * rare SIGSEGV inside the kernel rather than a clean error.
+ *
+ * One buffer per tensor, deliberately. A larger view -- one per VM region, so
+ * that a 40-layer schedule binds 15 buffers instead of a thousand -- was tried
+ * and reverted: the driver's residency for a no-copy buffer over a multi-GiB
+ * mapping costs far more than the object it saves. Measured here, that build
+ * went from 1300 buffers to 72, and from "the step runs at all" to 340 ms per
+ * token, a SIGKILL under memory pressure and a corrupted command buffer at
+ * completion. The resource count is dealt with in the schedule instead: see
+ * q4_gpu_step, which lands the step every few layers so that no single command
+ * buffer holds more than the driver accepts. */
+int q35m_keep_count(void) { return g_keep ? (int)g_keep.count : 0; }
+
+/* q35m_resolve hands back the buffer object, not its contents, because that is
+ * what the encoders want. A reader that wants to check what a kernel will
+ * actually see has to dereference it -- and in C there is no way to do that
+ * except here. */
+const void *q35m_contents(void *buf) {
+    if (!buf) return NULL;
+    return [(__bridge id<MTLBuffer>)buf contents];
+}
+
+/* Re-write a bound tensor from its host copy. The debug RMS trace showed a
+ * layer's attention-norm buffer holding the right weights in step 0 and all
+ * zeros from step 1 on, while the host tensor stayed correct -- the GPU view
+ * and the model disagree. Refreshing before use is the A/B that separates a
+ * lost GPU view from any arithmetic difference between the two paths. */
+int q35m_buf_write(void *buf, size_t off, const void *p, size_t len) {
+    if (!buf || !p || !len) return 0;
+    memcpy((uint8_t *)[(__bridge id<MTLBuffer>)buf contents] + off, p, len);
+    return 1;
+}
+
+int q35m_wrap_count(void) { return g_nwrap; }
+
+static void *q35m_wrap_find(uintptr_t base, size_t len) {
+    for (int i = 0; i < g_nwrap; i++)
+        if (g_wrap[i].base == base && g_wrap[i].len == len) return g_wrap[i].b;
+    return NULL;
+}
+
+static void q35m_wrap_add(uintptr_t base, size_t len, void *b) {
+    if (g_nwrap == g_capwrap) {
+        int cap = g_capwrap ? g_capwrap * 2 : 512;
+        q35m_wrap *n = realloc(g_wrap, (size_t)cap * sizeof(*n));
+        if (!n) return;
+        g_wrap = n;
+        g_capwrap = cap;
+    }
+    g_wrap[g_nwrap].base = base;
+    g_wrap[g_nwrap].len = len;
+    g_wrap[g_nwrap].b = b;
+    g_nwrap++;
+}
+
 int q35m_resolve(const void *p, size_t len, void **buf, size_t *off) {
     if (!g_ready || !p || !len) return 0;
     const uintptr_t page = 4096u;
@@ -190,14 +377,47 @@ int q35m_resolve(const void *p, size_t len, void **buf, size_t *off) {
         for (size_t o = 0; o < need; o += page) sink |= vp[o];
         (void)sink;
     }
+    void *hit = q35m_wrap_find(base, need);
+    if (hit) {
+        *buf = hit;
+        *off = lead;
+        return 1;
+    }
     id<MTLBuffer> b = [g_dev newBufferWithBytesNoCopy:(void *)base
-                                              length:need
-                                             options:MTLResourceStorageModeShared
-                                         deallocator:nil];
+                                 length:need
+                                options:MTLResourceStorageModeShared
+                            deallocator:nil];
     if (!b) return 0;
     [g_keep addObject:b];
+    q35m_hold(b);
+    q35m_wrap_add(base, need, (__bridge void *)b);
     *buf = (__bridge void *)b;
     *off = lead;
+    return 1;
+}
+
+/* Adopt a small read-only tensor by value rather than by reference.
+ *
+ * The zero-copy path above is the right shape for a weight matrix -- it costs
+ * nothing and the pages are already warm -- and the wrong shape for the small
+ * tensors that sit at the end of it. See the note where g_copy_max is set: a
+ * 32 KiB wrap over the checkpoint mapping is correct for the first command
+ * buffer that reads it and reads back as zeros afterwards, and both views (the
+ * tensor and the buffer over it) show the same zeros, so the pages really are
+ * lost rather than merely stale. 40 layers of norms and conv taps are about
+ * 4 MiB; copying them once at open time takes the whole class of failure out
+ * of the schedule and costs less than one expert window. */
+int q35m_bind_copy(const void *p, size_t len, void **buf, size_t *off) {
+    if (!g_ready || !p || !len) return 0;
+    if (g_copy_max == 0 || len > g_copy_max) return q35m_resolve(p, len, buf, off);
+    id<MTLBuffer> b = [g_dev newBufferWithLength:len
+                                        options:MTLResourceStorageModeShared];
+    if (!b) return 0;
+    memcpy([b contents], p, len);
+    [g_keep addObject:b];
+    q35m_hold(b);
+    *buf = (__bridge void *)b;
+    *off = 0;
     return 1;
 }
 
@@ -207,6 +427,18 @@ int q35m_resolve(const void *p, size_t len, void **buf, size_t *off) {
 
 int q35m_begin(void) {
     if (!g_ready || g_enc) return 0;
+    if (g_res_dirty) {
+        g_res_dirty = 0;
+        [g_res commit];
+        if (!getenv("CWICK_MTL_RES_NOREQ")) [g_res requestResidency];
+        CWICK_INFO("q35gpu", "residency set: %lu allocations, %.1f GiB",
+                   (unsigned long)g_res.allocationCount,
+                   (double)g_res.allocatedSize / 1073741824.0);
+        /* Attach only after the set has contents: an empty set that later
+         * grows is legal, but attaching first and committing residency under
+         * an active queue is what the driver refused here. */
+        if (!g_res_on) { [g_queue addResidencySet:g_res]; g_res_on = 1; }
+    }
     g_cb = [g_queue commandBuffer];
     if (!g_cb) return 0;
     /* Serial on purpose: see the file header. */
@@ -214,28 +446,65 @@ int q35m_begin(void) {
     return g_enc ? 1 : 0;
 }
 
-/* Land the whole step. Returns 1 when the GPU ran every dispatch. */
-int q35m_flush(void) {
+/* Wait for the oldest committed command buffer and retire it.
+ *
+ * One queue, submitted in order, completed in order: reaping the head is
+ * enough to make room for the next commit, and any buffer still in the ring
+ * is guaranteed to be no further along than the one after it. */
+static int q35m_reap_one(void) {
+    if (g_nifl <= 0) return 1;
+    id<MTLCommandBuffer> cb = g_ifl[0];
+    for (int i = 1; i < g_nifl; i++) g_ifl[i - 1] = g_ifl[i];
+    g_ifl[--g_nifl] = nil;
+    int timed = getenv("CWICK_METAL_TIME") != NULL;
+    double t1 = timed ? now_s() : 0.0;
+    [cb waitUntilCompleted];
+    double t2 = timed ? now_s() : 0.0;
+    int ok = (cb.status == MTLCommandBufferStatusCompleted && !cb.error);
+    if (timed) {
+        /* `wait` is the host's block, `gpu` the buffer's own execution span.
+         * With several buffers in flight the wait covers whatever was still
+         * running, so compare the per-step totals, not a single line.
+         * kernelStart/EndTime are *not* printed: this driver reports them
+         * outside the buffer's own [GPUStart, GPUEnd] window (negative lead),
+         * so any conclusion drawn from their difference is an artifact. */
+        fprintf(stderr, "Tq wait=%.1fus gpu=%.1fus nifl=%d %s\n",
+                (t2 - t1) * 1e6,
+                (cb.GPUEndTime - cb.GPUStartTime) * 1e6, g_nifl,
+                ok ? "" : "FAILED");
+    }
+    if (!ok && cb.error)
+        CWICK_INFO("q35gpu", "step failed: %s",
+                   cb.error.localizedDescription.UTF8String);
+    return ok;
+}
+
+/* End the encoder and submit, without blocking on the GPU. The caller either
+ * has no dependency on the result yet (the common case between layers) or
+ * calls q35m_flush() instead. */
+int q35m_flush_async(void) {
     if (!g_enc) return 0;
     [g_enc endEncoding];
     g_enc = nil;
-    int timed = getenv("CWICK_METAL_TIME") != NULL;
-    double t0 = timed ? now_s() : 0.0;
+    if (g_nifl == Q35M_INFLIGHT && !q35m_reap_one()) { g_cb = nil; return 0; }
     [g_cb commit];
-    double t1 = timed ? now_s() : 0.0;
-    [g_cb waitUntilCompleted];
-    double t2 = timed ? now_s() : 0.0;
-    int ok = (g_cb.status == MTLCommandBufferStatusCompleted && !g_cb.error);
-    if (timed)
-        fprintf(stderr, "Tq commit=%.1fus wait=%.1fus gpu=%.1fus %s\n",
-                (t1 - t0) * 1e6, (t2 - t1) * 1e6,
-                (g_cb.GPUEndTime - g_cb.GPUStartTime) * 1e6,
-                ok ? "" : "FAILED");
-    if (!ok && g_cb.error)
-        CWICK_INFO("q35gpu", "step failed: %s",
-                   g_cb.error.localizedDescription.UTF8String);
+    g_ifl[g_nifl++] = g_cb;
     g_cb = nil;
+    return 1;
+}
+
+/* Block until every committed buffer has completed. */
+int q35m_sync(void) {
+    int ok = 1;
+    while (g_nifl > 0) if (!q35m_reap_one()) ok = 0;
     return ok;
+}
+
+/* Submit and wait: what any caller that reads the result on the host wants. */
+int q35m_flush(void) {
+    if (!g_enc) return g_nifl ? q35m_sync() : 0;
+    if (!q35m_flush_async()) return 0;
+    return q35m_sync();
 }
 
 void q35m_abort(void) {
@@ -243,6 +512,9 @@ void q35m_abort(void) {
     g_enc = nil;
     if (g_cb) [g_cb commit];   /* no wait: the state is unrecoverable anyway */
     g_cb = nil;
+    /* Whatever is in flight stays in flight; the process is on its way out of
+     * this request, and waiting here would only add its latency to a failure. */
+    g_nifl = 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -250,7 +522,8 @@ void q35m_abort(void) {
 /* ------------------------------------------------------------------ */
 
 #define ENC(i) id<MTLComputeCommandEncoder> e = g_enc; \
-               if (!e) return 0; [e setComputePipelineState:g_pso[i]]
+               if (!e) return 0; q35m_barrier_auto(); \
+               [e setComputePipelineState:g_pso[i]]
 
 int q35m_gemv(void *W, size_t woff, uint32_t k, uint32_t cols,
               void *X, size_t xoff, void *O, size_t ooff) {
@@ -307,6 +580,42 @@ int q35m_barrier(void) {
     if (!g_enc) return 0;
     [g_enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     return 1;
+}
+
+/* End the current encoder and open a new one on the *same* command buffer.
+ *
+ * This exists because of a measured difference between landing a command
+ * buffer and merely reopening the encoder. With every layer in one command
+ * buffer, a layer's conv window came out holding a vector that was neither its
+ * own projection nor any other layer's -- yet ending the buffer and starting a
+ * new one at the same point fixed it, and a buffer-scope memory barrier did
+ * not. So the ordering anomaly here is not memory visibility inside an
+ * encoder; it is the encoder itself, and an encoder boundary is what clears
+ * it without paying a second commit. */
+int q35m_reopen(void) {
+    if (!g_enc || !g_cb) return 0;
+    [g_enc endEncoding];
+    g_enc = [g_cb computeCommandEncoder];
+    return g_enc ? 1 : 0;
+}
+
+/* See q35_gpu.h. Cached so the per-dispatch path does not call getenv. */
+void q35m_barrier_auto(void) {
+    static int on = -1;
+    if (on < 0) {
+        on = 0;
+        if (getenv("CWICK_Q4_GPU_BARRIER")) on = 1;
+        else if (getenv("CWICK_Q4_GPU_FENCE")) on = 2;
+    }
+    if (!on || !g_enc) return;
+    if (on == 1) { [g_enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; return; }
+    /* A resource fence is the stronger, explicit form. update-then-wait on the
+     * same fence is a full serialisation point for the encoder. */
+    static id<MTLFence> f;
+    if (!f) f = [g_dev newFence];
+    if (!f) return;
+    [g_enc updateFence:f];
+    [g_enc waitForFence:f];
 }
 
 int q35m_gemv_n(void *W, size_t woff, uint32_t k, uint32_t cols,

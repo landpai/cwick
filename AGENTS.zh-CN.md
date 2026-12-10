@@ -8,22 +8,23 @@
 
 ## 1. 项目是什么
 
-CWICK 在 Apple Silicon Mac 上实现了 **十一个 checkpoint**：六个文本/多模态模型
+CWICK 在 Apple Silicon Mac 上实现了 **十二个 checkpoint**：七个文本/多模态模型
 （GLM-5.3-flash、DeepSeek-V4.1-Flash-1017、MiniMax-M3.1-Flash、Qwen3.5-9B、
-Inkling-2-Mini、WeMM-Video-35BA3B）和五条生成/语音管线（MiniMax-H3-Image、
+Qwen4-35B-A3B-FP8、Inkling-2-Mini、WeMM-Video-35BA3B）和五条生成/语音管线（MiniMax-H3-Image、
 MiniMax-H3、MiniMax-Music3、YuE2-3B、Sophon-Realtime-32B-Tag）。一个 C 二进制按发布原样读
 checkpoint，不在运行时转换、不剪枝，内置 OpenAI 兼容服务端、单页控制台、模型库和五个
 H5 应用。
 大型文本模型的权重留在 SSD 上流式读，稠密及较小的多模态模型整份常驻。
 
-**十一个 checkpoint 同一时刻只常驻一个模型。** 文本/多模态 checkpoint 整份运行：
+**十二个 checkpoint 同一时刻只常驻一个模型。** 文本/多模态 checkpoint 整份运行：
 不剪枝、不降 top-k、不降精度。常驻模型可通过 OpenAI 兼容 API 使用；启用 `--jev` 后还可
 调用 `POST /v1/systemone`，从一次 prefill 的分布里读出类型化决策，不做 decode。图像、
 视频、音乐和语音管线共用同一常驻槽位，加载前先释放前一个模型。
 
 GLM / DeepSeek / MiniMax 的本机实测 decode 为 3.63 / 2.78 / 1.48 tok/s
-（`--backend metal`，走完整 API 请求）。WeMM 等当前实测数据见 `docs/PERF.md`，
-WeMM 数据汇总在第 3 节。
+（`--backend metal`，走完整 API 请求）。Qwen4 的 GPU 单步路径实测 800 token 上
+34.34–34.97 tok/s、8000 token 上 33.93 tok/s，838 token 的应用侧 prefill 为
+105.4 tok/s。WeMM 等当前实测数据见 `docs/PERF.md`，WeMM 数据汇总在第 3 节。
 
 ## 2. 硬约束（动手前先读，这些不是建议）
 
@@ -35,7 +36,7 @@ WeMM 数据汇总在第 3 节。
   （`Makefile:15-19`）。不引入第三方库、不用 Python、没有运行时权重转换步骤；
   Music3 使用预处理后的 checkpoint 布局。一次性验证工具也写纯 C（`tools/*.c`），
   shell 只负责驱动编译与运行。
-- **十条 checkpoint 路径**：六个文本/多模态后端和四条生成/语音管线共享进程、采样器和
+- **十二条 checkpoint 路径**：七个文本/多模态后端和五条生成/语音管线共享进程、采样器和
   服务器。同一时刻只常驻一个 checkpoint 或管线；切换时先释放旧模型再加载新模型。
   各自持有加载器、前向路径及 prompt 或请求契约。加一个是「再加一条」，不是重写已有路径。
   - GLM-5.3-flash：`spine.c`（常驻权重/内存计划）、`engine.c`（请求→prefill/decode）、
@@ -78,6 +79,22 @@ WeMM 数据汇总在第 3 节。
     走部分接受那条路。校验内核的激活直接从 device 内存读、线程组是 128 线程；它由
     `tools/q35gemab` 做消融测量（`ABL=0..3`、`MODE`、`PF`、`RPF`、`TH`、`NSGV`），边际行的成本
     正是这样被追到激活流量而不是算术上的。§62 是校验与草稿，§63 是这个内核的每行成本。
+  - Qwen4-35B-A3B-FP8：`q4_model.c` / `q4_forward.c` / `q4_engine.c`（+ `q4.h` /
+    `q4_engine.h`），GPU 单步路径在 `q4_gpu.c` / `q4_gpu.m` / `q4_gpu_shader.c`。
+    这是原生 FP8 MoE checkpoint：40 层里 30 层 Gated DeltaNet 递推 + 10 层全注意，
+    256 专家 top-8，专家用 FP8-E4M3（128×128 块缩放）即时反量化到 f32、稠密投影
+    保持 BF16——不剪枝、不重量化成更宽的常驻副本。残差是四流超连接
+    （`hc_count=4`、lowrank 256），第二层带 n-gram（PLE）嵌入，其历史哈希是主机状态。
+    它与 WeMM 共用同一个 Qwen-ViT 塔做文本/图像/视频输入。三处错了不报错、都钉在
+    DECISIONS 里：checkpoint 自带 chat 模板走 `encode_q4()`（工具标记 248058/248059，
+    system 在工具块之前，`<think>` 里无填充换行——套 Qwen3.5 模板会直接乱码，§179）；
+    前缀快照 `q4_prefix_pack` 必须**按状态种类分组**写（先所有递推层 ssm/conv，再所有
+    全注意层 K/V，最后 PLE 环），`PFX_VERSION = 2`（§183/§184）；每层的 norm 小权重
+    不能一次绑一个 buffer——它们在命令缓冲之间变旧、读回成 0，所以 40 层的 norm
+    全放进一个常驻 `G.buf_normall`（约 1.25 MiB，§194）。`--context` 生效上限 262144。
+    decode 装进一个 Metal command buffer、串行 encoder、激活零拷贝；
+    `CWICK_Q4_GPU_STEP=0` 回落 CPU 池，`CWICK_Q4_GPU_CHECK=1` 对比两条路径，
+    `CWICK_Q4_GPU_TIME=1` 打印每步 GPU 时间（§194/§196）。
   - Inkling-2-Mini：`ik.c` / `ik_engine.c` / `ik_prompt.c` / `ik_vision.c`（+ `ik.h`）。
     完整的 24 层、三轮循环模型和视觉塔常驻并 wired；NVFP4/MXFP8 打包专家保持
     常驻，图像 prefill 把激活专家即时反量化到临时 BF16 缓冲，decode 使用打包
@@ -92,7 +109,7 @@ WeMM 数据汇总在第 3 节。
   - 生成/语音：MiniMax-H3-Image（`h3*.c/.m`，`/v1/images/generations` 与
     `/v1/images/edits`）、MiniMax-H3（`h3v*.c/.m`，`/v1/videos`）、MiniMax-Music3
     （`music.c`，`/v1/generate`）、YuE2-3B（`yue2*.c/.m`，`/v1/generate`）、
-    Sophon-Realtime-32B-Tag（`rt_*.c`，`/v1/realtime`）。它们与六个文本/多模态后端
+    Sophon-Realtime-32B-Tag（`rt_*.c`，`/v1/realtime`）。它们与七个文本/多模态后端
     共用同一单常驻槽位。
   接一个新 checkpoint = 新加载器 + 所需反量化 + 新 prompt 或请求契约 + 新内核，
   **不是改一个 config**。
@@ -107,8 +124,8 @@ WeMM 数据汇总在第 3 节。
 
 ### ✅ 已落地
 
-- 十一个 checkpoint 已端到端接通：六个文本/多模态后端（GLM、DeepSeek、MiniMax-M3.1、
-  Qwen3.5-9B、Inkling-2-Mini、WeMM-Video-35BA3B）加 MiniMax-H3-Image、MiniMax-H3、
+- 十二个 checkpoint 已端到端接通：七个文本/多模态后端（GLM、DeepSeek、MiniMax-M3.1、
+  Qwen3.5-9B、Qwen4-35B-A3B-FP8、Inkling-2-Mini、WeMM-Video-35BA3B）加 MiniMax-H3-Image、MiniMax-H3、
   MiniMax-Music3、YuE2-3B、Sophon-Realtime-32B-Tag。都走 `/v1/models` 和同一套校验后切换路径，
   同一时刻只常驻一个。DeepSeek 在已验证链路中逐位一致；GLM 走 `doctor` 结构校验
   （见 `docs/PRECISION*.md`）。
@@ -124,9 +141,17 @@ WeMM 数据汇总在第 3 节。
   的文本/图像/音频/视频输入。`start.sh wemm` 使用 131072 上下文；GQA/DeltaNet
   状态 ≈5.06 GiB，128 GiB 机器实测 RSS ≈73.6 GiB。附件只收 inline base64/data URL，
   远程 URL fail closed。
+- Qwen4-35B-A3B-FP8 整份运行（原生 FP8 专家 + BF16 稠密，不剪枝、不重量化），
+  走完四条文本接口加 System One。GPU 单步 decode——一个 command buffer、串行
+  encoder、激活零拷贝——实测 800 token 上 34.34–34.97 tok/s、8000 token 上
+  33.93 tok/s；应用侧 prefill 在 838 token 上达 105.4 tok/s（服务端长上下文日志
+  113–117）。三条文本接口逐字节一致，System One 给出结构化决策（p=0.929）。
+  命令缓冲之间变旧的每层 norm buffer 已合并进单个常驻 `G.buf_normall`（§194）；
+  模型驻留指标已接线（§195）；两者在干净生产实例上复核通过（§196）。需要时
+  `CWICK_Q4_GPU_STEP=0` 可回落 CPU 池。
 - WeMM 代表性全链路 prefill 为 27.72–35.25 tok/s，decode 为 12.02–14.38 tok/s；
-  分组短 decode 为 17.30 tok/s。80 tok/s prefill / 40 tok/s decode 目标未达到。
-  256-token prefill chunk 曾达 46.43 tok/s，但因正确性问题被否决，当前未启用。
+  分组短 decode 为 17.30 tok/s。256-token prefill chunk 曾达 46.43 tok/s，
+  但因正确性问题被否决，当前未启用。
 - 内置 Web 输入区支持多张本地图片、多个音频和视频，使用有容量上限的 IndexedDB
   保存 blob，并按顺序在 Chat Completions、Responses、Anthropic Messages 中回放。
   System One 接收有序媒体数组，也可提交带问题和选项的仅含图片选择题。
@@ -198,9 +223,10 @@ WeMM 数据汇总在第 3 节。
   **复用只在 MiniMax 上打开**——在另两个后端强开，答案会变（§44 的表）。
   真正见效的是抬高块上限（550 token：109.3 → 95.5 s）；把 prompt 均匀切两半反而慢 4%，
   那个变体留在 `CWICK_JEV_CHUNK_EVEN=1` 后面。
-- 上下文：`--context` 是 KV 容量，`serve` 默认 131072。`start.sh` 对 GLM/DeepSeek
-  用 500000，MiniMax/Inkling 用 32768，Qwen3.5/WeMM 用 131072
-  （MiniMax/Inkling 的 KV 是 2.3 KiB/位置/层，500K 要 64 GiB）。
+- 上下文：`--context` 是 KV 容量，`serve` 默认 131072。`start.sh` 对 GLM/DeepSeek/
+  WeMM/Qwen4 用 500000，MiniMax/Inkling 用 32768，Qwen3.5 用 131072
+  （MiniMax/Inkling 的 KV 是 2.3 KiB/位置/层，500K 要 64 GiB）。Qwen4 接受 500000
+  的设置，但生效上限是 262144。
 - 思考强度：关/低/中/高/超高/极致 → 0/512/2048/8192/16384/32768，
   **上限由引擎自己执行**（到顶时把闭合标记写进输出和上下文）。
   **请求不带思考字段时默认「关」**（`server.c` 的 `CWICK_THINK_DEFAULT_LEVEL`），
@@ -217,10 +243,11 @@ WeMM 数据汇总在第 3 节。
   `MM_CHUNK` / `DS_CHUNK` = 1024，典型决策 prompt 就是**一块**，满块在 60 层上要
   140–200 s，所以必须按层打，否则单块 prompt 几分钟 0 行），decode 的每步行与
   定期进度行都分 `decode(thinking)` / `decode(content)` / `decode(tools)`。
-  阶段提示会推给全部六个文本/多模态后端（`engine.c`：DS / MiniMax / Qwen3.5 /
-  GLM / Inkling / WeMM），切换行还带刚结束那一段的速率。Qwen3.5 的 prompt 以
+  阶段提示会推给全部七个文本/多模态后端（`engine.c`：DS / MiniMax / Qwen3.5 /
+  Qwen4 / GLM / Inkling / WeMM），切换行还带刚结束那一段的速率。Qwen3.5 的 prompt 以
   `<think>\n` 结尾，
-  所以开标记要用 4 token 窗口找（§56）。
+  所以开标记要用 4 token 窗口找（§56）。Qwen4 自带 chat 模板（`encode_q4()`），
+  与 Qwen3.5 的不同——两者不要互用（§179）。
 - `/v1/metrics`：vLLM 命名，槽位忙时照样能读。
 - 控制台（`webui.c` + `src/webui_embed.c`）：对话 / 应用 / 模型 / 日志 / 设置五个 tab；
   对话页**三种方言都支持**（`/v1/chat/completions`、`/v1/responses`、`/v1/messages`，
@@ -271,8 +298,8 @@ WeMM 数据汇总在第 3 节。
 
 ### 实测边界与否决过的改动
 
-- 当前启用的 WeMM 路径就是第 3 节的代表性速率；80/40 tok/s 目标未达到，更快的
-  256-token chunk 未通过正确性检查。
+- 当前启用的 WeMM 路径就是第 3 节的代表性速率；更快的 256-token chunk
+  未通过正确性检查。
 - DeepSeek 的专家缓存 **不要** wire：实测更慢（wire 之后命中率不变、步时变长）。
 - MiniMax 上 GPU：在这些形状上实测更慢，不是换个 backend 开关就能用。
 
@@ -289,13 +316,14 @@ src/
   moe.c            路由 + 专家 GEMV/GEMM
   sample.c         采样（t<=0 argmax；top_k → top_p → 抽样，HF 顺序）
   pfx.c            前缀缓存快照（磁盘 KV checkpoint）
-  models.c         十一个 checkpoint 的模型发现 + 对外别名
+  models.c         十二个 checkpoint 的模型发现 + 对外别名
   tokenizer.c      BPE；log.c 日志；logcap.c 环形缓冲（/v1/logs）
   mem.c / pool.c   内存与 NEON 线程池；prof.c 分相计时（CWICK_PROFILE=1）
   metal*.c/.m      Metal 内核与零拷贝 arena
   ds_*.c           DeepSeek 后端（FP4 专家、FP8 attention、prompt 模板）
   mm_*.c           MiniMax 后端（NVFP4 专家、bf16 GQA、<mm:think> 标记）
   q35_*.c/.m       Qwen3.5 稠密 BF16 后端、GPU decode 与 shader
+  q4_*.c/.h/.m     Qwen4 原生 FP8 MoE 后端、单 command buffer 的 GPU decode 与 shader
   ik_*.c           Inkling loop MoE、打包专家、prompt 与视觉塔
   wemm_*.c/.h/.m   WeMM Qwen3.5-MoE、prompt/media、ViT、Whisper/Q-Former、原生解码
   h3*.c/.m         MiniMax-H3-Image 管线
@@ -316,7 +344,7 @@ docs/             架构、存储、性能、决策、服务端、精度、DeepS
 tests/test_cwick.c 完整回归套件
 tools/            独立 C 探针：内核基准、分层测试、模型运行器；
                  musicprobe（Music3）、wemmprobe 与 wemmmediaprobe（WeMM）
-start.sh          推荐入口：前缀缓存 + web + 局域网 + 六个文本/模型别名 + 四条管线目录
+start.sh          推荐入口：前缀缓存 + web + 局域网 + 七个文本/模型别名 + 四条管线目录
                   + 密码
 ```
 
@@ -409,3 +437,10 @@ GEMM，近似并列的 argmax 会翻转（`short` -> `shorter`）。默认关闭
   `CWICK_PFX_MIN_TOKENS` 32；排错时把两轮渲染后的 prompt 逐字节 `cmp`，比读代码快。
 - 输出看着不对，先找**可信基线**再怀疑内核：曾把"批式 prefill 乱码"查了半天，
   实际是贪心解码在重复 30 次的 prompt 上复读（`mechanical, mechanical,,`）。
+- Qwen4 的 chat 模板与 Qwen3.5 **不同**，尽管共用 WeMM 编码器
+  （`wemm_prompt_opts.q4` 由 `model_id_uses_q4()` 置位后走 `encode_q4()`）。
+  套 Qwen3.5 模板会输出乱码；`<tool_call>` 是 token 248058（§179）。
+  前缀快照必须**按状态种类分组**写，不按层序（§183/§184）。
+- Qwen4 首个 decode 分叉是**每层 norm 小 buffer 在命令缓冲之间变旧**、读回成 0。
+  把 40 层 norm 全放进一个常驻 MTLBuffer（`G.buf_normall`，§194）；
+  不要一次绑一个 buffer 反复重绑。

@@ -235,7 +235,7 @@ static void render_tool_calls(qb *b, json_value *calls) {
 /* ------------------------------------------------------------------ */
 
 void wemm_prompt_opts_default(wemm_prompt_opts *o) {
-    if (o) o->thinking = true;
+    if (o) { o->thinking = true; o->q4 = false; o->effort = NULL; }
 }
 
 bool wemm_prompt_is_toolcall(const char *text) {
@@ -249,9 +249,139 @@ static int role_is(json_value *m, const char *want) {
     return r && strcmp(r, want) == 0;
 }
 
+/* ---- Qwen4's own chat template --------------------------------------
+ * The checkpoint's encoder writes the tool preamble with a single compact
+ * example and no <IMPORTANT> tail, puts system content BEFORE the tools,
+ * uses a real `tool` turn instead of a user turn with <tool_response>, and
+ * opens <think> with no padding newline in adaptive mode. Its tokenizer
+ * maps <tool_call> / </tool_call> to dedicated ids, so the exact bytes of
+ * the preamble matter. This branch is Qwen4-only; WeMM keeps the layout
+ * above unchanged. */
+static const char Q4_TOOLS_HEAD[] =
+    "# Tools\n\n"
+    "You may call one or more functions to assist with the user query.\n\n"
+    "You are provided with function signatures within <tools></tools> XML tags:\n"
+    "<tools>";
+static const char Q4_TOOLS_TAIL[] =
+    "\n</tools>\n\n"
+    "If you choose to call a function, use exactly this format:\n"
+    "<tool_call>\n"
+    "<function={function-name}>\n"
+    "<parameter={parameter-name}>\n"
+    "{parameter-value}\n"
+    "</parameter>\n"
+    "</function>\n"
+    "</tool_call>";
+
+static const char *q4_effort(const char *level) {
+    if (!level || !*level) return NULL;
+    if (!strcmp(level, "关") || !strcmp(level, "none") ||
+        !strcmp(level, "off")) return "off";
+    if (!strcmp(level, "低")) return "low";
+    if (!strcmp(level, "中") || !strcmp(level, "高")) return "high";
+    if (!strcmp(level, "超高") || !strcmp(level, "极致")) return "xhigh";
+    return NULL;
+}
+
+static char *encode_q4(json_value *messages, json_value *tools,
+                       const wemm_prompt_opts *opts, size_t *out_len,
+                       cwick_error *err) {
+    size_t nmsg = (messages && messages->kind == JSON_ARRAY) ? messages->count : 0;
+    int has_tools = tools && tools->kind == JSON_ARRAY && tools->count > 0;
+    qb b = {0};
+    int media_index = 0;
+
+    qb sys = {0};
+    const char *eff = q4_effort(opts->effort);
+    if (eff) qb_putf(&sys, "Reasoning effort is set to %s.", eff);
+    size_t nsys = 0;
+    if (nmsg) {
+        json_value *m = cwick_json_array_at(messages, 0);
+        if (m && m->kind == JSON_OBJECT &&
+            (role_is(m, "system") || role_is(m, "developer"))) {
+            if (sys.len) qb_puts(&sys, "\n\n");
+            render_content(&sys, cwick_json_get(m, "content"), 0, NULL);
+            nsys = 1;
+        }
+    }
+    if (has_tools || sys.len) {
+        qb_puts(&b, IM_START "system\n");
+        if (sys.len) qb_puts(&b, sys.p);
+        if (has_tools) {
+            if (sys.len) qb_puts(&b, "\n\n");
+            qb_puts(&b, Q4_TOOLS_HEAD);
+            for (size_t i = 0; i < tools->count; i++) {
+                json_value *t = cwick_json_array_at(tools, i);
+                char *s = t ? cwick_json_write(t) : NULL;
+                qb_putf(&b, "\n%s", s ? s : "{}");
+                free(s);
+            }
+            qb_puts(&b, Q4_TOOLS_TAIL);
+        }
+        qb_puts(&b, IM_END "\n");
+    }
+    free(sys.p);
+
+    for (size_t i = nsys; i < nmsg; i++) {
+        json_value *m = cwick_json_array_at(messages, i);
+        if (!m || m->kind != JSON_OBJECT) continue;
+        if (role_is(m, "system") || role_is(m, "developer")) continue;
+        json_value *content = cwick_json_get(m, "content");
+        if (role_is(m, "user")) {
+            qb_puts(&b, IM_START "user\n");
+            render_content(&b, content, 1, &media_index);
+            qb_puts(&b, IM_END "\n");
+        } else if (role_is(m, "assistant")) {
+            /* Every historical turn carries one tight think block, even when
+             * the client stored reasoning inline in `content`. */
+            qb_puts(&b, IM_START "assistant\n" T_OPEN);
+            char *inline_reason = NULL;
+            const char *reason = NULL;
+            json_value *rc = cwick_json_get(m, "reasoning_content");
+            if (rc && rc->kind == JSON_STRING) reason = rc->string;
+            else if (content && content->kind == JSON_STRING && content->string &&
+                     strstr(content->string, T_CLOSE)) {
+                const char *close = strstr(content->string, T_CLOSE);
+                size_t n = (size_t)(close - content->string);
+                inline_reason = cwick_xmalloc(n + 1);
+                memcpy(inline_reason, content->string, n);
+                inline_reason[n] = '\0';
+                reason = inline_reason;
+            }
+            if (reason) qb_puts_trimmed(&b, reason);
+            qb_puts(&b, T_CLOSE);
+            free(inline_reason);
+            if (content && content->kind == JSON_STRING && content->string &&
+                strstr(content->string, T_CLOSE)) {
+                const char *rest = strstr(content->string, T_CLOSE) + strlen(T_CLOSE);
+                while (*rest == '\n' || *rest == '\r') rest++;
+                qb_puts_trimmed(&b, rest);
+            } else render_content(&b, content, 1, &media_index);
+            render_tool_calls(&b, cwick_json_get(m, "tool_calls"));
+            qb_puts(&b, IM_END "\n");
+        } else if (role_is(m, "tool")) {
+            qb_puts(&b, IM_START "tool\n");
+            render_content(&b, content, 1, &media_index);
+            qb_puts(&b, "\n" IM_END "\n");
+        }
+    }
+    qb_puts(&b, IM_START "assistant\n" T_OPEN);
+    if (!opts->thinking) qb_puts(&b, T_CLOSE);
+
+    if (b.oom) {
+        free(b.p);
+        cwick_error_set(err, CWICK_ERR_MEMORY, "out of memory rendering the prompt");
+        return NULL;
+    }
+    if (out_len) *out_len = b.len;
+    return b.p;
+}
+
 char *wemm_prompt_encode(json_value *messages, json_value *tools,
                         const wemm_prompt_opts *opts, size_t *out_len,
                         cwick_error *err) {
+    if (opts && opts->q4)
+        return encode_q4(messages, tools, opts, out_len, err);
     wemm_prompt_opts dflt;
     if (!opts) { wemm_prompt_opts_default(&dflt); opts = &dflt; }
     size_t nmsg = (messages && messages->kind == JSON_ARRAY) ? messages->count : 0;

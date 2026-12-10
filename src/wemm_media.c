@@ -1063,12 +1063,9 @@ static int media_process_video(wemm_model *m, const cwick_tokenizer *tok,
         goto fail;
     }
     visual_rows = time * rows_per_frame;
-    if (video.audio.samples && video.audio.count > 0) {
-        if (!m->audio) {
-            cwick_error_set(err, CWICK_ERR_UNSUPPORTED,
-                            "WeMM audio tower is not initialized");
-            goto fail;
-        }
+    /* A text+vision model (e.g. Qwen4) has no audio tower: drop the track and
+     * keep the visual frames instead of failing the whole attachment. */
+    if (m->audio && video.audio.samples && video.audio.count > 0) {
         audio_duration = (double)video.audio.count / WEMM_AUDIO_SAMPLE_RATE;
         if (media_pad_audio(&video.audio, err) != 0) goto fail;
         audio_rows = wemm_audio_token_count((size_t)video.audio.count);

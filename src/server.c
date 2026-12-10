@@ -361,6 +361,8 @@ typedef struct {
      * storing the snapshot its prefill just produced. */
     pthread_mutex_t pfx_mtx;
     int64_t pfx_block;       /* checkpoint stride during a long prefill */
+    /* See cwick_server_options.tool_temperature; 0 = inherit the checkpoint. */
+    float tool_temperature;
     bool verbose;
     bool trace;            /* print prompts / outputs / tool calls */
     bool web;              /* serve the built-in chat UI at `/` */
@@ -1076,8 +1078,14 @@ static bool model_id_uses_wemm(const char *id) {
            strncasecmp(id, "WeMM-Video-35BA3B", 18) == 0;
 }
 
+/* Qwen4-MoE-FP8 carries the same Qwen-ViT visual stack and ChatML prompt
+ * format as WeMM, so it shares the media prompt/generation path. */
+static bool model_id_uses_q4(const char *id) {
+    return id && strncasecmp(id, "qwen4_moe", 9) == 0;
+}
+
 static bool model_id_supports_media(const char *id) {
-    return model_id_uses_ik(id) || model_id_uses_wemm(id);
+    return model_id_uses_ik(id) || model_id_uses_wemm(id) || model_id_uses_q4(id);
 }
 
 static int validate_body(json_value *root, gen_request *gr, char *errbuf,
@@ -1364,7 +1372,12 @@ static int validate_body(json_value *root, gen_request *gr, char *errbuf,
                     if (!image && !audio && !video) continue;
                     bool wemm = model_id_uses_wemm(model_id) ||
                                 model_id_uses_wemm(cur ? cur->id : NULL);
-                    if (!media_ok || ((audio || video) && !wemm) ||
+                    bool q4 = model_id_uses_q4(model_id) ||
+                              model_id_uses_q4(cur ? cur->id : NULL);
+                    /* WeMM understands audio+video; Qwen4 understands image+video
+                     * (its video frames are decoded, the audio track is dropped). */
+                    bool bad_kind = audio ? !(wemm) : (video && !(wemm || q4));
+                    if (!media_ok || bad_kind ||
                         (strcmp(mr->string, "system") == 0 ||
                          strcmp(mr->string, "developer") == 0)) {
                         snprintf(errbuf, errcap,
@@ -2593,6 +2606,57 @@ static const char *anth_think_level(json_value *thinking, char *err, size_t cap,
     return "极致";
 }
 
+/* The current Anthropic Messages API carries the reasoning-depth knob in
+ * `output_config.effort` (low/medium/high/xhigh/max), usually alongside a
+ * `thinking: {"type":"adaptive"}` block. Fold it onto the same 思考强度
+ * ladder; the resolver already knows every spelling. `format` is the
+ * structured-output half of the object and is not implemented, so it gets a
+ * named 400 rather than a silent ignore. */
+static const char *anth_output_config_level(json_value *oc, char *err,
+                                            size_t cap, bool *ok) {
+    *ok = true;
+    if (!oc || oc->kind == JSON_NULL) return NULL;
+    if (oc->kind != JSON_OBJECT) {
+        snprintf(err, cap, "`output_config` must be an object");
+        *ok = false;
+        return NULL;
+    }
+    static const char *allowed[] = { "effort", "format", NULL };
+    for (size_t i = 0; i < oc->count; i++) {
+        const char *k = oc->members[i].key;
+        bool found = false;
+        for (const char **a = allowed; *a; a++)
+            if (strcmp(k, *a) == 0) { found = true; break; }
+        if (!found) {
+            snprintf(err, cap, "unsupported field `output_config.%s`", k);
+            *ok = false;
+            return NULL;
+        }
+    }
+    json_value *fmt = cwick_json_get(oc, "format");
+    if (fmt && fmt->kind != JSON_NULL) {
+        snprintf(err, cap, "`output_config.format` (structured outputs) is "
+                 "not supported");
+        *ok = false;
+        return NULL;
+    }
+    json_value *ev = cwick_json_get(oc, "effort");
+    if (!ev || ev->kind == JSON_NULL) return NULL;
+    if (ev->kind != JSON_STRING) {
+        snprintf(err, cap, "`output_config.effort` must be a string");
+        *ok = false;
+        return NULL;
+    }
+    const char *level = NULL, *effort = NULL;
+    if (!cwick_thinking_effort_resolve(ev->string, &level, &effort)) {
+        snprintf(err, cap, "`output_config.effort` must be one of "
+                 "low/medium/high/xhigh/max (or none/off)");
+        *ok = false;
+        return NULL;
+    }
+    return level;
+}
+
 static int anthropic_parse(json_value *root, gen_request *gr,
                            const char *model_id, const cwick_model_entry *cur,
                            char *errbuf, size_t errcap) {
@@ -2601,7 +2665,7 @@ static int anthropic_parse(json_value *root, gen_request *gr,
     static const char *allowed[] = {
         "model", "messages", "system", "max_tokens", "temperature", "top_p",
         "top_k", "stop_sequences", "stream", "tools", "tool_choice",
-        "thinking", "metadata", "service_tier", NULL,
+        "thinking", "output_config", "metadata", "service_tier", NULL,
     };
     if (root->kind != JSON_OBJECT) {
         snprintf(errbuf, errcap, "request body must be a JSON object");
@@ -2728,6 +2792,17 @@ static int anthropic_parse(json_value *root, gen_request *gr,
         free(synth.p);
         return 400;
     }
+    /* On the newer Anthropic contract thinking is adaptive and the depth
+     * lives in output_config.effort; that field therefore overrides the
+     * level implied by `thinking` alone. */
+    bool ocok = true;
+    const char *oc_level = anth_output_config_level(
+        cwick_json_get(root, "output_config"), errbuf, errcap, &ocok);
+    if (!ocok) {
+        free(synth.p);
+        return 400;
+    }
+    if (oc_level) level = oc_level;
     if (level) {
         char *jl = cwick_json_stringify(level);
         sbuf_putf(&synth, ",\"reasoning_effort\":%s", jl);
@@ -3072,17 +3147,35 @@ static void trace_request(server_ctx *srv, const gen_request *gr) {
     if (!srv->trace) return;
     const char *tag = req_tag(gr->rid);
     if (gr->tools.present) {
-        char Decl[192];
+        /* Tool *definitions* are request configuration, not tool calls.
+         * Printing each full schema as a log block cost ~400 lines per
+         * request with a 23-tool client and made keyword audits of the serve
+         * log meaningless (schemas contain words like "error" and "warn").
+         * One line with the names keeps the useful signal; the full schemas
+         * remain available behind an explicit gate. */
+        if (getenv("CWICK_TRACE_TOOL_SCHEMAS")) {
+            char Decl[192];
+            for (size_t i = 0; i < gr->tools.count; i++) {
+                snprintf(Decl, sizeof(Decl), "%s tool #%zu", tag, i + 1);
+                cwick_log_block(CWICK_LOG_TRACE, Decl, gr->tools.items[i].json,
+                                4096, 4);
+            }
+        }
+        char names[768];
+        size_t used = 0;
+        names[0] = '\0';
         for (size_t i = 0; i < gr->tools.count; i++) {
-            snprintf(Decl, sizeof(Decl), "%s tool #%zu", tag, i + 1);
-            cwick_log_block(CWICK_LOG_TRACE, Decl, gr->tools.items[i].json, 4096, 4);
+            int n = snprintf(names + used, sizeof(names) - used, "%s%s",
+                             i ? ", " : "", gr->tools.items[i].name);
+            if (n <= 0 || (size_t)n >= sizeof(names) - used) break;
+            used += (size_t)n;
         }
         char msg[256];
         msg[0] = '\0';
         if (strcmp(gr->tools.choice, "named") == 0)
             snprintf(msg, sizeof(msg), ", forced=%s", gr->tools.forced);
-        CWICK_TRAC(tag, "tools declared: %zu (tool_choice=%s%s)", gr->tools.count,
-                  gr->tools.choice, msg);
+        CWICK_TRAC(tag, "tools declared: %zu (tool_choice=%s%s) names=[%s]",
+                   gr->tools.count, gr->tools.choice, msg, names);
     }
     if (gr->is_chat) {
         if (gr->system) cwick_log_block(CWICK_LOG_TRACE, req_tag(gr->rid),
@@ -4285,10 +4378,29 @@ static void stream_flush(stream_ctx *sc, bool final) {
     if (sc->split.tool_mode) stream_tool_progress(sc, final);
 }
 
+/* CWICK_DUMP_IDS=<path>: append the id of every generated token to that file,
+ one request per line. Diagnostic only, and the answer to a question the text
+ alone cannot settle: when a character goes missing from the wire, did the
+ model emit a different id, or did we lose the id we had? Decoding the same
+ ids with an independent reference decoder tells the two apart. */
+static void dump_token_id(const char *req_id, uint32_t token, int64_t index) {
+    static FILE *f = NULL;
+    static bool opened = false;
+    if (!opened) {
+        opened = true;
+        const char *p = getenv("CWICK_DUMP_IDS");
+        if (p && *p) f = fopen(p, "a");
+    }
+    if (!f) return;
+    if (index == 0) fprintf(f, "\n%s:", req_id && *req_id ? req_id : "?");
+    fprintf(f, " %u", token);
+    fflush(f);
+}
+
 /* One engine token -> bytes appended to the answer -> deltas on the wire. */
 static bool stream_sink(void *user, uint32_t token, int64_t index) {
-    (void)index;
     stream_ctx *sc = user;
+    dump_token_id(sc->idbuf, token, index);
     if (sc->dead) return false;
 
     /* vLLM's TTFT is "request arrived -> first token on the wire". Here the
@@ -4548,14 +4660,50 @@ static void stream_error(stream_ctx *sc, const char *message) {
 }
 
 /* A post-generation failure (malformed tool call, unmet tool_choice, ...) can
- * surface after the SSE head and some deltas are already on the wire. Report it
- * in-band and swallow the error, so the caller does not append an HTTP error
- * body to a live stream. Returns true when it reported the error itself. */
+ * surface after the SSE head and some deltas are already on the wire. Report
+ * it in-band and tell the outer dispatcher with this thread-local flag, so it
+ * neither appends a second HTTP error body nor counts the turn as a success.
+ * The error itself is deliberately kept set: clearing it made the dispatcher
+ * see CWICK_OK and bump request_success_total for a failed request. One
+ * thread serves one request, so a thread-local cannot cross two requests. */
+static __thread bool tl_inband_error;
+
 static bool stream_report_error(stream_ctx *sc, bool streaming, cwick_error *err) {
     if (!streaming || !sc->started) return false;
     stream_error(sc, cwick_error_message(err));
-    cwick_error_clear(err);
+    tl_inband_error = true;
     return true;
+}
+
+/* A post-generation refusal ("malformed tool call", unmet tool_choice, ...)
+ * is otherwise undiagnosable: the parser's error says what it expected, not
+ * what the model wrote, and the failure path deliberately does not log the
+ * answer. Emit the tail of the raw detokenized output at INFO so a normal
+ * serve log is enough to tell a truncated budget from a bad closing tag.
+ * One escaped line: control bytes become \n / \r / \t / \xNN, the cut is
+ * moved back to a UTF-8 boundary, and at most 512 characters are kept. */
+static void log_failed_generation_tail(const char *tag, const char *text,
+                                       int64_t n_tokens) {
+    if (!text || !*text) return;
+    enum { TAIL = 512 };
+    const size_t len = strlen(text);
+    size_t start = len > TAIL ? len - TAIL : 0;
+    while (start > 0 && ((unsigned char)text[start] & 0xC0u) == 0x80u) start--;
+    char esc[TAIL * 4 + 1];
+    size_t n = 0;
+    for (size_t i = start; i < len && n + 5 < sizeof(esc); i++) {
+        unsigned char c = (unsigned char)text[i];
+        if (c == '\n') { esc[n++] = '\\'; esc[n++] = 'n'; }
+        else if (c == '\r') { esc[n++] = '\\'; esc[n++] = 'r'; }
+        else if (c == '\t') { esc[n++] = '\\'; esc[n++] = 't'; }
+        else if (c < 0x20 || c == 0x7f)
+            n += (size_t)snprintf(esc + n, sizeof(esc) - n, "\\x%02x", c);
+        else esc[n++] = (char)c;
+    }
+    esc[n] = '\0';
+    CWICK_INFO(tag, "failed generation tail: %lld tokens, %zu chars of text, "
+               "last %zu: %s%s",
+               (long long)n_tokens, len, len - start, start ? "…" : "", esc);
 }
 
 /* True while the peer is still there.
@@ -4888,7 +5036,12 @@ static void pfx_save_now(void *user, cwick_prefix_state *s) {
             int64_t twin = 0;
             if (pc->eng && P == pc->nids && P >= 2) {
                 twin = P - 1;
-                if (pc->srv && pc->srv->think_open_id >= 0) {
+                /* Qwen4 captured its snapshot inside prefill at exactly
+                 * nids-1; a marker-based twin would name a different, never
+                 * captured position. */
+                const cwick_model_spec *tw_sp = cwick_engine_spec(pc->eng);
+                const bool tw_q4 = tw_sp && model_id_uses_q4(tw_sp->model_type);
+                if (!tw_q4 && pc->srv && pc->srv->think_open_id >= 0) {
                     int64_t from = P - 1 - 8;
                     if (from < 0) from = 0;
                     for (int64_t k = P - 1; k >= from; k--)
@@ -4964,6 +5117,13 @@ static void pfx_save_generated(server_ctx *srv, cwick_engine *eng,
                                const uint32_t *gen, int64_t ngen,
                                const char *tag) {
     if (!srv->pfx || !ids || !gen || nids <= 0 || ngen <= 0) return;
+    /* Qwen4's GDN/conv/PLE recurrence is one-way: after generation the state
+     * is past every prompt token and cannot be rewound to `total`. Only the
+     * snapshot taken inside prefill at that exact position is valid. */
+    {
+        const cwick_model_spec *gs = cwick_engine_spec(eng);
+        if (gs && model_id_uses_q4(gs->model_type)) return;
+    }
     /* The key length is the engine's own position, not nids + ngen: the
      * prefill's logits already predict the first generated token, so a
      * generation of n tokens runs n-1 forwards and the last token emitted has
@@ -5075,7 +5235,8 @@ static bool model_uses_ik_template(const cwick_engine *eng) {
 
 static bool model_uses_wemm_template(const cwick_engine *eng) {
     const cwick_model_spec *spec = eng ? cwick_engine_spec(eng) : NULL;
-    return spec && model_id_uses_wemm(spec->model_type);
+    return spec && (model_id_uses_wemm(spec->model_type) ||
+                    model_id_uses_q4(spec->model_type));
 }
 
 static cwick_status wemm_chat_encode(cwick_engine *eng,
@@ -5112,6 +5273,9 @@ static cwick_status wemm_chat_encode(cwick_engine *eng,
     wemm_prompt_opts_default(&opts);
     const think_level *tl = effort_level ? think_level_find(effort_level) : NULL;
     opts.thinking = tl ? tl->thinks : true;
+    const cwick_model_spec *wspec = cwick_engine_spec(eng);
+    opts.q4 = wspec && model_id_uses_q4(wspec->model_type);
+    opts.effort = effort_level;
     char *text = wemm_prompt_encode(msgs, tools, &opts, NULL, &pe);
     cwick_json_free(msgs);
     cwick_json_free(tools);
@@ -5127,7 +5291,7 @@ static cwick_status wemm_chat_encode(cwick_engine *eng,
             return err->status;
         }
         gr->wemm_media_ms = now_ms() - media_t0;
-        CWICK_INFO(req_tag(gr->rid), "WeMM media: %d attachment(s), %lld tokens, %.0f ms",
+        CWICK_INFO(req_tag(gr->rid), "vision media: %d attachment(s), %lld tokens, %.0f ms",
                    gr->wemm_media.count,
                    (long long)gr->wemm_media.token_count, gr->wemm_media_ms);
     }
@@ -5340,27 +5504,41 @@ static cwick_status ds_chat_encode(const cwick_tokenizer *tok,
  * temperature 0 (the bundled web app does, and it wants one deterministic
  * answer), and a checkpoint with no generation_config.json or with
  * do_sample=false. */
-static void apply_sampling(cwick_engine *eng, const gen_request *gr) {
+static void apply_sampling(cwick_engine *eng, const gen_request *gr,
+                           float tool_temperature) {
     cwick_sampler_cfg cfg;
     bool from_ckpt = cwick_engine_sampler_checkpoint(eng, &cfg);
     if (!from_ckpt) cwick_sampler_cfg_default(&cfg);
+    const char *src = from_ckpt ? "generation_config.json" : "greedy default";
     if (gr->has_temperature) cfg.temperature = gr->smp.temperature;
     if (gr->has_top_p) cfg.top_p = gr->smp.top_p;
     if (gr->has_top_k) cfg.top_k = gr->smp.top_k;
     if (gr->has_presence) cfg.presence_penalty = gr->smp.presence_penalty;
     if (gr->has_frequency) cfg.frequency_penalty = gr->smp.frequency_penalty;
+    /* Tool traffic does not take the checkpoint's chat temperature. A request
+     * that declares tools and names no temperature would otherwise inherit
+     * Qwen4's 1.00; at 1.00 the model drops or swaps a quote/bracket every
+     * few hundred characters of code, and one wrong character inside a tool
+     * call is self-perpetuating: the call fails, the client resends it, the
+     * model copies its own broken command out of the transcript, forever.
+     * Only a sampling checkpoint is overridden -- a greedy one stays greedy,
+     * and a client that sends its own temperature keeps it. */
+    if (!gr->has_temperature && tool_temperature > 0.0f &&
+        gr->tools.present && cfg.temperature > 0.0f) {
+        cfg.temperature = tool_temperature;
+        src = "tool-call default";
+    }
     /* validate_body already refused out-of-range values; this is the belt to
      * that braces (a config assembled from two sources is a new config). */
     if (!cwick_sampler_cfg_validate(&cfg, NULL, 0)) {
         cwick_sampler_cfg_default(&cfg);
-        from_ckpt = false;
+        src = "greedy default";
     }
     cwick_engine_set_sampler(eng, &cfg);
 
     char sd[96];
     cwick_sampler_describe(&cfg, sd, sizeof(sd));
-    CWICK_INFO(req_tag(gr->rid), "sampling=%s (%s)", sd,
-               from_ckpt ? "generation_config.json" : "greedy default");
+    CWICK_INFO(req_tag(gr->rid), "sampling=%s (%s)", sd, src);
 }
 
 static void run_generation(server_ctx *srv, gen_request *gr, int fd,
@@ -5372,6 +5550,7 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
     int64_t nids = 0;
     cwick_status st;
     double gen_t0 = now_ms();
+    tl_inband_error = false;
 
     /* The slot is granted: this request stops being "waiting". */
     cwick_metrics_request_admit(gr->rid, queue_ms / 1000.0);
@@ -5437,7 +5616,7 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
         st = cwick_tokenizer_encode(srv->tok, gr->prompt, &ids, &nids, err);
     }
     if (st != CWICK_OK) {
-        cwick_metrics_request_error("tokenize");
+        cwick_metrics_request_error_admitted("tokenize");
         free(ids);
         return;
     }
@@ -5487,8 +5666,25 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
     memset(&pfx_cap, 0, sizeof(pfx_cap));
     bool pfx_cap_on = false;
     pfx_store_ctx pfx_ctx;   /* read by the store callback during generation */
-    if (srv->pfx && nids > 1 && !model_uses_ik_template(eng) &&
-        !model_uses_wemm_template(eng)) {
+    /* Qwen4 shares the WEMM chat-template renderer, so the template test below
+     * would keep it out of the cache, but it has its own complete snapshot
+     * (GDN recurrence + full-attn KV + PLE history, kind 4) plus a
+     * position-exact capture: the state is taken at `nids - 1` *inside* the
+     * prefill, so a later request starting with the same tokens is always a
+     * partial hit and exactly one token is left to feed the head. That pair is
+     * what the old exclusion was waiting for ("after prefill cannot be rewound
+     * to the twin position"), and §183 measured it bit-exact -- max |dlogit| =
+     * 0.000000 over the decision readout for three questions over one state.
+     *
+     * Still opt-in: a 5,000-token snapshot is ~100 MB written per turn, which
+     * is a residency/product decision (--prefix-cache-gib), not a correctness
+     * one. CWICK_PFX_Q4=1 turns it on. */
+    const cwick_model_spec *pfx_spec = cwick_engine_spec(eng);
+    const bool pfx_q4 = pfx_spec && model_id_uses_q4(pfx_spec->model_type) &&
+                        getenv("CWICK_PFX_Q4") != NULL;
+    const bool pfx_eligible = !model_uses_ik_template(eng) &&
+        (!model_uses_wemm_template(eng) || pfx_q4);
+    if (srv->pfx && nids > 1 && pfx_eligible) {
         pthread_mutex_lock(&srv->pfx_mtx);
         int64_t P = cwick_pfx_lookup(srv->pfx, ids, nids);
         pfx_hit = P;
@@ -5503,7 +5699,14 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
              * looking for a shorter entry would miss the one that exists. */
             const bool whole = (P >= nids);
             if (cwick_pfx_load(srv->pfx, ids, P, &pfx_cap, &pe) == CWICK_OK) {
-                if (whole && pfx_cap.pos > 0) pfx_cap.pos--;
+                /* Qwen4 cannot rewind its recurrence: a snapshot taken at P
+                 * holds the state after P tokens, so truncating it to P-1
+                 * would replay a state that has already consumed the token
+                 * about to be re-fed. Only the whole-prompt snapshot is
+                 * valid for that backend. */
+                const cwick_model_spec *pfx_sp = cwick_engine_spec(eng);
+                const bool q4_snap = pfx_sp && model_id_uses_q4(pfx_sp->model_type);
+                if (whole && pfx_cap.pos > 0 && !q4_snap) pfx_cap.pos--;
             }
             if (pfx_cap.pos > 0 &&
                 cwick_engine_apply_prefix(eng, &pfx_cap, &pe) == CWICK_OK) {
@@ -5553,6 +5756,15 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
              * filled -- mid-request, not at its end -- so the snapshot is
              * durable even if the generation never completes. */
             cwick_engine_set_prefix_capture(eng, &pfx_cap);
+            /* Qwen4 must capture at the exact twin position while prefill is
+             * there: its GDN/conv/PLE state is a one-way recurrence that the
+             * post-prefill hook would capture one token too late. */
+            CWICK_VERB(req_tag(gr->rid), "pfx q4 check: spec=%s q4=%d nids=%lld",
+                       pfx_spec ? pfx_spec->model_type : "(null)",
+                       pfx_spec && model_id_uses_q4(pfx_spec->model_type),
+                       (long long)nids);
+            if (pfx_spec && model_id_uses_q4(pfx_spec->model_type))
+                cwick_engine_set_prefix_capture_at(eng, nids - 1);
             cwick_engine_set_prefix_capture_done(eng, pfx_save_now, &pfx_ctx);
             /* Long prompts additionally leave a checkpoint behind every
              * CWICK_PFX_BLOCK tokens (default 4096), so a later prompt that
@@ -5573,7 +5785,7 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
      * and neither side alone knows both: the checkpoint's generation_config.json
      * supplies what the request left out, and the request supplies what it
      * insists on. */
-    apply_sampling(eng, gr);
+    apply_sampling(eng, gr, srv->tool_temperature);
 
     cwick_gen_result res;
     memset(&res, 0, sizeof(res));
@@ -5676,7 +5888,7 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
         stream_begin(&sc);
         st = gr->wemm_media.count
             ? cwick_engine_generate_stream_wemm(
-                  eng, ids + pfx_reused, nids - pfx_reused, max_new,
+                  eng, ids, nids, pfx_reused, max_new,
                   gr->wemm_rope_t, gr->wemm_rope_h, gr->wemm_rope_w,
                   &gr->wemm_media, stream_sink, &sc, &res, err)
             : cwick_engine_generate_stream(eng, ids + pfx_reused,
@@ -5700,7 +5912,7 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
         ptk.buf[0] = '\0';
         st = gr->wemm_media.count
             ? cwick_engine_generate_stream_wemm(
-                  eng, ids + pfx_reused, nids - pfx_reused, max_new,
+                  eng, ids, nids, pfx_reused, max_new,
                   gr->wemm_rope_t, gr->wemm_rope_h, gr->wemm_rope_w,
                   &gr->wemm_media, phase_track_sink, &ptk, &res, err)
             : cwick_engine_generate_stream(eng, ids + pfx_reused,
@@ -5735,17 +5947,18 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
     if (st != CWICK_OK) {
         if (!streaming || !sc.started) {
             /* nothing on the wire yet: the caller still owns the error reply */
-            cwick_metrics_request_error("generation");
+            cwick_metrics_request_error_admitted("generation");
             stream_ctx_free(&sc);
             free(ids);
             return;
         }
-        cwick_metrics_request_error("stream_aborted");
+        cwick_metrics_request_error_admitted("stream_aborted");
         /* the SSE head is already sent, so the failure has to be reported
          * in-band; swallow it so the caller does not append a second body */
         stream_error(&sc, cwick_error_message(err));
         snprintf(detail, detail_cap, "stream aborted: %s",
                  cwick_error_message(err));
+        tl_inband_error = true;
         cwick_error_clear(err);
         stream_ctx_free(&sc);
         free(ids);
@@ -5770,7 +5983,7 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
     if (st != CWICK_OK) {
         if (stream_report_error(&sc, streaming, err))
             snprintf(detail, detail_cap, "stream aborted: decode failed");
-        cwick_metrics_request_error("detokenize");
+        cwick_metrics_request_error_admitted("detokenize");
         stream_ctx_free(&sc);
         free(ids);
         cwick_gen_result_free(&res);
@@ -5793,7 +6006,8 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
         if (ik_output_parse(text, &parsed, err) != CWICK_OK) {
             if (stream_report_error(&sc, streaming, err))
                 snprintf(detail, detail_cap, "stream aborted: malformed Inkling output");
-            cwick_metrics_request_error("malformed_model_output");
+            log_failed_generation_tail(req_tag(gr->rid), text, res.n_tokens);
+            cwick_metrics_request_error_admitted("malformed_model_output");
             stream_ctx_free(&sc); free(text); free(ids); cwick_gen_result_free(&res);
             return;
         }
@@ -5809,7 +6023,8 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
                 ik_output_free(&parsed);
                 if (stream_report_error(&sc, streaming, err))
                     snprintf(detail, detail_cap, "stream aborted: undeclared tool");
-                cwick_metrics_request_error("undeclared_tool");
+                log_failed_generation_tail(req_tag(gr->rid), text, res.n_tokens);
+                cwick_metrics_request_error_admitted("undeclared_tool");
                 stream_ctx_free(&sc); free(text); free(reasoning); free(answer);
                 free(ids); cwick_gen_result_free(&res);
                 return;
@@ -5823,7 +6038,8 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
                     ik_output_free(&parsed); cwick_tool_calls_free(calls, ncalls);
                     if (stream_report_error(&sc, streaming, err))
                         snprintf(detail, detail_cap, "stream aborted: malformed tool call");
-                    cwick_metrics_request_error("malformed_tool_call");
+                    log_failed_generation_tail(req_tag(gr->rid), text, res.n_tokens);
+                    cwick_metrics_request_error_admitted("malformed_tool_call");
                     stream_ctx_free(&sc); free(text); free(reasoning); free(answer);
                     free(ids); cwick_gen_result_free(&res);
                     return;
@@ -5899,7 +6115,8 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
         if (cwick_tools_extract(answer, &calls, &ncalls, &visible, err) != 0) {
             if (stream_report_error(&sc, streaming, err))
                 snprintf(detail, detail_cap, "stream aborted: malformed tool call");
-            cwick_metrics_request_error("malformed_tool_call");
+            log_failed_generation_tail(req_tag(gr->rid), text, res.n_tokens);
+            cwick_metrics_request_error_admitted("malformed_tool_call");
             stream_ctx_free(&sc);
             free(text);
             free(reasoning);
@@ -5923,7 +6140,8 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
                 if (stream_report_error(&sc, streaming, err))
                     snprintf(detail, detail_cap,
                              "stream aborted: undeclared tool");
-                cwick_metrics_request_error("undeclared_tool");
+                log_failed_generation_tail(req_tag(gr->rid), text, res.n_tokens);
+                cwick_metrics_request_error_admitted("undeclared_tool");
                 if (calls) cwick_tool_calls_free(calls, ncalls);
                 stream_ctx_free(&sc); free(text); free(reasoning); free(answer);
                 free(visible); free(ids); cwick_gen_result_free(&res);
@@ -5941,7 +6159,8 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
                 if (stream_report_error(&sc, streaming, err))
                     snprintf(detail, detail_cap,
                              "stream aborted: tool_choice not satisfied");
-                cwick_metrics_request_error("tool_choice");
+                log_failed_generation_tail(req_tag(gr->rid), text, res.n_tokens);
+                cwick_metrics_request_error_admitted("tool_choice");
                 if (calls) cwick_tool_calls_free(calls, ncalls);
                 stream_ctx_free(&sc);
                 free(text);
@@ -5969,7 +6188,8 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
                                 "model emitted undeclared tool `%s`", calls[i].name);
                 if (stream_report_error(&sc, streaming, err))
                     snprintf(detail, detail_cap, "stream aborted: undeclared tool");
-                cwick_metrics_request_error("undeclared_tool");
+                log_failed_generation_tail(req_tag(gr->rid), text, res.n_tokens);
+                cwick_metrics_request_error_admitted("undeclared_tool");
                 cwick_tool_calls_free(calls, ncalls);
                 stream_ctx_free(&sc); free(text); free(reasoning); free(answer);
                 free(visible); free(ids); cwick_gen_result_free(&res);
@@ -5986,7 +6206,8 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
                                 gr->tools.forced);
                 if (stream_report_error(&sc, streaming, err))
                     snprintf(detail, detail_cap, "stream aborted: tool_choice not satisfied");
-                cwick_metrics_request_error("tool_choice");
+                log_failed_generation_tail(req_tag(gr->rid), text, res.n_tokens);
+                cwick_metrics_request_error_admitted("tool_choice");
                 cwick_tool_calls_free(calls, ncalls);
                 stream_ctx_free(&sc); free(text); free(reasoning); free(answer);
                 free(visible); free(ids); cwick_gen_result_free(&res);
@@ -12151,6 +12372,23 @@ static void handle_client(server_ctx *srv, int fd, uint64_t rid) {
     double ttft_ms = 0.0;
     run_generation_hold(srv, &gr, fd, detail, sizeof(detail), slot, queue_ms,
                         &res, &ttft_ms, &gen_err);
+    if (tl_inband_error) {
+        /* The SSE stream already carried the error frame and [DONE]; there is
+         * nobody left to send an HTTP error body to. run_generation() counted
+         * the failure and released the running gauge, so do NOT fall through
+         * to request_finish() here -- that was the double count. */
+        tl_inband_error = false;
+        cwick_gen_result_free(&res);
+        slot_release(srv, slot);
+        free(gr.prompt);
+        free(gr.system);
+        free(gr.user);
+        free(gr.reasoning_effort);
+        free(gr.tools_block);
+        free_request(&gr);
+        cwick_tools_free_set(&gr.tools);
+        DONE(200);
+    }
     if (gen_err.status != CWICK_OK) {
         /* Two generation failures belong to the client or to shutdown, not to
          * the server: a prompt that does not fit the context window is a 400,
@@ -12423,6 +12661,15 @@ cwick_status cwick_server_run(cwick_engine *eng, const cwick_server_options *opt
     { const char *be = getenv("CWICK_PFX_BLOCK");
       if (be && *be) { int64_t v = atoll(be);
                        if (v >= 0) srv.pfx_block = v; } }
+    /* Temperature for tool traffic that names none; see
+     * cwick_server_options.tool_temperature. 0.6 is what the checkpoint's own
+     * card recommends for coding and agentic use, against the 1.00 its
+     * generation_config ships for chat. */
+    srv.tool_temperature = opt->tool_temperature > 0.0f ? opt->tool_temperature
+                                                        : 0.6f;
+    { const char *te = getenv("CWICK_TOOL_TEMPERATURE");
+      if (te && *te) { double v = atof(te);
+                       if (v >= 0.0 && v <= 2.0) srv.tool_temperature = (float)v; } }
     {
         const char *dir = opt->prefix_cache_dir;
         if (!dir || !*dir) dir = getenv("CWICK_PREFIX_CACHE_DIR");

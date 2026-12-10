@@ -1,11 +1,12 @@
-# 架构 —— 一个 C 进程，六个文本/多模态 checkpoint，一台 Mac
+# 架构 —— 一个 C 进程，七个文本/多模态 checkpoint，一台 Mac
 
 <p align="center"><a href="ARCHITECTURE.md">English</a> · <a href="ARCHITECTURE.zh-CN.md">简体中文</a></p>
 
 CWICK 在一台 Apple Silicon Mac 上运行**完整、未剪枝**的 checkpoint：GLM-5.3-flash
 （≈306 GiB）、DeepSeek-V4.1-Flash-1017（≈475 GiB）、MiniMax-M3.1-Flash（≈233 GiB）、
-Qwen3.5-9B（≈18 GiB）、Inkling-2-Mini（≈18.18 GiB）和 WeMM-Video-35BA3B
-（≈67.39 GiB，完整 BF16）—— 一个二进制、没有辅助进程、没有运行时转换步骤。图像、视频、
+Qwen3.5-9B（≈18 GiB）、Qwen4-35B-A3B-FP8（≈56 GiB）、Inkling-2-Mini（≈18.18 GiB）
+和 WeMM-Video-35BA3B（≈67.39 GiB，完整 BF16）—— 一个二进制、没有辅助进程、没有运行时
+转换步骤。图像、视频、
 音乐与实时语音管线共用同一个进程和常驻槽位。本文档把每个 C 组件映射到它所实现的
 那部分模型，并说明哪些部分是共用的、哪些只属于某一个后端。
 
@@ -19,13 +20,13 @@ Qwen3.5-9B（≈18 GiB）、Inkling-2-Mini（≈18.18 GiB）和 WeMM-Video-35BA3
 ## 模型契约
 
 `model.c` 读取惰性 JSON，校验每一个性能关键的维度，并在打开任何权重数据之前就 fail
-closed。四条质量守卫对六个文本/多模态 checkpoint 都成立：
+closed。四条质量守卫对七个文本/多模态 checkpoint 都成立：
 
 - `tie_word_embeddings` 必须为 false；
 - `num_experts_per_token` 完全按模型的定义使用（top-k 绝不缩减），并且每个 expert
   都必须存在于语料之中；
 - 缺一个分片就是拒绝启动，而不是悄悄跑一个小一号的模型；
-- dtype 与块大小按后端分别校验，不做假设：六个 checkpoint 并不共用同一套量化方案。
+- dtype 与块大小按后端分别校验，不做假设：七个 checkpoint 并不共用同一套量化方案。
 
 ## 后端
 
@@ -38,12 +39,17 @@ closed。四条质量守卫对六个文本/多模态 checkpoint 都成立：
 | DeepSeek-V4.1 | `ds_model.c` `ds_quant.c` `ds_ops.c` `ds_engine.c` `ds_prompt.c` | 专家 FP4-E2M1 + E8M0，attention FP8 + block scale | 压缩 MLA + indexer |
 | MiniMax-M3.1 | `mm_model.c` `mm_engine.c` `mm_prompt.c`（+ `mm.h`） | NVFP4 专家、FP8 稠密 | bf16 GQA，4 个 KV 头 |
 | Qwen3.5-9B | `q35_model.c` `q35_engine.c` `q35_prompt.c` `q35_gpu.c` `q35_gpu.m` `q35_shader.c` | 稠密 BF16 | 24 Gated DeltaNet + 8 GQA |
+| Qwen4-35B-A3B-FP8 | `q4_model.c` `q4_forward.c` `q4_engine.c` `q4_gpu.c` `q4_gpu.m` `q4_gpu_shader.c`（+ `q4.h`） | 原生 FP8-E4M3 路由专家（128×128 块缩放、即时反量化）+ BF16 稠密、四流超连接、PLE n-gram + 共用 Qwen-ViT 塔 | 30 Gated DeltaNet + 10 全注意，256 专家 top-8；GPU decode 装进一个 command buffer |
 | Inkling-2-Mini | `ik.c` `ik_engine.c` `ik_prompt.c` `ik_vision.c`（+ `ik.h`） | 打包 NVFP4/MXFP8 专家 + 视觉塔 | 循环 attention + 视觉 |
 | WeMM-Video-35BA3B | `wemm_model.c` `wemm_engine.c` `wemm_prompt.c` `wemm_media.c` `wemm_vision.c` `wemm_audio.c` `wemm_decode.m`（+ `wemm*.h`） | 完整 BF16，≈67.39 GiB | 30 Gated DeltaNet + 10 GQA；256 专家，top-8 |
 
-`pfx.c`、`stream.c`、`sample.c`、`tokenizer.c`、`tools.c` 以及服务端是六者共用的；
-加载器、精度处理、prompt 模板与内核按家族区分。任意时刻只常驻一个 checkpoint 或
-生成/语音管线；校验通过的切换会先释放旧引擎及其状态，再装载替换模型。
+`pfx.c`、`stream.c`、`sample.c`、`tokenizer.c`、`tools.c` 以及服务端是七者共用的；
+加载器、精度处理、prompt 模板与内核按家族区分。Qwen4 的 chat 模板是自带的
+（`encode_q4()`，由 `wemm_prompt_opts.q4` 选中），不能与 Qwen3.5 的互换；其前缀快照
+按状态种类分组写，而非按层序（DECISIONS §179/§183）。它的 decode 把 40 层、两类
+注意力、MoE 与输出头全编码进一个 Metal command buffer；所有层的 norm 共用一个常驻
+buffer，不会在命令缓冲之间变旧（§194）。任意时刻只常驻一个 checkpoint 或生成/语音
+管线；校验通过的切换会先释放旧引擎及其状态，再装载替换模型。
 
 ## WeMM-Video-35BA3B
 

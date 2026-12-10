@@ -346,10 +346,23 @@ static cwick_status tokenizer_load_impl(const char *dir,
     if (cwick_read_file(vpath, &text, &len) == 0)
         return load_legacy_pair(tok, dir, text, len, mpath, err);
 
-    /* ---- real HF layout: tokenizer.json at the model root ---- */
+    /* ---- real HF layout: tokenizer.json at the model root. Some checkpoints
+     * (Qwen4-FP8) ship a custom Python tokenizer at the root and keep the
+     * plain HF BPE under tokenizer-compat/; prefer whichever has a real BPE. ---- */
     char tpath[1152];
     cwick_path_join(tpath, sizeof(tpath), dir, "tokenizer.json");
-    if (cwick_read_file(tpath, &text, &len) == 0) {
+    if (cwick_read_file(tpath, &text, &len) != 0) {
+        char compat[1152];
+        cwick_path_join(compat, sizeof(compat), dir, "tokenizer-compat");
+        cwick_path_join(tpath, sizeof(tpath), compat, "tokenizer.json");
+        if (cwick_read_file(tpath, &text, &len) != 0) {
+            cwick_path_join(vpath, sizeof(vpath), compat, "vocab.json");
+            cwick_path_join(mpath, sizeof(mpath), compat, "merges.txt");
+            if (cwick_read_file(vpath, &text, &len) == 0)
+                return load_legacy_pair(tok, compat, text, len, mpath, err);
+        }
+    }
+    if (text && len) {
         json_value *root = cwick_json_parse(text, len, err);
         free(text);
         if (!root || root->kind != JSON_OBJECT) {

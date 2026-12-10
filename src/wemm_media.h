@@ -45,6 +45,12 @@ typedef struct wemm_media_batch {
 
 typedef struct {
     bool thinking;
+    /* Qwen4 ships its own chat template. Sharing the other checkpoint's
+     * prompt with it changes the tool DSL preamble, the system/tool turn
+     * order and the think-block prefix, so the model answers prose instead
+     * of emitting a call. WeMM keeps the original layout. */
+    bool q4;
+    const char *effort;      /* canonical cwick level, for the Qwen4 preamble */
 } wemm_prompt_opts;
 
 void wemm_media_batch_init(wemm_media_batch *batch);

@@ -59,6 +59,51 @@ int q35_gpu_supports_n(int n);
  * to overwrite. Returns 1 on success, 0 when there was no such slot. */
 int q35_gpu_commit_rows(int j);
 
+/* The Metal runtime the step is encoded into. q4_gpu.m appends its own
+ * kernels to the same command buffer rather than opening a second one: the
+ * whole point of the single-buffer step is that a decode pays one
+ * commit+wait, and two encoders would pay two. Both return NULL when the
+ * backend is down, and the encoder is NULL whenever no begin() is open. */
+void    *q35m_device(void);
+void    *q35m_encoder(void);
+
+/* Diagnostic: a buffer-scope barrier before every dispatch, gated on
+ * CWICK_Q4_GPU_BARRIER. The schedule assumes back-to-back dispatches in one
+ * encoder are ordered by construction; this turns that assumption into
+ * something measurable by making every dependency explicit. It costs a
+ * pipeline drain per kernel, so it is a probe, not a setting. */
+void q35m_barrier_auto(void);
+
+/* End the encoder and open a new one on the same command buffer: a cheap
+ * serialisation point at a true hazard, without a second commit. */
+int q35m_reopen(void);
+
+/* How many Metal buffer objects this runtime currently owns. A step that
+ * binds its whole weight set needs to keep this well under Metal's
+ * per-command-buffer resource budget (a step that crosses it fails at commit
+ * with kIOGPUCommandBufferCallbackErrorOutOfMemory), so the count is worth
+ * printing when a schedule grows. */
+int q35m_keep_count(void);
+
+/* The CPU-visible base of a buffer resolve() handed out. Used by the golden
+ * comparison in q4_gpu.c: a kernel argument can be the right buffer at the
+ * wrong offset, and only reading the bytes back says which. */
+const void *q35m_contents(void *buf);
+int q35m_buf_write(void *buf, size_t off, const void *p, size_t len);
+
+/* Adopt a read-only range for a kernel: zero-copy above CWICK_MTL_COPY_KIB
+ * (default 64 KiB), a private copy below it. Small no-copy views over the
+ * checkpoint mapping lose their pages after the first command buffer that
+ * reads them on this macOS, so everything small goes by value. Only ever use
+ * this for memory the GPU will not write: a copy does not propagate back. */
+int q35m_bind_copy(const void *p, size_t len, void **buf, size_t *off);
+
+/* Distinct no-copy wraps handed out so far. A number that keeps growing while
+ * the model is loaded means the wrap cache is missing and the same pages are
+ * being wrapped more than once, which breaks ordering inside a command
+ * buffer -- see the note on the cache. */
+int q35m_wrap_count(void);
+
 #ifdef __cplusplus
 }
 #endif

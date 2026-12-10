@@ -24,6 +24,11 @@ typedef struct wemm_vision wemm_vision;
  * pruned, quantized further, or copied out of BF16/F32 storage. */
 wemm_vision *wemm_vision_open(const char *root, const cwick_safetensors *saf,
                               cwick_error *err);
+/* Same tower, but accepts a different top-level model_type (Qwen4 ships an
+ * identical visual stack under `qwen4_moe`). Geometry stays strictly checked. */
+wemm_vision *wemm_vision_open_typed(const char *root,
+                                    const cwick_safetensors *saf,
+                                    const char *want_type, cwick_error *err);
 void wemm_vision_close(wemm_vision *v);
 
 /* Number of merged embeddings for an already-resized frame, or -1 when either

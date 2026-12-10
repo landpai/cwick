@@ -96,6 +96,7 @@ void cwick_metrics_request_finish(int64_t prompt_tokens, int64_t gen_tokens,
 /* A request that never produced a body (busy, bad JSON, engine reset
  * failure). Still counted so `requests_total` matches the access log. */
 void cwick_metrics_request_error(const char *kind);
+void cwick_metrics_request_error_admitted(const char *kind);
 
 /* A finished request that generated tokens but delivered neither content nor
  * a tool call — the generation stopped inside its thinking block, so `content`

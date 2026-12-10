@@ -85,6 +85,7 @@ bool cwick_model_served_alias(const char *root, char *out, size_t cap) {
         {"MiniMax-Music3", "MiniMax-Music3"},
         {"Sophon-Realtime-32B-Tag", "Sophon-Realtime-32B-Tag"},
         {"Inkling-2-Mini", "Inkling-2-Mini"},
+        {"Qwen4-35B-A3B-FP8", "Qwen4-35B-A3B-FP8"},
         {"WeMM-Video-35BA3B", "WeMM-Video-35BA3B"},
         /* The Qwen3.5 hybrid's config.json carries a training-run artifact as
          * its inner model_type ("qwen3_5_text") — that string is the kernel
@@ -384,6 +385,8 @@ bool cwick_model_type_supported(const char *mt) {
     /* Inkling-2: banked attention residual, a re-run core, NVFP4 experts,
      * plus the vision tower that feeds the three chat endpoints. */
     if (TYPE_HAS_PREFIX(mt, "inkling2")) return true;
+    /* Qwen4-MoE-FP8 hybrid: Gated DeltaNet + QSA + hyper-connections + PLE. */
+    if (TYPE_HAS_PREFIX(mt, "qwen4_moe")) return true;
     if (strcmp(mt, "glm5_next") == 0 ||
         strcmp(mt, "glm-5.3-flash") == 0) return true;
     /* Full-duplex speech: a listening decoder plus a speaking stack, driven by

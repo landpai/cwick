@@ -11,6 +11,7 @@ TOKENS=64
 REPEAT=3
 LOG=""
 IMAGE=""
+PROMPT_FILE=""
 TEMPERATURE=0
 STREAM=1
 
@@ -23,6 +24,7 @@ while [ $# -gt 0 ]; do
         --repeat) REPEAT=$2; shift 2 ;;
         --log) LOG=$2; shift 2 ;;
         --image) IMAGE=$2; shift 2 ;;
+        --prompt-file) PROMPT_FILE=$2; shift 2 ;;
         --temperature) TEMPERATURE=$2; shift 2 ;;
         --no-stream) STREAM=0; shift ;;
         *) echo "apibench: unknown option '$1'" >&2; exit 2 ;;
@@ -32,6 +34,9 @@ done
 PROMPT='Memory bandwidth is the rate at which a processor can move data to and from its main memory. Latency is the time one access takes. They are independent: a machine can have short latency and narrow bandwidth, or the reverse. Streaming kernels are limited by bandwidth, pointer-chasing kernels by latency. Summarize the distinction in one sentence.'
 if [ -n "$IMAGE" ]; then
     PROMPT='Describe the main subject and colors in this image in one sentence.'
+elif [ -n "$PROMPT_FILE" ]; then
+    [ -f "$PROMPT_FILE" ] || { echo "apibench: prompt file not found: $PROMPT_FILE" >&2; exit 2; }
+    PROMPT=$(cat "$PROMPT_FILE")
 fi
 
 command -v curl >/dev/null 2>&1 || { echo "apibench: curl is required" >&2; exit 2; }
@@ -59,7 +64,7 @@ fi
 [ -n "$MODEL" ] || { echo "apibench: cannot determine the resident model" >&2; exit 1; }
 
 json_quote() {
-    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/.*/"&"/'
+    printf '%s' "$1" | tr '\n' ' ' | sed 's/\\/\\\\/g; s/"/\\"/g; s/.*/"&"/'
 }
 
 PROMPT_JSON=$(json_quote "$PROMPT")
@@ -139,7 +144,7 @@ printf '%-10s %-3s %9s %9s %5s %8s %5s %9s %9s\n' \
 : > "$TMP/rows"
 
 run_one() {
-    ep=$1; body=$2; run=$3
+    ep=$1; run=$2
     case "$ep" in
         chat) path=/v1/chat/completions ;;
         responses) path=/v1/responses ;;
@@ -154,7 +159,7 @@ run_one() {
         --trace-ascii "$TMP/trace" --trace-time \
         -w '%{time_starttransfer} %{time_total} %{http_code} %{size_download}' \
         ${AUTH:+-H "$AUTH"} -X POST "$HOST$path" \
-        -H 'Content-Type: application/json' -d "$body")
+        -H 'Content-Type: application/json' --data-binary @"$TMP/req.json")
     header_ms=$(echo "$out" | awk '{printf "%.0f", $1 * 1000}')
     total=$(echo "$out" | awk '{printf "%.0f", $2 * 1000}')
     code=$(echo "$out" | awk '{print $3}')
@@ -193,10 +198,10 @@ run_one() {
 
 i=1
 while [ "$i" -le "$REPEAT" ]; do
-    run_one chat "$(chat_body)" "$i"
-    run_one responses "$(resp_body)" "$i"
-    run_one messages "$(msg_body)" "$i"
-    run_one systemone "$(jev_body)" "$i"
+    chat_body > "$TMP/req.json"; run_one chat "$i"
+    resp_body > "$TMP/req.json"; run_one responses "$i"
+    msg_body  > "$TMP/req.json"; run_one messages "$i"
+    jev_body  > "$TMP/req.json"; run_one systemone "$i"
     i=$((i + 1))
 done
 

@@ -1304,3 +1304,37 @@ piano-only 120 秒校准耗时 **756.33 秒**，但仅 **49 分**、削波 104 �
 权重与 1.44 GiB 分块工作区。服务启动前主机已有 2.92/4.00 GiB swap 在用，且生命周期
 compressor 计数非零；cwick 以 no-swap 模式运行并 wire 自己的常驻权重，没有修改主机级
 VM 设置。两份产物的浏览器自动播放都到达 `currentTime=10`、`duration=10`、`ended=true`。
+
+## Qwen4-35B-A3B-FP8：GPU 单步 decode 全链路（2026-12-10）
+
+这个原生 FP8 MoE checkpoint 整份运行：40 层里 30 层 Gated DeltaNet 递推 + 10 层全注意，
+256 专家 top-8，专家用 FP8-E4M3 即时反量化、稠密投影保持 BF16，四流超连接，第二层
+带 n-gram（PLE）嵌入。不剪枝、不重量化成更宽的常驻副本。它与 WeMM 共用同一个
+Qwen-ViT 塔做文本/图像/视频输入，并用自带的 chat 模板（`encode_q4()`；
+`wemm_prompt_opts.q4`，DECISIONS §179）。
+
+decode 路径把 40 层、两类注意力、MoE 与输出头全编码进**一个** Metal command buffer，
+串行 encoder、激活零拷贝。按层拆成多个 command buffer 实测是亏的：一次 commit+wait
+约 84 us，光超连接混合器每 token 就有 80 次，40 层就是 8–15 ms 的纯往返延迟。
+
+| 请求 | 输入 | decode | prefill | 说明 |
+|---|---|---|---|---|
+| 800 token 文本 | chat | 34.34–34.97 tok/s | — | GPU 单步；热轮 200+ 步 |
+| 8000 token 文本 | chat | 33.93 tok/s | — | 同一二进制、同一常驻槽位 |
+| 838 token prefill | chat | — | 105.4 tok/s | 应用侧口径；服务端 `prefill done:` 日志长上下文 113–117 |
+| 三条文本接口 | chat/responses/messages | — | — | HTTP 200，输出逐字节一致，2124 字符、括号 37/37、`charset=UTF-8` |
+| 结构化决策 | systemone，criteria 对象 | — | — | `choice:"a"`，p=0.929 |
+
+GPU 路径首个 decode 分叉，是一组每层的 norm 小 buffer 在命令缓冲边界之后变旧、
+读回成 0 —— `1 + w` 的 RMSNorm 里丢了 `w`，token id 开始出错（生成的 HTML 少括号）。
+修法是把 40 层的 norm 全合并进一个常驻 MTLBuffer `G.buf_normall`（约 1.25 MiB），
+用偏移索引取代逐层重绑（DECISIONS §194）。模型驻留指标此前读到 0，是因为只给另两个
+后端接了线，现已正确报 1（§195）。两处修复都在干净重启的生产实例上复核过：上表数字
+来自那次干净运行，不是热缓存带过来的（§196）。
+
+`CWICK_Q4_GPU_STEP=0` 回落 CPU 池路径（16.55–16.89 tok/s），
+`CWICK_Q4_GPU_CHECK=1` 对比两条路径，`CWICK_Q4_GPU_TIME=1` 打印每步 GPU 时间。
+前缀快照按状态种类分组写（先所有递推层 ssm/conv，再所有全注意层 K/V，最后 PLE 环），
+`PFX_VERSION = 2`；`CWICK_PFX_Q4=1` 让同前缀的下一轮命中快照（3573 token 的第二轮
+32.0 秒 → 1.4 秒、输出逐字节一致）。用 `tools/qtest.sh` 与 `tools/systemone-bench.sh` 复现。
+

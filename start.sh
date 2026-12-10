@@ -80,26 +80,33 @@ case "$1" in
         # below the 80% memory ceiling on the 128 GiB target machine.
         ROOT=./models/tencent/WeMM-Video-35BA3B
         CTX=500000 ;;
+    q4|qwen4|Qwen4-35B-A3B-FP8)
+        # 35B-A3B MoE, 56 GiB on disk (FP8 routed experts, BF16 everything
+        # else). Text + image + video through the Qwen-ViT tower, which is
+        # byte-identical to WeMM's. Weights are faulted in and wired whenever
+        # the 80% ceiling allows; otherwise the mapping streams from SSD.
+        ROOT=./models/Qwen/Qwen4-35B-A3B-FP8
+        CTX=500000 ;;
     yue2|music)
         # Keep WeMM resident for App5 source-audio captioning and quality review;
         # both music backends are registered for lazy hot switching.
-        ROOT=./models/tencent/WeMM-Video-35BA3B
+        ROOT=./models/m-a-p/
         CTX=500000 ;;
     ""|ds|deepseek|deepSeek-v4.1-flash-1017)
         ROOT=./models/deepseek-ai/DeepSeek-V4.1-Flash-1017
         CTX=500000 ;;
     *)
-        echo "unknown model '$1' (want glm-5.3-flash, deepSeek-v4.1-flash-1017, MiniMax-M3.1-Flash, qwen3.5-9b, WeMM-Video-35BA3B or yue2)" >&2
+        echo "unknown model '$1' (want glm-5.3-flash, deepSeek-v4.1-flash-1017, MiniMax-M3.1-Flash, qwen3.5-9b, WeMM-Video-35BA3B, Qwen4-35B-A3B-FP8 or yue2)" >&2
         exit 2 ;;
 esac
 
-CWICK_SEED=42 CWICK_H3_WIRE=1 ./cwick serve --root "$ROOT" --host 0.0.0.0 --lan --web --jev --port 8001 \
+CWICK_Q4_GPU_TIME=1 CWICK_Q4_PF_XGEMM_GPU=1 CWICK_Q4_PF_XGPU=1 CWICK_Q4_PF_GPUGEMM=1 CWICK_Q4_ATTN_PARA_MIN=0 CWICK_SEED=42 CWICK_H3_WIRE=1 CWICK_PFX_Q4=1 ./cwick serve --root "$ROOT" --host 0.0.0.0 --lan --web --jev --port 8001 \
     --verbose --backend metal --trace \
     --rt ./models/adventists-ai/Sophon-Realtime-32B-Tag \
     --img ./models/MiniMaxAI/MiniMax-H3-Image \
     --videos ./models/MiniMaxAI/MiniMax-H3 \
     --music ./models/m-a-p/YuE2-3B \
-    --context "$CTX"  --max-tokens 50000 \
+    --context "$CTX"  --max-tokens 50000 --warmup 32 \
     --prefix-cache-dir ./pfxcache --password "${CWICK_PASSWORD:-cwick-local}" \
     --store ./dbs/  \
     --models-dir ./models/ \

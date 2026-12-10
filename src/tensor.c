@@ -66,7 +66,12 @@ void cwick_gemm_f32(float *out, int64_t rows, int64_t k, int64_t cols,
 /* tensor is. That is what keeps the fp32 compute path inside a        */
 /* bounded memory budget while the weights stream off the SSD.         */
 /* ------------------------------------------------------------------ */
-#define CWICK_DEQ_TILE 128 /* columns of W dequantized per pass */
+#ifndef CWICK_DEQ_TILE
+/* 256 columns per dequantisation pass: measured 41.6 vs 40.0 tok/s on
+ * Qwen4's 339-token prefill (byte-identical greedy output); 512 ties 256
+ * while doubling the fp32 arena. Affects only multi-row GEMM, not GEMV. */
+#define CWICK_DEQ_TILE 256 /* columns of W dequantized per pass */
+#endif
 
 #if defined(__aarch64__) && !defined(CWICK_DISABLE_NEON_DEQ)
 #include <arm_neon.h>
@@ -185,6 +190,29 @@ void cwick_gemv_bf16(float *out, int64_t k, int64_t cols, const float *in,
     cwick_pool_for(cols, &a, gemv_bf16_range);
 }
 
+/* Same column kernel, deliberately without the pool. Small projections pay
+ * more in fork/join than the 100-300 us of arithmetic they contain; the
+ * caller decides the threshold. */
+void cwick_gemv_bf16_serial(float *out, int64_t k, int64_t cols,
+                            const float *in, const void *w_bf16) {
+    if (k <= 0 || cols <= 0) return;
+    gemv_arg a;
+    a.w = w_bf16; a.in = in; a.out = out; a.k = k; a.cols = cols;
+    gemv_bf16_range(&a, 0, cols);
+}
+
+/* Force the pool even when the row count is below CWICK_POOL_MIN_WORK. A
+ * 256-row x 8192 BF16 matrix is 4 MiB: one core is bandwidth-starved while
+ * twelve split it into ~340 KiB slices. */
+void cwick_gemv_bf16_parallel(float *out, int64_t k, int64_t cols,
+                              const float *in, const void *w_bf16) {
+    if (k <= 0 || cols <= 0) return;
+    gemv_arg a;
+    a.w = w_bf16; a.in = in; a.out = out; a.k = k; a.cols = cols;
+    cwick_pool_init();
+    cwick_pool_for_items(cols, &a, gemv_bf16_range);
+}
+
 typedef struct {
     const cwick_gemv_bf16_item *items;
     int n;
@@ -231,6 +259,32 @@ void cwick_gemv_bf16_group(const cwick_gemv_bf16_item *items, int n) {
     gemv_bf16_group_arg a = {items, n, prefix};
     cwick_pool_init();
     cwick_pool_for(total, &a, gemv_bf16_group_range);
+    if (prefix != local_prefix) free(prefix);
+}
+
+/* Same group, forced parallel. The default threshold sends a 260-row HC
+ * pair to the calling thread, which is exactly the case where twelve cores
+ * are worth the broadcast. */
+void cwick_gemv_bf16_group_parallel(const cwick_gemv_bf16_item *items, int n) {
+    if (!items || n <= 0) return;
+    int64_t local_prefix[64];
+    int64_t *prefix = n <= 64 ? local_prefix :
+                       cwick_xmalloc(((size_t)n + 1) * sizeof(int64_t));
+    prefix[0] = 0;
+    int64_t total = 0;
+    for (int i = 0; i < n; i++) {
+        if (items[i].k <= 0 || items[i].cols <= 0 ||
+            !items[i].in || !items[i].w_bf16 || !items[i].out ||
+            items[i].cols > INT64_MAX - total) {
+            if (prefix != local_prefix) free(prefix);
+            return;
+        }
+        total += items[i].cols;
+        prefix[i + 1] = total;
+    }
+    gemv_bf16_group_arg a = {items, n, prefix};
+    cwick_pool_init();
+    cwick_pool_for_items(total, &a, gemv_bf16_group_range);
     if (prefix != local_prefix) free(prefix);
 }
 
@@ -649,6 +703,26 @@ static void gemv_fp8_rows_range(void *argp, int64_t c0, int64_t c1) {
     }
 }
 
+static void gemv_fp8_init(void);
+
+/* No-dispatch leaf for callers that already own a worker pool. Qwen4's
+ * grouped prefill MoE maps one worker to (expert, column) and loops over the
+ * tokens sharing that expert inside this function, so the FP8 weight column
+ * stays in L1 for the whole group. The arithmetic is literally the same
+ * gemv_fp8_rows_range() body used by cwick_gemv_fp8_rows; the only change is
+ * who owns the dispatch. */
+void cwick_gemv_fp8_rows_sub(float *out, int64_t rows, int64_t k, int64_t cols,
+                             int64_t c0, int64_t c1, const float *in,
+                             const void *w_fp8, const float *scale_inv,
+                             int64_t ncb) {
+    if (rows <= 0 || k <= 0 || cols <= 0 || !scale_inv || c1 <= c0) return;
+    gemv_fp8_init();
+    gemv_fp8_rows_arg a;
+    a.w = (const uint8_t *)w_fp8; a.scale_inv = scale_inv; a.in = in; a.out = out;
+    a.k = k; a.cols = cols; a.ncb = ncb; a.rows = rows;
+    gemv_fp8_rows_range(&a, c0, c1);
+}
+
 /* Opt-in: send the batched prefill GEMV to the GPU.
  *
  * The CPU path below is a fork-join over `cols` with NEON dot products, and
@@ -724,9 +798,11 @@ void cwick_gemv_fp8_rows(float *out, int64_t rows, int64_t k, int64_t cols,
     cwick_pool_for(cols, &a, gemv_fp8_rows_range);
 }
 
-void cwick_gemv_fp8(float *out, int64_t k, int64_t cols, const float *in,
-                   const void *w_fp8, const float *scale_inv, int64_t ncb) {
-    if (k <= 0 || cols <= 0 || !scale_inv || ncb <= 0) return;
+/* Both FP8 entry points (full matrix and the sub-row slice Qwen4's routed
+ * experts use) share this one-time setup. Registering the atexit dump here
+ * rather than inside cwick_gemv_fp8 matters: Qwen4 calls only gemv_fp8_sub,
+ * so before this helper CWICK_GEMV_STATS silently did nothing for it. */
+static void gemv_fp8_init(void) {
     fp8_lut_init();
     if (g_fp8_neon < 0)
         g_fp8_neon = cwick_env_true("CWICK_GEMV_SCALAR") ? 0 : 1;
@@ -734,6 +810,12 @@ void cwick_gemv_fp8(float *out, int64_t k, int64_t cols, const float *in,
         g_fp8_stats = cwick_env_true("CWICK_GEMV_STATS") ? 1 : 0;
         if (g_fp8_stats) atexit(fp8_stats_dump);
     }
+}
+
+void cwick_gemv_fp8(float *out, int64_t k, int64_t cols, const float *in,
+                   const void *w_fp8, const float *scale_inv, int64_t ncb) {
+    if (k <= 0 || cols <= 0 || !scale_inv || ncb <= 0) return;
+    gemv_fp8_init();
     uint64_t tfp8 = g_fp8_stats ? cwick_prof_ns() : 0;
     gemv_fp8_arg a;
     a.w = (const uint8_t *)w_fp8; a.scale_inv = scale_inv; a.in = in;
@@ -754,9 +836,7 @@ void cwick_gemv_fp8_sub(float *out, int64_t k, int64_t cols, int64_t c0, int64_t
                        const float *in, const void *w_fp8, const float *scale_inv,
                        int64_t ncb) {
     if (k <= 0 || cols <= 0 || !scale_inv || ncb <= 0 || c1 <= c0) return;
-    fp8_lut_init();
-    if (g_fp8_neon < 0)
-        g_fp8_neon = cwick_env_true("CWICK_GEMV_SCALAR") ? 0 : 1;
+    gemv_fp8_init();
     gemv_fp8_arg a;
     a.w = (const uint8_t *)w_fp8; a.scale_inv = scale_inv; a.in = in;
     a.out = out; a.k = k; a.cols = cols; a.ncb = ncb;

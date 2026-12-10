@@ -19,8 +19,8 @@ The name is the picture: a wick is the narrow thread that lets a large body of
 wax burn. Here the wax is an 18–475 GiB weight bank on the SSD, and the wick is
 the few gigabytes per token that actually cross the bus.
 
-Eleven checkpoints are supported end to end today — not by design a closed list,
-but each needs its own loader, quantizers, prompt renderer and kernels. Six are
+Twelve checkpoints are supported end to end today — not by design a closed list,
+but each needs its own loader, quantizers, prompt renderer and kernels. Seven are
 text/multimodal models; the other five are the image, video, two music and speech
 pipelines:
 
@@ -32,13 +32,14 @@ pipelines:
 | **DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic** (Qwen3.5-9B) | ≈18 GiB, 4 shards | 32 layers: 24 Gated DeltaNet + 8 GQA, dense BF16, no experts | hybrid linear attention; the only dense text model, held wholly in RAM, and the fastest |
 | **Inkling-2-Mini** | ≈18.18 GiB, 1 shard | 24 stored layers, loop core run 3×, 128 experts top-8, NVFP4/MXFP8 + vision tower | complete text+image understanding with packed experts resident in 18.19 GiB |
 | **WeMM-Video-35BA3B** | ≈67.39 GiB, 17 shards, full BF16 | Qwen3.5-MoE text backbone: 40 layers (30 Gated DeltaNet + 10 GQA), 256 experts top-8; 27-layer ViT vision tower; Whisper + Q-Former audio tower; native video decode | text+image+audio+video understanding |
+| **Qwen4-35B-A3B-FP8** | ≈56 GiB, 33 shards, FP8 routed experts + BF16 dense | 40 layers: 30 linear-attention (Gated DeltaNet) + 10 full attention, 256 experts top-8, hyper-connections (count 4 / lowrank 256), PLE n-gram; the same Qwen-ViT tower as WeMM | text+image+video understanding; the native FP8 checkpoint, run whole |
 | **MiniMax-H3-Image** | ≈190 GiB, two trees | Qwen3-VL conditioner → 50-layer DiT → tiled ViT VAE | text-to-image and image editing behind the OpenAI image API |
 | **MiniMax-H3** | ≈72 GiB resident (Ref2VA subset) | 50-layer DiT (hidden 5376, 24 video latents) → tiled video VAE + audio VAE → mp4 | text- and reference-image-to-video behind the async `/v1/videos` job API |
 | **MiniMax-Music3** | ≈27.01 GiB wired | Qwen3 global LM → RVQ depth decoder → flow DiT → Flow-VAE → 32 kHz stereo | text-to-music and reference-latent cover behind async `/v1/generate` |
 | **YuE2-3B** | ≈6.76 GiB BF16 + ≈0.49 GiB FP32 decoder | 28-layer Mixture-of-Transformers: ABC/codec AR → 64-channel flow-matching NAR → Oobleck VAE | lyrics/ABC-conditioned instrumental and vocal music at 48 kHz stereo |
 | **Sophon-Realtime-32B-Tag** | ≈42 GiB | 64-layer FP8 thinker → talker → flow + HiFT, 24 kHz | full-duplex speech over a WebSocket, hearing and speaking in the same turn |
 
-One model is resident at a time across **all eleven checkpoints**: the image, video,
+One model is resident at a time across **all twelve checkpoints**: the image, video,
 music and speech pipelines are hot-switched through the same `/v1/models/switch`
 as the text/multimodal backends, and each releases the previous pipeline before
 loading. The quality rule is not negotiable and is enforced at load time for the
@@ -56,6 +57,7 @@ instead of quietly running a smaller model.
 - [Quick Start](#quick-start)
 - [Usage](#usage)
   - [Text + image with Inkling-2-Mini](#text--image-with-inkling-2-mini)
+  - [Qwen4 text + image + video input](#qwen4-text--image--video-input)
   - [WeMM multimodal input](#wemm-multimodal-input)
   - [Music generation with MiniMax-Music3 and YuE2-3B](#music-generation-with-minimax-music3-and-yue2-3b)
 - [Configuration](#configuration)
@@ -146,8 +148,10 @@ benchmark command — which is the actual point. A verdict is a file, not a feel
   compressor off the pages every token touches.
 * **Smaller Macs** work through the same path — SSD streaming is not a fallback
   mode, it is how every model larger than RAM runs.
-* **Metal** accelerates GLM, DeepSeek, Qwen3.5, Inkling-2-Mini and WeMM (expert
-  GEMV, batched projections and packed Inkling experts) and is the default on Apple
+* **Metal** accelerates GLM, DeepSeek, Qwen3.5, Inkling-2-Mini, Qwen4 and WeMM
+  (expert GEMV, batched projections, packed Inkling experts, Qwen4's batched
+  experts and lm_head; on Qwen4 Metal is a measured parity, not a decode win)
+  and is the default on Apple
   Silicon; `--backend cpu` forces the CPU path. At startup it raises the GPU
   wired-memory ceiling to 80% of RAM
   and wires the inference state — KV cache, indexer pools, recurrent state — so
@@ -174,6 +178,8 @@ client (curl / coding agent / desktop chat app / web console / WebSocket)
         │              ├── MiniMax-M3.1   : mm_model.c  mm_prompt.c
         │              ├── Qwen3.5-9B     : q35_model.c  q35_prompt.c  q35_gpu.c
         │              ├── Inkling-2-Mini : ik.c  ik_engine.c  ik_prompt.c  ik_vision.c
+        │              ├── Qwen4-35B-A3B-FP8 : q4_model.c  q4_forward.c  q4_engine.c
+        │              │        └── wemm_vision.c + wemm_media.c  (shared Qwen-ViT, image+video frames)
         │              └── WeMM-Video-35BA3B : wemm_model.c  wemm_engine.c  wemm_prompt.c
         │                       └── wemm_vision.c  wemm_audio.c  wemm_media.c  wemm_decode.m
         │                            native image/audio/video decode → ordered media embeddings
@@ -210,7 +216,7 @@ state on this machine
 - **The web console is compiled in** (`src/webui_embed.c`), so `--web` needs no
   assets on disk and no second process; the apps are files under `apps/`, served
   by the same server and stored in sqlite.
-- **One model resident at a time across all eleven checkpoints.** That is a bandwidth
+- **One model resident at a time across all twelve checkpoints.** That is a bandwidth
   decision, not a missing feature: two generations would halve each other's
   cache. Switching to the image, video, music or speech model releases the
   text/multimodal engine first, and switching back releases it again.
@@ -221,9 +227,9 @@ state on this machine
 
 - macOS on Apple Silicon, and `clang`. Nothing else — see
   [Supported hardware](#supported-hardware) for the memory design point.
-- A checkpoint: ~18 GiB (Qwen3.5 or Inkling-2-Mini), ~67.39 GiB (WeMM),
-  ~233 GiB (MiniMax), ~306 GiB (GLM) or ~475 GiB (DeepSeek) of SSD free for
-  text/multimodal models; the image model needs ~190 GiB, the video model ~72 GiB
+- A checkpoint: ~18 GiB (Qwen3.5 or Inkling-2-Mini), ~56 GiB (Qwen4),
+  ~67.39 GiB (WeMM), ~233 GiB (MiniMax), ~306 GiB (GLM) or ~475 GiB (DeepSeek)
+  of SSD free for text/multimodal models; the image model needs ~190 GiB, the video model ~72 GiB
   resident (Ref2VA subset; the full root holds both partitions), MiniMax-Music3
   ~27.01 GiB wired, YuE2-3B ~6.76 GiB plus its ~0.49 GiB companion decoder,
   and the speech model ~42 GiB. Download each as published — there is no
@@ -266,6 +272,14 @@ For the text+image model:
     --include '*.safetensors' '*.json' -j 2
 ```
 
+For the native-FP8 text+image+video model:
+
+```sh
+./download_model.sh Qwen/Qwen4-35B-A3B-FP8 \
+    -o ./models/Qwen/Qwen4-35B-A3B-FP8 \
+    --include '*.safetensors' '*.json' -j 2
+```
+
 For the full-BF16 text+image+audio+video model:
 
 ```sh
@@ -282,6 +296,7 @@ sh ./start.sh deepseek         # DeepSeek-V4.1-Flash, same
 sh ./start.sh minimax          # MiniMax-M3.1-Flash, 32K context (its KV is 2.3 KiB/position/layer)
 sh ./start.sh qwen3.5-9b       # Qwen3.5-9B, 128K context (dense BF16, 18 GiB wired resident at load)
 sh ./start.sh wemm            # WeMM-Video-35BA3B, 131072 context, --backend metal
+sh ./start.sh qwen4           # Qwen4-35B-A3B-FP8, 500K context, --backend metal
 
 # Inkling-2-Mini has its own multimodal server configuration.
 ./cwick serve --root ./models/thinkingmachines/Inkling-2-Mini \
@@ -419,6 +434,56 @@ wired); image prefill materializes only active experts into temporary BF16
 buffers, and decode uses packed Metal. See
 [docs/PERF.md](docs/PERF.md) for full-chain measurements and
 [docs/DECISIONS.md](docs/DECISIONS.md) §118 for the numerical-policy rationale.
+
+### Qwen4 text + image + video input
+
+`Qwen4-35B-A3B-FP8` accepts text, images and video through all four interfaces
+(**no audio tower** — an audio attachment is refused with 400). It runs the
+published FP8 checkpoint whole: 40 layers, 256 experts top-8, no pruning and no
+change of precision. The three chat dialects preserve content-part order and
+System One uses ordered top-level media arrays — the same shapes WeMM uses, minus
+`audio`:
+
+| interface | Qwen4 media shape |
+|---|---|
+| `POST /v1/chat/completions` | `messages[].content[]`: `image_url` (`image_url.url`), `input_video` (`video_url`) |
+| `POST /v1/responses` | `input[].content[]`: `input_image` (`image_url`), `input_video` (`video_url`) |
+| `POST /v1/messages` | `messages[].content[]`: `image` and `video` blocks with `source:{"type":"base64","media_type":"…","data":"…"}` |
+| `POST /v1/systemone` | top-level `images` and `videos` arrays of inline payloads |
+
+All media must be inline base64 or a base64 data URL; remote HTTP(S) URLs are
+rejected. Images go through ImageIO; video frames are decoded with bounded
+AVFoundation/VideoToolbox extraction and the audio track is dropped. The visual
+tower is the same Qwen-ViT stack as WeMM, bound under Qwen4's own `model_type`.
+
+```sh
+IMAGE=$(base64 -i image.jpg | tr -d '\n')
+VIDEO=$(base64 -i clip.mp4 | tr -d '\n')
+
+# One ordered Chat Completions turn with text + image + video.
+curl -s http://127.0.0.1:8001/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d "{\"model\":\"Qwen4-35B-A3B-FP8\",\"max_tokens\":128,
+       \"messages\":[{\"role\":\"user\",\"content\":[
+         {\"type\":\"text\",\"text\":\"Describe the image and the video together.\"},
+         {\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,$IMAGE\"}},
+         {\"type\":\"input_video\",\"video_url\":\"data:video/mp4;base64,$VIDEO\"}]}]}"
+
+# System One reads a typed decision from one prefill, no decode.
+curl -s http://127.0.0.1:8001/v1/systemone \
+  -H 'Content-Type: application/json' \
+  -d "{\"model\":\"Qwen4-35B-A3B-FP8\",\"state\":\"Video input.\",
+       \"images\":[\"data:image/jpeg;base64,$IMAGE\"],
+       \"videos\":[\"data:video/mp4;base64,$VIDEO\"],
+       \"questions\":{\"person\":{\"type\":\"noul\",\"instructions\":\"Does a person move in the video?\"}}}"
+```
+
+Chat, Responses and Messages also stream image-bearing turns with their normal
+SSE event shapes. The System One adapter is `wemm-chat-closed` — the same ChatML
+grammar as WeMM, so the decision readout sees the correct assistant header. See
+[docs/DECISIONS.md](docs/DECISIONS.md) §150 for the four-endpoint measurements and
+§162 for the prefill work. Qwen4's GDN/conv/PLE recurrence is one-way, so its
+prefix snapshot is captured inside prefill and replayed, never rewound.
 
 ### WeMM multimodal input
 
@@ -579,7 +644,7 @@ reports a layer instead, and its token count is marked `~` because it is an
 estimate derived from layers done rather than a count. A transition closes out
 the finished phase with its token count, elapsed time and rate
 (`decode phase: thinking -> content after 8 tokens (1.1s, 7.01 tok/s)`); the
-hint is pushed to all six text/multimodal backends, so the label on every progress
+hint is pushed to all seven text/multimodal backends, so the label on every progress
 line and the transition always agree (DECISIONS §56).
 
 `--verbose` adds per-step detail and the memory budget; `--trace` also prints the
@@ -704,7 +769,7 @@ serve also have an environment twin:
 | `--host` / `--port` | `127.0.0.1` / `8000` | `start.sh` binds `0.0.0.0:8001` |
 | `--context N` | 131072 | KV capacity in tokens (>100K); `run` defaults to 4096. `start.sh` uses 500000, 32768 for MiniMax/Inkling and 131072 for WeMM |
 | `--max-tokens N` | 1000000 | default `max_tokens` for requests that omit it, clamped to whatever the window leaves; `start.sh` passes 8192 |
-| `--backend metal\|cpu` | metal on Apple Silicon | expert GEMV, batched projections, packed Inkling experts, WeMM, and the whole Qwen3.5 decode step on the GPU |
+| `--backend metal\|cpu` | metal on Apple Silicon | expert GEMV, batched projections, packed Inkling experts, WeMM, Qwen4's batched experts + lm_head, and the whole Qwen3.5 decode step on the GPU |
 | `--mem-fraction PCT` | 80 | share of host RAM the process may occupy |
 | `--max-memory GiB` | — | absolute ceiling; wins when it is smaller |
 | `--allow-swap` | off | stop wiring the spine and the expert arena (debugging only) |
@@ -750,10 +815,10 @@ to `./models`; it is in `.gitignore`.
 | GET | `/v1/videos/{id}` | poll a job: `status`, `progress`, `phase`, `steps_done`/`steps_total`; when done, a `cwick` object with per-phase timings, `spatial_corr`, `snr_db`, `suspect_noise` |
 | GET | `/v1/videos/{id}/content` | stream the finished mp4 |
 | POST | `/v1/completions` | raw text completion, streaming or not |
-| POST | `/v1/chat/completions` | messages, `stream`, `tools`, `reasoning_effort`; Inkling adds ordered text+image content; WeMM adds ordered `image_url` / `input_audio` / `input_video` content |
-| POST | `/v1/responses` | Responses dialect: `input` items in, a `response` object / `response.*` events out; Inkling accepts `input_image`; WeMM accepts `input_image` / `input_audio` / `input_video` |
-| POST | `/v1/messages` | Anthropic dialect: `system` + content blocks in, a `message` object / `message_start…message_stop` out; Inkling accepts base64 `image`; WeMM accepts base64 `image` / `audio` / `video` source blocks |
-| POST | `/v1/systemone` | typed decisions (choice / score / noul), one prefill per question and no decode; requires `--jev`; Inkling accepts ordered `image` / `images`; WeMM accepts top-level `images` / `audios` / `videos`; also `/inference/v1/systemone` |
+| POST | `/v1/chat/completions` | messages, `stream`, `tools`, `reasoning_effort`; Inkling adds ordered text+image content; Qwen4 adds ordered `image_url` / `input_video`; WeMM adds ordered `image_url` / `input_audio` / `input_video` content |
+| POST | `/v1/responses` | Responses dialect: `input` items in, a `response` object / `response.*` events out; Inkling accepts `input_image`; Qwen4 accepts `input_image` / `input_video`; WeMM accepts `input_image` / `input_audio` / `input_video` |
+| POST | `/v1/messages` | Anthropic dialect: `system` + content blocks in, a `message` object / `message_start…message_stop` out; Inkling accepts base64 `image`; Qwen4 accepts base64 `image` / `video`; WeMM accepts base64 `image` / `audio` / `video` source blocks |
+| POST | `/v1/systemone` | typed decisions (choice / score / noul), one prefill per question and no decode; requires `--jev`; Inkling accepts ordered `image` / `images`; Qwen4 accepts top-level `images` / `videos`; WeMM accepts top-level `images` / `audios` / `videos`; also `/inference/v1/systemone` |
 | GET | `/v1/systemone` | the live decision adapter: family, prompt grammar, readable letters, limits |
 | GET | `/v1/hub/models` | checkpoints already under `./models`, with size and completeness |
 | DELETE | `/v1/hub/models/<name>` | delete a downloaded checkpoint (recursive, confined to `./models`); 409 for the resident model or an active download |
@@ -807,21 +872,23 @@ by `criteria` — `{"true": …, "false": …}`). `state` may be a string or any
 value. `instructions` is required on every question. Up to ten questions per
 request, up to 26 options each. With `Inkling-2-Mini`, top-level `image` or
 `images` accepts the same local base64/data-URL inputs as the chat dialects;
-image-only state falls back to `Image input.`. With `WeMM-Video-35BA3B`, the
-top-level `images`, `audios` and `videos` arrays accept inline base64/data-URL
-attachments in order within each array; remote URLs are rejected. The published
-path is `/inference/v1/systemone`; `/v1/systemone` is the short form.
+image-only state falls back to `Image input.`. With `Qwen4-35B-A3B-FP8`, the
+top-level `images` and `videos` arrays accept inline base64/data-URL attachments
+in order; audio is rejected. With `WeMM-Video-35BA3B`, the top-level `images`,
+`audios` and `videos` arrays accept inline base64/data-URL attachments in order
+within each array; remote URLs are rejected. The published path is
+`/inference/v1/systemone`; `/v1/systemone` is the short form.
 
 **It follows the model.** Each supported checkpoint gets its own prompt grammar
 and its own answer spelling: GLM and DeepSeek get the turn with the thinking
 block already closed (`glm-chat-closed`, `deepseek-chat-closed`), MiniMax gets
 its plain chat turn (`minimax-chat-plain`), Inkling gets
-`inkling2-chat-plain`, and WeMM gets `wemm-chat-closed`. The adapter is resolved
+`inkling2-chat-plain`, and both WeMM and Qwen4 get `wemm-chat-closed`. The adapter is resolved
 when the tokenizer loads and again after every `POST /v1/models/switch`, so
 switching the model switches the interface underneath this endpoint — there is no path where a
 MiniMax prompt is read out of GLM logits. `GET /v1/systemone` publishes the live
 one; `make jevprobe` prints the per-letter token table for a tokenizer without
-loading any weights (all six shipped text/multimodal checkpoints: 26/26 letters,
+loading any weights (all seven shipped text/multimodal checkpoints: 26/26 letters,
 space-led).
 
 A request that names a model the server no longer serves is refused with a 400
@@ -876,6 +943,7 @@ a local fallback for a refused or slow decision.
 | MiniMax-M3.1-Flash | 32K | bf16 GQA, 2.3 KiB/position/layer | 4 of 128 × 57 layers | 1.48 tok/s |
 | Qwen3.5-9B | 128K | f32 GQA 64 KiB/position + 50 MiB DeltaNet state | none — dense, held wholly in RAM | **20.0 tok/s** |
 | Inkling-2-Mini | 32K | 2.32 GiB KV + convolution state | 8 of 128, packed NVFP4/MXFP8 | **8.5–9.4 tok/s** |
+| Qwen4-35B-A3B-FP8 | 500K (effective ceiling 262144) | GDN recurrence + full-attn KV + PLE n-gram state | 8 of 256 × 40 layers, FP8 | **34.34–34.97 tok/s** on the GPU single-step path (800 tokens; 33.93 at 8000). CPU pool fallback measured 16.55–16.89 tok/s (§194/§196) |
 | WeMM-Video-35BA3B | 131072 (128K) | ≈5.06 GiB total GQA/DeltaNet state at 128K | 8 of 256 × 40 layers | see the measured WeMM table below |
 
 Context is not free and it is not abstract: 500K positions on MiniMax would be
@@ -909,6 +977,16 @@ process had a 22.4 GiB physical footprint and `swapped_out=0K`. Image requests d
 not retain a second BF16 expert copy; they create temporary BF16 buffers only for
 the active experts. `CWICK_IK_DUAL_EXPERTS=1` is a debug-only opt-in, not the
 default, because the larger working set made packed prefill substantially slower.
+
+Qwen4-35B-A3B-FP8 keeps its 56 GiB of published weights as published — FP8
+routed experts, BF16 dense — with the memory plan under the same **80% ceiling
+and default no-swap policy**. Measured steady-state footprint is ≈56.3 GiB
+resident; a four-endpoint image+video run held host wiring at 64.4 GiB under a
+102.4 GiB ceiling, with no compression or swap. Its one-way GDN/conv/PLE
+recurrence is snapshotted inside prefill (prefix-cache kind 4) and replayed,
+never rewound. There is no pre-dequantised expert copy: a measured FP8→BF16
+probe was ~2× faster on the kernel but would have pushed peak RSS from 60.75 GB
+to ~120 GB, so it was rejected (DECISIONS §162).
 
 WeMM-Video-35BA3B uses the same hard **80% RAM ceiling and default no-swap
 policy**: its full-BF16 weights and inference state stay wired, with `swap` kept
@@ -1071,6 +1149,36 @@ decode is the default 21 GiB cache from the work in
 | Inkling-2-Mini | image decode | 110–124 ms/token | **8.1–9.1** | same requests; complete answer `Corn` |
 | Inkling-2-Mini | text decision, 3 questions / 550 tokens | 20.92 s | **26.3** | no decode |
 | Inkling-2-Mini | image decision, 1 question / 233 tokens | 32.81 s | **7.1** | `corn` p=0.999928, no decode |
+| Qwen4-35B-A3B-FP8 | prefill, 335-token prompt | 7.1 s | **47.2–48.7** | 512-token chunk + real GEMM + 256-wide dequant tile; `CWICK_Q4_PF_XGPU=1` moves the routed wave to one Metal batch per wave, `CWICK_Q4_PF_GPUGEMM=1` puts the dense projections on the matrix units, and together they measure **74.8** (+57%), but neither path is byte-identical to the pool path, so both stay opt-in (§169/§170/§171). Long prompts no longer collapse either: prefill attention is a flash-attention kernel on the matrix units (`CWICK_Q4_PF_ATTN_GPU`, default on, `=0` restores the CPU loop; `CWICK_Q4_ATTN_TC=0` selects the earlier scalar GPU kernel), which takes an 87K-token prompt from 3.1 h to 28 min, or **81.3 tok/s at 5.4K and 79.0 at 16.7K** with the two switches above （§174 fixed the bridge paying 54 ms per dispatch for a 537 MB buffer the kernel never reads past the live prefix; §175 removed the head-dimension split — the 32 accumulators were never a register spill, the accumulator array was being demoted to thread-local memory by one loop left rolled — taking 87K attention from 255 to 146 ms per layer; §176 hands the routed experts to the matrix units grouped by expert, so each layer's weights are read once instead of once per token that chose them, routed 4.15 → 1.64 ms/token). **An 86,408-token prompt now prefills at 88.1 tok/s**, which retires §173's "70 is unreachable at 87K"; 97.7 at 5,408 and 92.7 at 43,208 — see §172/§173/§174/§175/§176 |
+| Qwen4-35B-A3B-FP8 | prefill, ~670-token prompt | — | **35.12** | same binary, longer prompt |
+| Qwen4-35B-A3B-FP8 | decode, GPU single step, 800 tokens | — | **34.34–34.97** | 40 layers + both attention kinds + MoE + lm_head encoded as ONE Metal command buffer with a serial encoder and zero-copy activations; the stale per-layer norm buffers were consolidated into resident `G.buf_normall` (§194), and the figure held on a fresh instance (§196); 33.93 tok/s over 8000 tokens |
+| Qwen4-35B-A3B-FP8 | decode, 200-step run, CPU pool | 12.0 s | **16.55–16.89** | batched CPU expert GEMV + Metal lm_head; serial GDN/HC/conv work off the caller (§159/§165/§168) and both attention loops split over the pool (§171); `CWICK_Q4_GPU_STEP=0` selects this path |
+| Qwen4-35B-A3B-FP8 | decode, 2.9K-token context | — | **14.70** | same binary; the per-head attention split is on from the first token now, 7.46 before §168 |
+| Qwen4-35B-A3B-FP8 | GPU floor, one token's projections | — | **16.70 ms** fused / **39.24 ms** per-layer | 5.17 GiB at 309.9 GB/s with dependencies ignored; `make q4gpufloor`, measurement only (§167) |
+| Qwen4-35B-A3B-FP8 | decode, 1/2/4/8 rows in one stream | — | **13.00 / 13.19 / 13.02 / 13.04** aggregate | row batching: marginal row 74.71 ms vs first row 76.90 ms, so extra rows add full steps (§165) |
+| Qwen4-35B-A3B-FP8 | decode, 1/2/4/6/8/12 independent streams | — | **3.88 / 7.61 / 14.78 / 21.64 / 25.54 / 24.46** aggregate | one core per stream, weights fully resident; 6 streams pass 20 tok/s, all outputs byte-identical to single-stream. **Evaluation only, measured with a temporary probe that has since been removed — goal.md §14 keeps the server single-slot** (§166) |
+
+### Qwen4-35B-A3B-FP8 four-endpoint measurements
+
+The same two attachments (`input/sample_1024.png` and
+`output/app3-sample1024-30step-final.mp4`) went through all four interfaces on
+an **M3 Max, 128 GiB, `--backend metal`**. These are individual measured
+requests, not averages or target rates (DECISIONS §150):
+
+| endpoint | prompt tokens | media encode | prefill | decode |
+|---|---|---|---|---|
+| `/v1/chat/completions` (image+video) | 4010 | 67.0 s | 6.43 tok/s (624 s) | 4.96 tok/s (58 tok) |
+| `/v1/chat/completions` (image) | 1060 | 20.9 s | ~6.7 tok/s | 4.9 tok/s (48 tok) |
+| `/v1/responses` (image) | 1060 | 20.9 s | ~6.7 tok/s | 4.9 tok/s (48 tok) |
+| `/v1/messages` (image) | 1060 | 20.9 s | ~6.7 tok/s | 4.9 tok/s (48 tok) |
+| `/v1/systemone` (image+video) | 4104 | 67.8 s | 5.76 tok/s (713 s) | none (readout) |
+| `/v1/systemone` (text) | 708 | — | 8.45 tok/s (84 s) | none (readout) |
+
+All four returned HTTP 200; the image+video decision answered "yes, a person
+moves" at p=0.9023. The prefill rows above are media-bearing prompts, lower than
+the text-only 40 tok/s because image/video token expansion and the shared ViT
+tower are inside the request. Host wiring stayed at 64.4 GiB under the 102.4 GiB
+ceiling for this run.
 
 ### WeMM-Video-35BA3B measurements
 
@@ -1088,9 +1196,11 @@ These are individual measured requests, not target rates or broad averages:
 | grouped decode | short probe, 200 steps | — | — | **17.04 tok/s** | 200 tokens and top-10 IDs identical |
 | fixed prefill | 4004-token prompt | — | **55.25 / 58.02 tok/s** | — | top-20 IDs and logits bit-identical |
 
-The **80 tok/s prefill and 40 tok/s decode targets remain open**. A 256-token
-prefill chunk reached 46.43 tok/s but was rejected for correctness; it is not the
-enabled path.
+Qwen4's GPU single-step decode (§194/§196) measured 34.34–34.97 tok/s over 800
+tokens and 33.93 over 8000, with 838-token application-side prefill at 105.4 tok/s;
+three text interfaces returned byte-identical output. A 256-token prefill chunk on
+the other backend reached 46.43 tok/s but was rejected for correctness; it is not
+the enabled path.
 
 The five non-text pipelines have their own units — one rendered image, one
 mp4 or one spoken reply, not a token rate. All measured on the same M3 Max:
@@ -1141,6 +1251,7 @@ per step. Same method as the table above:
 | MiniMax-M3.1 | 1.48 tok/s | ~5 GiB of misses | same-shard read ceiling; a cache above 30 GiB feeds the compressor |
 | Qwen3.5-9B | 20.0 tok/s | ~16.5 GB, all resident | the GPU's path to memory: 341 GB/s of a measured 368 (§61) |
 | Inkling-2-Mini | 9.4 tok/s | selected packed experts from an 18.19 GiB resident arena | expert bandwidth plus per-layer host synchronization |
+| Qwen4-35B-A3B-FP8 | 16.55 tok/s | 8 of 256 FP8 experts × 40 layers + HC/PLE serial work | batched CPU GEMV; Metal expert GEMV measured at parity, not a win (§151); the rest was one thread, not the wire (§168); the routed GEMV is 97.8% in-kernel at ~2 instructions per weight, so the byte-identical floor is ~59 ms/token (§171) |
 
 The limits are arithmetic rather than a missing optimisation: an MoE step moves 20–30 GB,
 the CPU cluster reads at most 123 GB/s, and the engine serves one token per weight read
@@ -1202,6 +1313,13 @@ The bicubic resize anchor requires exact pixel parity. A mixed System One
 audio-choice anchor returns `no` with p=0.954579, and hot-switch checks verify
 that the previous resident model's memory is released before WeMM is reloaded.
 These are regression anchors, not a claim of universal full-model equivalence.
+
+Qwen4's greedy anchors keep the published FP8 weights intact: the router stays
+raw BF16 (§149), the prefill GEMM and the 256-token chunk are byte-identical to
+the batched-GEMV path (§158/§162), and the repaired FP8 batch bridge is
+numerically equivalent to DeepSeek's `stride == k` path (§153). The four
+endpoints were each exercised with the same image+video attachments and all
+returned coherent text (§150).
 
 Music3's condition encoder, DiT and vocoder are cross-checked against independent
 PyTorch/MPS references; the corrected Flow-VAE encoder matches to
@@ -1265,6 +1383,7 @@ cwick/
 │   ├── q35_*.c        Qwen3.5 backend: Gated DeltaNet + gated GQA, dense BF16
 │   ├── mm_*.c         MiniMax-M3.1 backend: NVFP4 experts, bf16 GQA
 │   ├── ik_*.c         Inkling-2-Mini backend: loop MoE, packed experts, vision tower
+│   ├── q4_*.c/.h      Qwen4-35B-A3B-FP8: GDN + full attention, FP8 MoE, HC, PLE, layer-major prefill
 │   ├── wemm_*.c/.h    WeMM-Video-35BA3B: Qwen3.5-MoE, prompt/media, ViT, Whisper+Q-Former
 │   ├── wemm_decode.m  native ImageIO / AVFoundation / VideoToolbox / AudioToolbox decode
 │   ├── h3*.c/.m       MiniMax-H3-Image: conditioner, DiT, tiled VAE

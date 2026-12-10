@@ -332,6 +332,16 @@ void cwick_metrics_request_error(const char *kind) {
     (void)kind;
 }
 
+/* Same as above, but for a request that already got a slot: every early
+ * return in run_generation() has to release `running` as surely as the
+ * success path's request_finish() does. Pre-admit refusals must NOT call
+ * this -- they never incremented the gauge. */
+void cwick_metrics_request_error_admitted(const char *kind) {
+    if (atomic_load_explicit(&g_running, memory_order_relaxed) > 0)
+        atomic_fetch_sub_explicit(&g_running, 1, memory_order_relaxed);
+    cwick_metrics_request_error(kind);
+}
+
 void cwick_metrics_observe_ttft(double seconds) {
     hist_observe(&g_hists[H_TTFT], seconds);
 }

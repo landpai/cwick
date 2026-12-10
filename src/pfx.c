@@ -15,7 +15,15 @@
 #include "util.h"
 
 #define PFX_MAGIC   0x464b50474c4743ULL   /* "CWICKPFK" */
-#define PFX_VERSION 1
+/* 2: the kind-4 blob (Qwen4) changed its byte layout. It used to be written in
+ * layer order -- interleaving the recurrent state of the linear layers with
+ * the KV rows of the full-attention ones -- while the reader has always
+ * expected every recurrent layer first, then every full layer, then the PLE
+ * ring. Since full and linear layers alternate, that handed the reader the
+ * wrong bytes for everything past the first full layer. Bumping the version
+ * invalidates those entries instead of restoring a state that is silently
+ * wrong. */
+#define PFX_VERSION 2
 #define PFX_EXT     ".pfx"
 
 /* Two independent 64-bit hashes over the token bytes. 128 bits is not about
@@ -78,9 +86,9 @@ typedef struct {
     /* Backend kind, stored in the header word that used to be padding. Value 0
      * is the original layout, so snapshots written before this field existed
      * still parse as kind 0 with no size change. Kind 1 (DeepSeek), 2
-     * (MiniMax) and 3 (Qwen3.5) append one opaque blob, preceded by its u64
-     * length, after the token list; the backend that wrote a blob owns its
-     * layout. */
+     * (MiniMax), 3 (Qwen3.5) and 4 (Qwen4) append one opaque blob, preceded
+     * by its u64 length, after the token list; the backend that wrote a blob
+     * owns its layout. */
     uint32_t kind;
 } pfx_header;
 
@@ -107,7 +115,7 @@ static bool read_header(FILE *f, pfx_header *h) {
     uint32_t ver = 0, kind = 0;
     if (!r64(f, &magic) || magic != PFX_MAGIC) return false;
     if (!r32(f, &ver) || ver != PFX_VERSION) return false;
-    if (!r32(f, &kind) || kind > 3) return false;   /* unknown backend */
+    if (!r32(f, &kind) || kind > 4) return false;   /* unknown backend */
     h->kind = kind;
     int64_t *fld[] = { &h->pos, &h->nslots, &h->lat_stride, &h->v_stride,
                        &h->L, &h->lin_heads, &h->lin_dim, &h->kpool, &h->hd,

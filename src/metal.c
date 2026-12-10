@@ -42,6 +42,11 @@ int   cwick_metal_batch_gemv_bridge(void *batch, const void *w_fp8,
                                    uint32_t stride);
 int   cwick_metal_batch_end_bridge(void *batch);
 void  cwick_metal_batch_abort_bridge(void *batch);
+int   cwick_metal_batch_gemm_blk_bridge(void *batch, const void *w_fp8,
+                                        const float *scale_inv, const float *x,
+                                        float *out, uint32_t k, uint32_t cols,
+                                        uint32_t ncb, uint32_t n_rows,
+                                        uint32_t stride);
 void *cwick_metal_bf16_batch_begin_bridge(int slot);
 int   cwick_metal_bf16_batch_add_bridge(void *batch, const void *w_bf16,
                                        const float *x, float *out,
@@ -359,10 +364,24 @@ int cwick_metal_batch_gemv(void *batch, const void *w_fp8,
                                         (uint32_t)stride);
 }
 
+int cwick_metal_batch_gemm_blk(void *batch, const void *w_fp8,
+                              const float *scale_inv, const float *x, float *out,
+                              int64_t k, int64_t cols, int64_t ncb,
+                              int64_t n_rows, int64_t stride) {
+    if (!batch || k <= 0 || cols <= 0 || ncb <= 0 || n_rows <= 0) return 0;
+    /* The block quant is 128 wide and the kernel tiles 64 output channels, so
+     * both have to divide; anything else falls back to the GEMV leaf. */
+    if ((k % 128) != 0 || (cols % 64) != 0) return 0;
+    if (cols > 0x7FFFFFFFl || k > 0x7FFFFFFFl) return 0;
+    return cwick_metal_batch_gemm_blk_bridge(batch, w_fp8, scale_inv, x, out,
+                                            (uint32_t)k, (uint32_t)cols,
+                                            (uint32_t)ncb, (uint32_t)n_rows,
+                                            (uint32_t)stride);
+}
+
 int cwick_metal_batch_end(void *batch) {
     return batch ? cwick_metal_batch_end_bridge(batch) : 0;
 }
-
 void cwick_metal_batch_abort(void *batch) {
     if (batch) cwick_metal_batch_abort_bridge(batch);
 }

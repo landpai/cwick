@@ -23,6 +23,8 @@ SRCS = src/util.c src/json.c src/mem.c src/log.c src/logcap.c src/auth.c src/mod
        src/ds_tables.c src/ds_quant.c src/ds_ops.c src/ds_model.c src/ds_engine.c \
        src/ds_prompt.c src/mm_model.c src/mm_engine.c src/mm_prompt.c \
        src/q35_model.c src/q35_engine.c src/q35_prompt.c src/q35_gpu.c src/q35_shader.c \
+       src/q4_gpu.c src/q4_gpu_shader.c \
+       src/q4_model.c src/q4_forward.c src/q4_engine.c \
        src/h3.c src/h3_gpu.c src/h3_gpu.m \
        src/h3v.c src/h3v_lora.c src/h3v_gpu.c src/h3v_gpu.m src/h3v_vae.c src/h3v_audio.c src/h3v_mp4.m \
        src/ik.c src/ik_vision.c src/ik_engine.c src/ik_prompt.c \
@@ -31,7 +33,7 @@ SRCS = src/util.c src/json.c src/mem.c src/log.c src/logcap.c src/auth.c src/mod
        src/spine.c src/tensor.c src/pool.c \
        src/attention.c src/moe.c src/engine.c src/sample.c src/tokenizer.c src/tools.c \
        src/setup.c src/stream.c src/prof.c src/metrics.c src/pfx.c src/metal.c \
-       src/metal_shader.c src/metal_objc.m src/qr.m src/q35_gpu.m src/webui.c src/webui_embed.c \
+       src/metal_shader.c src/metal_objc.m src/qr.m src/q35_gpu.m src/q4_gpu.m src/webui.c src/webui_embed.c \
        src/rt_torch.c src/rt_thinker.c src/rt_audio.c src/rt_dsp.c src/rt_hift.c src/rt_flow.c \
        src/rt_talker.c src/rt_vad.c src/rt_realtime.c src/ws.c \
        src/models.c src/store.c src/server.c src/jev.c src/hub.c src/music.c src/yue2.c \
@@ -41,7 +43,7 @@ HDRS = src/cwick.h src/util.h src/json.h src/log.h src/logcap.h src/auth.h src/m
        src/tools.h src/pfx.h src/webui.h src/qr.h src/jev.h \
        src/ds.h src/ds_ops.h src/ds_model.h src/ds_engine.h src/ds_prompt.h src/sample.h \
        src/mm.h src/mm_engine.h src/mm_prompt.h \
-       src/q35.h src/q35_engine.h src/q35_prompt.h src/q35_gpu.h src/h3.h src/h3_gpu.h \
+       src/q35.h src/q35_engine.h src/q35_prompt.h src/q35_gpu.h src/q4.h src/q4_gpu.h src/q4_engine.h src/h3.h src/h3_gpu.h \
        src/ik.h src/ik_engine.h src/ik_prompt.h src/wemm_media.h src/wemm_prompt.h \
        src/wemm.h src/wemm_engine.h src/wemm_vision.h src/wemm_audio.h src/wemm_decode.h \
        src/h3v.h src/h3v_lora.h src/h3v_gpu.h src/h3v_internal.h \
@@ -70,6 +72,8 @@ TEST_SRCS = src/util.c src/json.c src/mem.c src/log.c src/logcap.c src/auth.c sr
             src/ds_tables.c src/ds_quant.c src/ds_ops.c src/ds_model.c src/ds_engine.c \
        src/ds_prompt.c src/mm_model.c src/mm_engine.c src/mm_prompt.c \
        src/q35_model.c src/q35_engine.c src/q35_prompt.c src/q35_gpu.c src/q35_shader.c \
+       src/q4_model.c src/q4_forward.c src/q4_engine.c \
+       src/q4_gpu.c src/q4_gpu_shader.c \
             src/h3.c src/h3_gpu.c src/h3_gpu.m \
             src/h3v.c src/h3v_lora.c src/h3v_gpu.c src/h3v_gpu.m src/h3v_vae.c src/h3v_audio.c src/h3v_mp4.m \
             src/ik.c src/ik_vision.c src/ik_engine.c src/ik_prompt.c \
@@ -78,7 +82,7 @@ TEST_SRCS = src/util.c src/json.c src/mem.c src/log.c src/logcap.c src/auth.c sr
             src/spine.c src/tensor.c src/pool.c \
             src/attention.c src/moe.c src/engine.c src/sample.c src/tokenizer.c src/tools.c \
             src/setup.c src/stream.c src/prof.c src/metrics.c src/pfx.c src/metal.c \
-            src/metal_shader.c src/metal_objc.m src/qr.m src/q35_gpu.m src/webui.c src/webui_embed.c \
+            src/metal_shader.c src/metal_objc.m src/qr.m src/q35_gpu.m src/q4_gpu.m src/webui.c src/webui_embed.c \
             src/rt_torch.c src/rt_thinker.c src/rt_audio.c src/rt_dsp.c src/rt_hift.c src/rt_flow.c \
        src/rt_talker.c src/rt_vad.c src/rt_realtime.c src/ws.c \
             src/models.c src/store.c src/server.c src/jev.c src/hub.c src/music.c src/yue2.c \
@@ -96,8 +100,68 @@ probe: tools/pf8probe.c $(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(HDRS)
 	$(CC) $(CFLAGS) -o tools/pf8probe tools/pf8probe.c \
 		$(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(LDFLAGS)
 
-# Text-only smoke test for the realtime decoder (see tools/rtthink.c).
-rtthink: tools/rtthink.c $(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(HDRS)
+# toolprobe: cwick_tools_extract on raw text, to tell a bad generation from a
+# bad extraction without loading a model.
+toolprobe: tools/toolprobe.c $(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(HDRS)
+	$(CC) $(CFLAGS) -o tools/toolprobe tools/toolprobe.c \
+		$(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(LDFLAGS)
+
+# tokprobe: per-token decode against whole-sequence decode. The stream sink
+# decodes one token at a time; a difference here is text a streaming client
+# sees and a non-streaming client does not.
+tokprobe: tools/tokprobe.c $(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(HDRS)
+	$(CC) $(CFLAGS) -o tools/tokprobe tools/tokprobe.c \
+		$(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(LDFLAGS)
+
+# Tools-only probe (no cwick objects): is the cost between commit and the GPU
+# starting paid per buffer, per page, or not at all when the backing store is a
+# device allocation instead of a file mapping?
+mtlresprobe: tools/mtlresprobe.m
+	$(CC) -O2 -Wall -Wextra -fobjc-arc -o tools/mtlresprobe \
+		tools/mtlresprobe.m -framework Metal -framework Foundation
+
+# Block-by-block comparison of two float streams (CPU vs GPU layer residuals).
+rdiff: tools/rdiff.c
+	$(CC) -O2 -Wall -Wextra -o tools/rdiff tools/rdiff.c -lm
+
+# Single-worker column-kernel benchmark: FP8 block-scaled vs BF16, for the
+# Qwen4 routed-expert pre-dequantisation decision.
+gemvbench: tools/gemvbench.c $(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(HDRS)
+	$(CC) $(CFLAGS) -o tools/gemvbench tools/gemvbench.c \
+		$(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(LDFLAGS)
+
+# GPU lower bound for one Qwen4 decode token: binds the real projections of a
+# token, encodes them into command buffers, reports GPU time. Measurement only;
+# no inference path uses it.
+q4gpufloor: tools/q4gpufloor.c $(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(HDRS)
+	$(CC) $(CFLAGS) -o tools/q4gpufloor tools/q4gpufloor.c \
+		$(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(LDFLAGS)
+
+# BF16 GEMM A/B: the GPU kernel against the CPU pool path, on the shapes the
+# Qwen4 prefill walk issues. Measurement only; no inference path uses it.
+bf16gemm: tools/bf16gemm.c $(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(HDRS)
+	$(CC) $(CFLAGS) -o tools/bf16gemm tools/bf16gemm.c \
+		$(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(LDFLAGS)
+
+# Prefill-attention A/B: the Metal kernels against a scalar reference, at the
+# real chunk and context shapes. Measurement only.
+q4attn: tools/q4attn.c $(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(HDRS)
+	$(CC) $(CFLAGS) -o tools/q4attn tools/q4attn.c \
+		$(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(LDFLAGS)
+
+# Grouped routed-expert GEMM leaf (block-scaled FP8, matrix units) against a
+# scalar reference, at the real expert shapes. Measurement and numerics only.
+fp8blkmoe: tools/fp8blkmoe.c $(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(HDRS)
+	$(CC) $(CFLAGS) -o tools/fp8blkmoe tools/fp8blkmoe.c \
+		$(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(LDFLAGS)
+
+# Row structure of a float dump: where the exactly-zero rows are. This is what
+# turned "the grouped MoE output disagrees" into "the first 1021 of 1800 expert
+# rows were never written" (§177). No dependencies, so it builds in a second.
+f32rows: tools/f32rows.c
+	$(CC) -O2 -o tools/f32rows tools/f32rows.c -lm
+
+# Text-only smoke test for the realtime decoder (see tools/rtthink.c).rtthink: tools/rtthink.c $(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(HDRS)
 	$(CC) $(CFLAGS) -o tools/rtthink tools/rtthink.c \
 		$(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(LDFLAGS)
 

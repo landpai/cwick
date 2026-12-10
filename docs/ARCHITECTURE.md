@@ -1,11 +1,12 @@
-# Architecture — one C process, six text/multimodal checkpoints, one Mac
+# Architecture — one C process, seven text/multimodal checkpoints, one Mac
 
 <p align="center"><a href="ARCHITECTURE.md">English</a> · <a href="ARCHITECTURE.zh-CN.md">简体中文</a></p>
 
 CWICK runs complete, never-pruned checkpoints on a single Apple Silicon Mac: GLM-5.3-flash
 (≈306 GiB), DeepSeek-V4.1-Flash-1017 (≈475 GiB), MiniMax-M3.1-Flash (≈233 GiB),
-Qwen3.5-9B (≈18 GiB), Inkling-2-Mini (≈18.18 GiB) and WeMM-Video-35BA3B
-(≈67.39 GiB, full BF16) — one binary, no helper processes, no runtime conversion step. The image,
+Qwen3.5-9B (≈18 GiB), Qwen4-35B-A3B-FP8 (≈56 GiB), Inkling-2-Mini (≈18.18 GiB) and
+WeMM-Video-35BA3B (≈67.39 GiB, full BF16) — one binary, no helper processes, no runtime
+conversion step. The image,
 video, music and realtime pipelines share the same process and resident slot. This document
 maps each C component to the part of the model it implements, and says which parts are
 shared and which belong to one backend.
@@ -22,14 +23,14 @@ space.
 ## Model contract
 
 `model.c` reads inert JSON, validates every performance-critical dimension, and fails
-closed before opening any weight payload. The quality guards hold for all six
+closed before opening any weight payload. The quality guards hold for all seven
 text/multimodal checkpoints:
 
 - `tie_word_embeddings` must be false;
 - `num_experts_per_token` is used exactly as the model defines it (top-k is never
   reduced) and every expert must be present in the corpus;
 - a missing shard is a refusal to start, not a smaller model;
-- dtype and block sizes are validated per backend rather than assumed: the six
+- dtype and block sizes are validated per backend rather than assumed: the seven
   checkpoints do not share a quantization scheme.
 
 ## Backends
@@ -43,11 +44,17 @@ same two entry points (`prefill`, `decode`) on whichever backend is resident.
 | DeepSeek-V4.1 | `ds_model.c` `ds_quant.c` `ds_ops.c` `ds_engine.c` `ds_prompt.c` | FP4-E2M1 experts + E8M0, FP8 attention + block scale | compressed MLA with an indexer |
 | MiniMax-M3.1 | `mm_model.c` `mm_engine.c` `mm_prompt.c` (+ `mm.h`) | NVFP4 experts, FP8 dense | bf16 GQA, 4 KV heads |
 | Qwen3.5-9B | `q35_model.c` `q35_engine.c` `q35_prompt.c` `q35_gpu.c` `q35_gpu.m` `q35_shader.c` | dense BF16 | 24 Gated DeltaNet + 8 GQA |
+| Qwen4-35B-A3B-FP8 | `q4_model.c` `q4_forward.c` `q4_engine.c` `q4_gpu.c` `q4_gpu.m` `q4_gpu_shader.c` (+ `q4.h`) | native FP8-E4M3 routed experts (128×128 block scales, dequantized on the fly) + BF16 dense, four-stream hyper-connections, PLE n-gram + shared Qwen-ViT tower | 30 Gated DeltaNet + 10 full attention, 256 experts top-8; GPU decode as one command buffer |
 | Inkling-2-Mini | `ik.c` `ik_engine.c` `ik_prompt.c` `ik_vision.c` (+ `ik.h`) | packed NVFP4/MXFP8 experts + vision tower | looped attention + vision |
 | WeMM-Video-35BA3B | `wemm_model.c` `wemm_engine.c` `wemm_prompt.c` `wemm_media.c` `wemm_vision.c` `wemm_audio.c` `wemm_decode.m` (+ `wemm*.h`) | full BF16, ≈67.39 GiB | 30 Gated DeltaNet + 10 GQA; 256 experts, top-8 |
 
 `pfx.c`, `stream.c`, `sample.c`, `tokenizer.c`, `tools.c` and the server are shared by all
-six; the loader, precision handling, prompt template and kernels are family-specific.
+seven; the loader, precision handling, prompt template and kernels are family-specific.
+Qwen4's chat template is its own (`encode_q4()`, selected via `wemm_prompt_opts.q4`); it is
+not interchangeable with Qwen3.5's, and its prefix snapshot is written grouped by state
+kind rather than by layer order (DECISIONS §179/§183). Its decode path encodes all 40
+layers plus both attention kinds, the MoE and the output head into a single Metal command
+buffer; all layer norms share one resident buffer so none goes stale between buffers (§194).
 Exactly one checkpoint or generation/speech pipeline is resident at a time; a validated
 switch releases the previous engine and its state before loading the replacement.
 

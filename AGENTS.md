@@ -11,16 +11,16 @@ Deep documentation lives in `docs/`, where every page has an English `X.md` and 
 
 ## 1. What this is
 
-CWICK implements **eleven checkpoints** on Apple Silicon Macs: six text/multimodal models
+CWICK implements **twelve checkpoints** on Apple Silicon Macs: seven text/multimodal models
 (GLM-5.3-flash, DeepSeek-V4.1-Flash-1017, MiniMax-M3.1-Flash, Qwen3.5-9B,
-Inkling-2-Mini and WeMM-Video-35BA3B) and five generation/speech pipelines
+Qwen4-35B-A3B-FP8, Inkling-2-Mini and WeMM-Video-35BA3B) and five generation/speech pipelines
 (MiniMax-H3-Image, MiniMax-H3, MiniMax-Music3, YuE2-3B and Sophon-Realtime-32B-Tag). One C
 binary reads its checkpoints without runtime conversion or pruning, with an
 OpenAI-compatible server, a single-page console, a model library and five H5 apps.
 The large text models keep their weights on the SSD and stream them; the dense and
 smaller multimodal models are resident.
 
-**One model is resident at a time across all eleven checkpoints.** Text/multimodal
+**One model is resident at a time across all twelve checkpoints.** Text/multimodal
 checkpoints run whole: no pruning, no reduced top-k and no lowered precision. The
 resident model is reachable through the OpenAI-compatible APIs and, with `--jev`,
 `POST /v1/systemone`, which reads a typed decision from one prefill's distribution
@@ -28,7 +28,9 @@ without decoding. Image, video, music and speech pipelines use the same resident
 and release the previous model before loading.
 
 Measured decode for GLM / DeepSeek / MiniMax is 3.63 / 2.78 / 1.48 tok/s
-(`--backend metal`, full API request). WeMM and the other current measurements are
+(`--backend metal`, full API request). Qwen4's GPU single-step path measured
+34.34–34.97 tok/s over 800 tokens and 33.93 over 8000, with 838-token prefill at
+105.4 tok/s at the application boundary. WeMM and the other current measurements are
 recorded in `docs/PERF.md`; the WeMM figures are summarized in §3.
 
 ## 2. Hard constraints (read before you touch anything — these are not suggestions)
@@ -42,7 +44,7 @@ recorded in `docs/PERF.md`; the WeMM figures are summarized in §3.
   runtime weight-conversion step; Music3 uses its prepared checkpoint layout. One-off
   verification tools are plain C too (`tools/*.c`); shell only drives the compiler and
   the runs.
-- **Ten checkpoint paths**: six text/multimodal backends and four generation/speech
+- **Twelve checkpoint paths**: seven text/multimodal backends and five generation/speech
   pipelines share the process, sampler and server. Exactly one checkpoint or pipeline
   is resident; switching releases the old one before loading the new one. Each has its
   own loader, forward path and prompt or request contract. Adding one is another entry,
@@ -97,6 +99,27 @@ recorded in `docs/PERF.md`; the WeMM figures are summarized in §3.
     (`ABL=0..3`, `MODE`, `PF`, `RPF`, `TH`, `NSGV`), which is how its marginal row was traced
     to activation traffic rather than arithmetic. §62 is the verify and the drafter, §63 the
     per-row cost of the kernel that does it.
+  - Qwen4-35B-A3B-FP8: `q4_model.c` / `q4_forward.c` / `q4_engine.c` (+ `q4.h` /
+    `q4_engine.h`) and the GPU single-step path in `q4_gpu.c` / `q4_gpu.m` /
+    `q4_gpu_shader.c`. A native FP8 MoE checkpoint: 40 layers mixing 30 Gated
+    DeltaNet recurrent layers with 10 full-attention layers, 256 experts top-8 with
+    FP8-E4M3 experts (128×128 block scales) dequantized on the fly into f32 and BF16
+    dense projections — nothing pruned, nothing requantized into a wider copy. The
+    residual is a four-stream hyper-connection (`hc_count=4`, lowrank 256) and the
+    second layer carries an n-gram (PLE) embedding whose history hash is host state.
+    It reuses the same Qwen-ViT tower as WeMM for text/image/video input. Three details
+    are silent when wrong and are pinned in DECISIONS: the checkpoint ships its own
+    chat template through `encode_q4()` (tool markers 248058/248059, a distinct
+    system-before-tools order, no padding newline in `<think>` — reusing the Qwen3.5
+    template garbles the output, §179); the prefix snapshot `q4_prefix_pack` must be
+    written grouped (all recurrent ssm/conv first, then all full-attention K/V, then
+    the PLE ring) with `PFX_VERSION = 2` (§183/§184); and the small per-layer norm
+    weights must not be rebound one buffer at a time — they go stale across command
+    buffers and read back as zero, so all 40 layers' norms live in one resident
+    `G.buf_normall` (~1.25 MiB, §194). Its `--context` ceiling is 262144. Decode runs
+    as one Metal command buffer with a serial encoder and zero-copy activations;
+    `CWICK_Q4_GPU_STEP=0` falls back to the CPU pool, `CWICK_Q4_GPU_CHECK=1` compares
+    both, `CWICK_Q4_GPU_TIME=1` prints GPU time (§194/§196).
   - Inkling-2-Mini: `ik.c` / `ik_engine.c` / `ik_prompt.c` / `ik_vision.c` (+ `ik.h`).
     The complete 24-layer, three-pass loop model and its vision tower are resident and
     wired; packed NVFP4/MXFP8 experts stay resident, image prefill dequantizes active
@@ -112,7 +135,7 @@ recorded in `docs/PERF.md`; the WeMM figures are summarized in §3.
     `/v1/images/edits`), MiniMax-H3 (`h3v*.c/.m`, `/v1/videos`), MiniMax-Music3
     (`music.c`, `/v1/generate`), YuE2-3B (`yue2*.c/.m`, `/v1/generate`) and
     Sophon-Realtime-32B-Tag (`rt_*.c`, `/v1/realtime`). They occupy the same single
-    resident slot as the six backends.
+    resident slot as the seven backends.
   Supporting a new checkpoint means a new loader + any required dequantisation + a
   new prompt or request contract + new kernels. **It is not a config change.**
 - **Quality rules are non-negotiable**: top-k comes from the checkpoint's own
@@ -129,8 +152,8 @@ recorded in `docs/PERF.md`; the WeMM figures are summarized in §3.
 
 ### ✅ Landed
 
-- Eleven checkpoints are wired end to end: six text/multimodal backends (GLM, DeepSeek,
-  MiniMax-M3.1, Qwen3.5-9B, Inkling-2-Mini and WeMM-Video-35BA3B) plus MiniMax-H3-Image,
+- Twelve checkpoints are wired end to end: seven text/multimodal backends (GLM, DeepSeek,
+  MiniMax-M3.1, Qwen3.5-9B, Qwen4-35B-A3B-FP8, Inkling-2-Mini and WeMM-Video-35BA3B) plus MiniMax-H3-Image,
   MiniMax-H3, MiniMax-Music3, YuE2-3B and Sophon-Realtime-32B-Tag. All use `/v1/models` and the
   same validated switch path; only one is resident at a time. DeepSeek is bit-exact
   across the verified chain; GLM gets a structural check from `doctor` (see
@@ -148,10 +171,19 @@ recorded in `docs/PERF.md`; the WeMM figures are summarized in §3.
   Completions, Responses, Anthropic Messages and System One. `start.sh wemm` selects
   131072 context; GQA/DeltaNet state is ≈5.06 GiB and measured RSS is ≈73.6 GiB on the
   128 GiB machine. Attachments are inline base64/data URLs; remote URLs fail closed.
+- Qwen4-35B-A3B-FP8 runs whole (native FP8 experts + BF16 dense, no pruning or
+  requantisation) through all four text interfaces plus System One. Its GPU
+  single-step decode — one command buffer, serial encoder, zero-copy activations —
+  measured 34.34–34.97 tok/s on 800 tokens and 33.93 on 8000; application-side
+  prefill reached 105.4 tok/s on 838 tokens (server long-context log 113–117).
+  Three text interfaces returned byte-identical output and System One gave a typed
+  decision (p=0.929). The per-layer norm buffers that went stale between command
+  buffers were consolidated into one resident `G.buf_normall` (§194); the model
+  residency gauge is wired (§195); both held on a fresh production instance (§196).
+  `CWICK_Q4_GPU_STEP=0` falls back to the CPU pool when needed.
 - WeMM representative full-chain prefill is 27.72–35.25 tok/s and decode is
-  12.02–14.38 tok/s; grouped short decode is 17.30 tok/s. The 80 tok/s prefill and
-  40 tok/s decode targets are not met. A 256-token prefill chunk reached 46.43 tok/s
-  but was rejected for correctness and is not enabled.
+  12.02–14.38 tok/s; grouped short decode is 17.30 tok/s. A 256-token prefill chunk
+  reached 46.43 tok/s but was rejected for correctness and is not enabled.
 - The bundled Web composer accepts multiple local images, audio and video, stores
   bounded blobs in IndexedDB, and replays them in order through Chat Completions,
   Responses and Anthropic Messages. System One accepts ordered media arrays and
@@ -231,9 +263,9 @@ recorded in `docs/PERF.md`; the WeMM figures are summarized in §3.
   "will not serve it".
   Ten questions and 26 options are the deliberate differences (`docs/DECISIONS.md` §48).
 - Context: `--context` is KV capacity; `serve` defaults to 131072. `start.sh` uses
-  500000 for GLM and DeepSeek, 32768 for MiniMax and Inkling, and 131072 for Qwen3.5
-  and WeMM (MiniMax/Inkling KV is 2.3 KiB per position per layer, so 500K would be
-  64 GiB).
+  500000 for GLM, DeepSeek, WeMM and Qwen4, 32768 for MiniMax and Inkling, and 131072
+  for Qwen3.5 (MiniMax/Inkling KV is 2.3 KiB per position per layer, so 500K would be
+  64 GiB). Qwen4 accepts the 500000 setting but its effective ceiling is 262144.
 - Thinking depth: 关/低/中/高/超高/极致 → 0/512/2048/8192/16384/32768, and **the engine
   enforces the ceiling itself** (it writes the closing marker into both the output and the
   context when the budget is spent). **A request with no reasoning field defaults to 关**
@@ -256,10 +288,12 @@ recorded in `docs/PERF.md`; the WeMM figures are summarized in §3.
   checkpoint — per-layer is the only useful granularity, otherwise a single-block prompt
   prints nothing for minutes), decode reports `decode(thinking)` / `decode(content)` /
   `decode(tools)` separately on every per-step and periodic line. The phase hint is
-  pushed to all six text/multimodal backends (`engine.c`: DS / MiniMax / Qwen3.5 /
-  GLM / Inkling / WeMM), and the transition line also carries the finished phase's
+  pushed to all seven text/multimodal backends (`engine.c`: DS / MiniMax / Qwen3.5 /
+  Qwen4 / GLM / Inkling / WeMM), and the transition line also carries the finished phase's
   rate. Qwen3.5's prompt ends with
-  `<think>\n`, so its open marker is found in a 4-token window (§56).
+  `<think>\n`, so its open marker is found in a 4-token window (§56). Qwen4 ships its
+  own chat template (`encode_q4()`), distinct from Qwen3.5's — do not reuse one for
+  the other (§179).
 - Decision prefill (`jev.c` + `engine.c`, `docs/DECISIONS.md` §44): the questions of one
   request are encoded up front, the longest common *token* prefix is prefilled once and
   each question resumes from it. MiniMax: 1145 input tokens → 449 prefilled,
@@ -333,8 +367,8 @@ recorded in `docs/PERF.md`; the WeMM figures are summarized in §3.
 
 ### Measured limits and rejected changes
 
-- The enabled WeMM path remains at the representative rates in §3; the 80/40 tok/s
-  targets are not met, and the faster 256-token chunk failed correctness.
+- The enabled WeMM path remains at the representative rates in §3; the faster
+  256-token prefill chunk failed correctness.
 - Wiring the DeepSeek expert cache: **don't** — measured slower (hit rate unchanged, step
   time longer).
 - MiniMax on the GPU: measured slower at these shapes; it is not a backend switch.
@@ -352,13 +386,14 @@ src/
   moe.c            routing + expert GEMV/GEMM
   sample.c         sampling (t<=0 argmax; top_k → top_p → draw, HF order)
   pfx.c            prefix-cache snapshots (KV checkpoints on disk)
-  models.c         model discovery + served aliases for all eleven checkpoints
+  models.c         model discovery + served aliases for all twelve checkpoints
   tokenizer.c      BPE; log.c logging; logcap.c the ring behind /v1/logs
   mem.c / pool.c   memory and the NEON thread pool; prof.c phase timing (CWICK_PROFILE=1)
   metal*.c/.m      Metal kernels and the zero-copy arena
   ds_*.c           DeepSeek backend (FP4 experts, FP8 attention, prompt template)
   mm_*.c           MiniMax backend (NVFP4 experts, bf16 GQA, the <mm:think> markers)
   q35_*.c/.m       Qwen3.5 dense BF16 backend, GPU decode and shaders
+  q4_*.c/.h/.m     Qwen4 native FP8 MoE backend, one-command-buffer GPU decode and shaders
   ik_*.c           Inkling loop MoE, packed experts, prompt and vision tower
   wemm_*.c/.h/.m   WeMM Qwen3.5-MoE, prompt/media, ViT, Whisper/Q-Former, native decode
   h3*.c/.m         MiniMax-H3-Image pipeline
@@ -380,7 +415,7 @@ docs/             architecture, storage, performance, decisions, server, precisi
 tests/test_cwick.c full regression suite
 tools/            standalone C probes: kernel benchmarks, layer tests, model runners;
                  musicprobe (Music3), wemmprobe and wemmmediaprobe (WeMM)
-start.sh          recommended entry point: prefix cache + web + LAN + six text/model
+start.sh          recommended entry point: prefix cache + web + LAN + seven text/model
                   aliases + four pipeline dirs + password
 ```
 
@@ -494,3 +529,10 @@ step, so a drafter needs > 2.5 tokens per forward on ordinary text to pay.
 - When the output looks wrong, find a trustworthy baseline before suspecting a kernel: a
   "corrupted batched prefill" once turned out to be greedy decoding repeating itself on a
   prompt that repeated one phrase 30 times (`mechanical, mechanical,,`).
+- Qwen4 speaks a **different chat template** from Qwen3.5 despite sharing the WeMM
+  encoder (`wemm_prompt_opts.q4`, set by `model_id_uses_q4()`, selects `encode_q4()`).
+  Reusing the Qwen3.5 template garbles output; `<tool_call>` is token 248058 (§179).
+  Write its prefix snapshot **grouped by state kind**, not layer order (§183/§184).
+- Qwen4's first decode divergence was **small per-layer norm buffers going stale across
+  command buffers** and reading back as zero. Keep all 40 layers' norms in one resident
+  MTLBuffer (`G.buf_normall`, §194); never rebind them one buffer at a time.

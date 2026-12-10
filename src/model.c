@@ -21,6 +21,7 @@
 #include "cwick.h"
 #include "json.h"
 #include "models.h"
+#include "q4.h"
 #include "util.h"
 
 #include <stdlib.h>
@@ -912,7 +913,8 @@ cwick_status cwick_model_spec_load(const char *path, cwick_model_spec *spec,
      * the historical inner-first precedence. */
     const char *outer_type = cwick_json_str(cwick_json_get(root, "model_type"));
     const char *model_type = cwick_json_str(cwick_json_get(cfg, "model_type"));
-    if (outer_type && strcmp(outer_type, "wemm_qwen3_5_moe") == 0)
+    if (outer_type && (strcmp(outer_type, "wemm_qwen3_5_moe") == 0 ||
+                       strncmp(outer_type, "qwen4_moe", 9) == 0))
         model_type = outer_type;
     if (!model_type) model_type = outer_type;
     if (!model_type) {
@@ -943,6 +945,12 @@ cwick_status cwick_model_spec_load(const char *path, cwick_model_spec *spec,
     if (strcmp(model_type, "deepseek_v41") == 0 ||
         strcmp(model_type, "deepseek_v41_text") == 0) {
         cwick_status st = ds_spec_fill(root, cfg, spec, err);
+        cwick_json_free(root);
+        return st;
+    }
+    if (strncmp(model_type, "qwen4_moe", 9) == 0) {
+        json_value *tc2 = cwick_json_get(root, "text_config");
+        cwick_status st = q4_spec_fill(root, tc2 ? tc2 : cfg, path, spec, err);
         cwick_json_free(root);
         return st;
     }

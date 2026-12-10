@@ -44,6 +44,8 @@ void     q35m_free(void *h);
 int      q35m_resolve(const void *p, size_t len, void **buf, size_t *off);
 int      q35m_begin(void);
 int      q35m_flush(void);
+int      q35m_flush_async(void);
+int      q35m_sync(void);
 void     q35m_abort(void);
 
 int q35m_gemv(void *W, size_t woff, uint32_t k, uint32_t cols,

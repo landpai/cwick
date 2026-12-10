@@ -515,6 +515,36 @@ void cwick_metal_set_slot(int slot);
 int cwick_metal_linear_bf16(const void *w_bf16, const float *x, float *out,
                            int64_t k, int64_t cols);
 
+/* BF16 weight GEMM over m activation rows: the GPU twin of cwick_gemm_bf16
+ * (out[m][cols] = x[m][k] * w[cols][k]^T, w is row-major BF16). Returns 0 when
+ * k is not a multiple of 128, the pointers are not 8-byte aligned, the
+ * pipeline is missing or the weight mapping is not mappable -- the caller then
+ * runs the CPU GEMM. The dot products are bit-exact per element against the
+ * same BF16 values, but the summation order is lane-strided, so greedy output
+ * can differ from the CPU path in the last bits. */
+int cwick_metal_gemm_bf16(const void *w_bf16, const float *x, float *out,
+                          uint32_t k, uint32_t n, uint32_t m);
+
+/* Qwen4 full-attention prefill (flash-attention online softmax) for one layer.
+ * qg is [n][2*H*HD] with q in the first HD slots of each head and its output
+ * gate in the next HD; kc/vc are the layer's [kcap][KVH*HD] KV cache; out is
+ * [n][H*HD]. kcap is the cache capacity in tokens, not the rows in use -- the
+ * no-copy wrap is created over the whole array once. HD must be 256 and H must
+ * be even. Returns 0 when the shape, the pipeline or the KV wrap is not
+ * available, and the caller then runs the CPU loop. The softmax is accumulated
+ * per key tile in one pass, so the summation order is not the CPU's; greedy
+ * output can differ in the last bits. */
+int cwick_metal_q4_attn(const float *qg, const float *kc, const float *vc,
+                        float *out, int64_t n, int64_t pos, int64_t kcap,
+                        int H, int KVH, int HD, float scale);
+/* Cumulative wall and GPU time inside the attention bridge, in nanoseconds,
+ * plus the call count. The difference is encode/submit/wait overhead. */
+void cwick_metal_q4_attn_prof(uint64_t *wall_ns, uint64_t *gpu_ns, long *calls);
+void cwick_metal_q4_attn_prof2(uint64_t *view_ns, uint64_t *copy_ns,
+                               uint64_t *gap_ns);
+void cwick_metal_q4_attn_prof3(uint64_t *enc_ns, uint64_t *commit_ns,
+                               uint64_t *wait_ns);
+
 /* Plain f32 linear for the speech stages: y[m][n] = x[m][k] * w[n][k]^T.
  * Returns 0 when the shape, alignment or policy does not suit the GPU, and
  * the caller must then use Accelerate. Enabled by `--backend metal` or
@@ -574,6 +604,51 @@ int   cwick_metal_batch_gemv(void *batch, const void *w_fp8,
                             const float *scale_inv, const float *x,
                             float *out, int64_t k, int64_t cols, int64_t ncb,
                             int64_t n_rows, int64_t stride);
+/* Same batch, but the leaf is a matrix-unit GEMM over n_rows activation rows
+ * instead of n_rows single-row GEMVs. This is what makes grouping the routed
+ * experts by expert pay: the weight tile is dequantised once and reused
+ * across every token that chose that expert, so each weight byte crosses DRAM
+ * once per chunk rather than once per assignment. Requires k % 128 == 0 and
+ * cols % 64 == 0; returns 0 (batch poisoned, caller redoes it on the CPU)
+ * otherwise. */
+int   cwick_metal_batch_gemm_blk(void *batch, const void *w_fp8,
+                                const float *scale_inv, const float *x,
+                                float *out, int64_t k, int64_t cols,
+                                int64_t ncb, int64_t n_rows, int64_t stride);
+
+/* One entry of a whole-layer expert dispatch: the same tile as
+ * cwick_metal_batch_gemm_blk, but addressed by offset inside a shared window
+ * instead of by pointer, so 256 experts can ride in one dispatch.
+ *
+ * `sel` chooses between the two weight/scale windows the call binds (0 for
+ * gate, 1 for up); the down projection uses its own call with one window.
+ * `x_off`/`o_off` are element offsets into the call's `x`/`out` arrays. */
+typedef struct {
+    const void *w;
+    const float *s;
+    uint32_t k, cols, ncb, n_rows, stride;
+    uint32_t sel;
+    uint32_t x_off, o_off;
+} cwick_metal_blk_desc;
+
+/* Adopt [addr, addr+len) as one no-copy Metal buffer so later calls can
+ * address anything inside it with an offset. Used once per (layer,
+ * projection) expert group at load; returns 0 when the range cannot be
+ * wrapped, in which case callers keep the per-expert path. */
+int   cwick_metal_adopt_range(const void *addr, size_t len);
+
+/* Batch of cwick_metal_blk_desc entries, expanded to (expert, row tile) and
+ * dispatched as one grid whose z axis walks the table. `w1`/`s1` may be NULL
+ * when every entry has sel == 0. Returns 0 (batch poisoned) if the entries
+ * do not share the bound windows or the shape checks fail. */
+int   cwick_metal_batch_gemm_blk_x(void *batch,
+                                  const void *w0, size_t w0_len,
+                                  const void *s0, size_t s0_len,
+                                  const void *w1, size_t w1_len,
+                                  const void *s1, size_t s1_len,
+                                  const float *x, size_t x_elems,
+                                  float *out, size_t out_elems,
+                                  const cwick_metal_blk_desc *d, int n);
 int   cwick_metal_batch_end(void *batch);
 void  cwick_metal_batch_abort(void *batch);
 
@@ -798,6 +873,13 @@ void cwick_gemm_fp8(float *out, int64_t rows, int64_t k, int64_t cols,
  * memory budget. */
 void cwick_gemv_bf16(float *out, int64_t k, int64_t cols, const float *in,
                     const void *w_bf16);
+/* Same arithmetic on the calling thread: for a 256-row projection the pool
+ * round trip costs more than the kernel. */
+void cwick_gemv_bf16_serial(float *out, int64_t k, int64_t cols,
+                            const float *in, const void *w_bf16);
+/* Force the worker pool even below the normal row threshold. */
+void cwick_gemv_bf16_parallel(float *out, int64_t k, int64_t cols,
+                              const float *in, const void *w_bf16);
 typedef struct {
     float *out;
     int64_t k, cols;
@@ -806,9 +888,20 @@ typedef struct {
 } cwick_gemv_bf16_item;
 /* Independent single-row BF16 projections in one pool dispatch. */
 void cwick_gemv_bf16_group(const cwick_gemv_bf16_item *items, int n);
+void cwick_gemv_bf16_group_parallel(const cwick_gemv_bf16_item *items, int n);
 void cwick_gemv_fp8_rows(float *out, int64_t rows, int64_t k, int64_t cols,
                         const float *in, const void *w_fp8,
                         const float *scale_inv, int64_t ncb);
+/* Leaf form of the same column-major walk, with no pool dispatch: output
+ * columns [c0,c1) for every input row. Callers that already own a pool (a
+ * grouped MoE expert sweep) use this to keep one weight column in L1 across
+ * all tokens assigned to that expert. Arithmetic is byte-identical to
+ * cwick_gemv_fp8 / cwick_gemv_fp8_sub — same fp8_block_dot, same double
+ * outer accumulation — just a different loop order. */
+void cwick_gemv_fp8_rows_sub(float *out, int64_t rows, int64_t k, int64_t cols,
+                             int64_t c0, int64_t c1, const float *in,
+                             const void *w_fp8, const float *scale_inv,
+                             int64_t ncb);
 /* Stop cwick_gemv_fp8_rows from retrying the GPU one matrix at a time. The
  * batched prefill group sets this while it redoes a group on the CPU. */
 void cwick_prefill_metal_suspend(bool on);
@@ -1196,6 +1289,9 @@ cwick_status cwick_expand_image_placeholders(const uint32_t *ids, int64_t n_ids,
 struct cwick_prefix_state;
 void cwick_engine_set_prefix_capture(cwick_engine *eng,
                                     struct cwick_prefix_state *out);
+/* Qwen4-only: take the snapshot at this exact prefill position, where the
+ * non-rewindable recurrence matches the KV rows being stored. */
+void cwick_engine_set_prefix_capture_at(cwick_engine *eng, int64_t pos);
 void cwick_engine_set_prefix_capture_done(
     cwick_engine *eng, void (*fn)(void *user, struct cwick_prefix_state *s),
     void *user);
@@ -1310,14 +1406,24 @@ cwick_status cwick_engine_prefill_logits_with_images(
 cwick_status cwick_engine_wemm_process_media(
     cwick_engine *eng, const cwick_tokenizer *tok,
     wemm_media_batch *batch, cwick_error *err);
+/* `prompt` is the FULL prompt and `prefix_skipped` the number of tokens
+ * already replayed from a prefix cache. Media spans must be located in the
+ * full prompt: an attachment can sit entirely inside the replayed prefix, in
+ * which case its embedding is already in the snapshot and must not be
+ * injected again. The engine derives the slice it prefills from the two
+ * lengths. Before this was explicit the server passed only the tail and a
+ * cached image made span location fail with "media placeholder count does
+ * not match attachments". */
 cwick_status cwick_engine_generate_stream_wemm(
     cwick_engine *eng, const uint32_t *prompt, int64_t prompt_len,
-    int64_t max_new, const int64_t *rope_t, const int64_t *rope_h,
-    const int64_t *rope_w, const wemm_media_batch *batch,
+    int64_t prefix_skipped, int64_t max_new,
+    const int64_t *rope_t, const int64_t *rope_h, const int64_t *rope_w,
+    const wemm_media_batch *batch,
     cwick_token_sink sink, void *user, cwick_gen_result *result,
     cwick_error *err);
 cwick_status cwick_engine_prefill_logits_wemm(
     cwick_engine *eng, const uint32_t *prompt, int64_t prompt_len,
+    int64_t prefix_skipped,
     const int64_t *rope_t, const int64_t *rope_h, const int64_t *rope_w,
     const wemm_media_batch *batch, float *logits_out, cwick_error *err);
 
@@ -1655,6 +1761,18 @@ typedef struct cwick_server_options {
      * remember anything is not what the app market is for. Pass a path under
      * /dev/null only if you really mean "throw everything away". */
     const char *store_path;
+    /* Temperature to use for a request that declares tools and does not set
+     * one itself (--tool-temperature, CWICK_TOOL_TEMPERATURE, 0 = off).
+     *
+     * Without this the request inherits the checkpoint's generation_config
+     * temperature, which is a chat default: Qwen4 ships 1.00, and at 1.00 a
+     * model writing code draws a wrong delimiter every few hundred
+     * characters. One such character in a tool call is enough -- the call
+     * fails, the client resends the same broken command, the model copies it
+     * verbatim out of the transcript, and the turn loops until the client
+     * gives up. Tool traffic is the one place where the checkpoint default is
+     * not a sane default. */
+    float tool_temperature;
 } cwick_server_options;
 
 cwick_status cwick_server_run(cwick_engine *eng, const cwick_server_options *opt,

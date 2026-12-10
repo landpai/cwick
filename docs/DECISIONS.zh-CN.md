@@ -5467,3 +5467,1672 @@ didCompleteWithStartTime:endTime:error:]`。故障地址不在任何内存区域
 prefill）——即复现崩溃的场景——现在三问返回 200，
 `decision done: 10133 input tokens ... 35.88 tok/s`，无新增崩溃报告，进程存活。
 `make test` PASS。
+
+## §149 (2026-12-07) Qwen4 路由专家：router 必须保持原始 BF16，不能用放宽后的 f32 向量
+
+**现象。** 加载真实 `Qwen4-35B-A3B-FP8` 权重后，贪心解码 "The capital of
+France is" 得到 `the`（id 279），随后退化成 "the capital is the capital is
+capital capital ..."。同一 5-token prompt 的 HF golden 结果里 `Paris`（id
+11751）排第 1（logit 17.0）。逐层对比把问题收窄到 MoE：GDN 输出 cos +1.0000、
+MoE 输入 cos +1.0000、shared expert 接近，但 routed 贡献 rms 0.0104 对 HF
+0.0538，routed cos 仅 0.096。
+
+**排除项。** FP8 E4M3 解码与 128×128 分块 scale 是对的：用 cwick 的
+`cwick_fp8_e4m3_to_f32` 和 `weight_scale_inv` 反量化
+`experts.0.gate_proj/up_proj.weight`，与 HF `gate_up_proj[0]` 的 cos 为
+0.999998 / 0.999994。再用原始权重加 HF 自己的 router indices/weights 在
+NumPy 里重算 routed，与 HF 贡献 cos 0.99999。因此权重、scale 索引、SwiGLU
+和 down 投影都没问题——错在更上游的专家选择。
+
+**根因。** `q4_layer.router` 声明成 `q4_vec`，用 `q4_bind_vec` 绑定，把 BF16
+`[256, 2048]` 的 gate 权重放宽成了 f32 数组。而 `moe_layer()` 把这个 f32
+指针传给 `cwick_gemv_bf16`——后者把操作数当原始 BF16 位模式读。每个解码后的
+float 被按两个 uint16 重新解释：router logits 变得又小又正、几乎均匀（rms
+0.225，top-8 ≈ 0.0062），选中了 `[59, 5, 159, 229, ...]` 而不是 HF 的
+`[74, 252, 103, 171, ...]`。logits 几乎相等时 top-8 权重没有意义，routed
+求和近乎抵消。
+
+**修复。** 把 `router` 声明为 `q4_mat`（原始 BF16），用 `q4_bind_mat` 按
+`[n_experts][dim]` 绑定，并把 `L->router.w` 传给 `cwick_gemv_bf16`。从
+q4_vec 释放列表里移除这个已不适用的放宽向量。不复制权重、不改算术——只是让
+GEMV 终于读到它期望的位模式。
+
+**验证。** 同一 dump 工具在 L0/token 4：router top-8 集合现与 HF 一致；
+softmax8 `[0.0763, 0.0250, 0.0140, ...]` 归一化后正是 HF 的
+`[0.5156, 0.1670, 0.0952, ...]`；routed rms 0.053738 对 HF 0.053767，cos
+0.99998。贪心 top1 变成 `Paris`（id 11751，logit 16.134）。24-token 续写：
+"The capital of France is known for its iconic landmarks such as the Eiffel
+Tower and the Louvre Museum. It is a major cultural and political" ——全程通顺
+英文。本 prompt 上 Metal prefill 9.71 tok/s、decode 8.89 tok/s。
+`CWICK_Q4_GREEDY`/`CWICK_Q4_DEBUG` 与 `CWICK_Q4_DUMP_*` 仅为诊断钩子，全部受
+环境变量控制。
+
+## §150 (2026-12-07) Qwen4 四接口：typed decision 与逐块 prefill 进度
+
+**媒体链路。** 同一组附件（`input/sample_1024.png`、
+`output/app3-sample1024-30step-final.mp4`）走完四个接口。chat / responses /
+messages 各自输出了通顺的英文图像描述；`/v1/systemone` 带图+视频在 4104-token
+prompt 上回答 "yes, a person moves"（p=0.9023）。四接口全部 HTTP 200。
+`jev.c` 为 `qwen4_moe` 选用与 WeMM 相同的 `wemm-chat-closed` ChatML 适配器，
+决策读出因此看到正确的 assistant 头。
+
+**进度缺口。** 决策路径经 `q4_engine_prefill_logits_media` 到达 Qwen4，而该
+函数把整个 prompt 一次性交给 `q4_model_forward`——不分块、无进度。数分钟的
+prefill 期间 `/v1/metrics` 停在 0/0，stdout 只有开始与结束两行。生成路径早已
+按 `Q4_CHUNK=256` 分块并用 `mm_prefill_progress_*` 打点，决策路径没有。
+
+**修复。** `q4_engine_prefill_logits_media` 改为按 `Q4_CHUNK` 分块，媒体 span
+按块裁剪并 rebase 到偏移 0（与 `q4_generate_core` 同契约），驱动
+`mm_prefill_progress_begin/done/end`。纯文本决策路径
+（`cwick_engine_prefill_logits_at`）也为 `eng->q4` 补齐 begin/end/done。算术
+不变——只改 forward 的切片与上报方式。
+
+**验证。** 708-token 文本决策现打印 `[req 2] [prefill] 256/708 ... 512/708
+... 708/708`，带请求编号、时间戳与 ETA，与 chat 路径及 goal.md 阶段日志契约
+一致。`make test` PASS。
+
+**实测全链路数据**（Metal，本机 128 GiB 主机）：
+
+| 接口 | prompt tokens | 媒体编码 | prefill | decode |
+|---|---|---|---|---|
+| chat/completions（图+视频） | 4010 | 67.0 s | 6.43 tok/s（624 s） | 4.96 tok/s（58 tok） |
+| chat/completions（图） | 1060 | 20.9 s | ~6.7 tok/s | 4.9 tok/s（48 tok） |
+| responses（图） | 1060 | 20.9 s | ~6.7 tok/s | 4.9 tok/s（48 tok） |
+| messages（图） | 1060 | 20.9 s | ~6.7 tok/s | 4.9 tok/s（48 tok） |
+| systemone（图+视频） | 4104 | 67.8 s | 5.76 tok/s（713 s） | 无（readout） |
+| systemone（文本） | 708 | — | 8.45 tok/s（84 s） | 无（readout） |
+
+主机 wired 保持 64.4 GiB，低于 102.4 GiB 上限；本次运行未开启压缩或 swap。
+
+## §151 (2026-12-07) Qwen4 decode：本 checkpoint 上 Metal expert GEMV 与 CPU 打平
+
+**同场 A/B。** 同一二进制、同一 prompt（"The capital of France is"）、贪心、
+24 token，`--backend metal` 对 `--backend cpu`：
+
+| 后端 | prefill | decode（23 步） |
+|---|---|---|
+| metal（expert GEMV → GPU） | 9.49 tok/s（527 ms） | 8.85 tok/s（2599 ms） |
+| cpu（expert GEMV 在 CPU 池） | 9.36 tok/s（534 ms） | 9.19 tok/s（2503 ms） |
+
+**解读。** Metal 在 prefill 上处于噪声范围内，decode 反而慢约 4%。Qwen4 每层
+只路由 256 个专家中的 8 个；一步是 40 层 × 8 专家 × 3 次 GEMV = 960 次小
+dispatch。瓶颈是 dispatch 延迟而非 FLOPs 或带宽，CPU 池把这些 GEMV 留在本地。
+这与先前本机带宽结论（CPU 与 GPU 不可相加）同形，这次在 Qwen4 的 FP8 专家
+路径上专门确认。
+
+**决定。** 保持 `--backend metal` 为请求的默认后端——它是 goal.md 指定后端，
+且 prefill 略快。不宣称 Qwen4 的 Metal decode 收益，诚实数字是打平。真正的
+余量在视觉塔（27 层，1024² 图 + 2916 行视频共 67 s）上 Metal，但那是独立
+移植，不是低风险调参。已否决且未合入：热路径 scratch 复用（14 次 malloc ×
+40 层 × 8.5 tok/s ≈ 4700 次/s ≈ 0.2 ms/s，不足一步的 0.1%）。
+
+## §152 (2026-12-07) Qwen4 decode：批量化独立小 GEMV，不改动算术
+
+**目标.** 在 `--backend metal`、goal.md 约束（不剪枝、不降精度、完整模型）
+下把 decode 提到 40 tok/s。未达到：诚实的交付数字是 **13.5 tok/s**
+（23 token / 1702 ms），基线为 8.3–8.9 tok/s。剩余差距是结构性的，
+下面用分阶段计时说明。
+
+**同场 A/B** — 同一二进制、同一 prompt "The capital of France is"、贪心、
+24 token、`--backend metal`、23 步 decode：
+
+| 变体 | decode | tok/s | 输出 |
+|---|---|---|---|
+| 基线 | 2769 ms | 8.31 | 参考 |
+| 基线复测 | 2663 ms | 8.64 | 参考 |
+| Metal FP8 专家批处理（`CWICK_Q4_EXPERT_BATCH=1`） | 3018 ms | 7.62 | **第 1 个 token 后发散** |
+| CPU 专家分组（`CWICK_Q4_MOE_GROUP=1`） | 2202 ms | 10.45 | 逐字节一致 |
+| + BF16 dense 分组（`CWICK_Q4_DENSE_GROUP=1`） | 2128 ms | 10.81 | 逐字节一致 |
+| + lm_head 批处理（`CWICK_Q4_HEAD_GPU=1`） | 1971 ms | 11.67 | 逐字节一致 |
+| + NEON 循环状态更新 | 1661 ms | 13.85 | 逐字节一致 |
+| 强制小 GEMV 串行（`CWICK_Q4_SMALL_SERIAL=1`） | 1749 ms | 13.15 | 逐字节一致 |
+| 强制小 GEMV 并行（`CWICK_Q4_PARA_SMALL=1`） | 1808 ms | 12.72 | 逐字节一致 |
+| **新默认（全部交付开关）** | **1702 ms** | **13.52** | **逐字节一致** |
+
+**交付内容及安全性.** Qwen4 每一步的耗时被大量*小* GEMV 支配，它们的
+fork/join 开销大于算术本身。三处改动把互不依赖的投影合成一次派发，同时
+保留完全相同的叶子 kernel 与逐列求和顺序：(1) 8 个选中专家的 gate/up 与
+down GEMV 按波次展平成一次 `pool_for`（叶子仍是 `cwick_gemv_fp8_sub`）；
+(2) q/k/v、gate/up、HC down/inject、PLE key/value 与 shared gate/up 用
+`cwick_gemv_bf16_group` 合并；(3) 词表级 lm_head 与循环状态更新走已有的
+批处理 / NEON 路径。三者默认开启，各有 `=0` 回退开关。上表标记为一致的
+每个变体，输出都与参考续写逐字节比对过。
+
+**否决、未交付.** (a) Metal FP8 专家批处理：更慢*且*结果错误——第一个
+token 一致、第二个开始发散；GPU kernel 在 Qwen4 专家形状上与 CPU 列
+kernel 数值不等价，只看 tok/s 的 A/B 会掩盖正确性回归。(b) Metal BF16
+dense 批处理（`CWICK_Q4_DENSE_GPU=1`）：8.48 tok/s，差于 CPU 分组；
+bridge 的零拷贝窗口检查拒绝多数分组、步中途回退。(c) 强制小 GEMV 串行
+或并行：都输给线程池自身的工作阈值。选项以 env 开关保留在代码中便于复现。
+
+**剩余余量，分阶段（`CWICK_Q4_PROF=1`，ms/token）.** 总计 74.7 =
+attn 57.8（HC 30.2、mixer 27.5 = LA proj 12.7 + recurrent 4.2 + out 5.2）
++ ffn_mix 9.0（routed 16.8 跨层、shared 2.7）+ head 7.9。30.2 ms 的 HC
+是稠密 BF16 低秩投影（dim 2048 × 8 头 × 40 层），已经分组；12.7 ms 的
+linear-attn 投影与 16.8 ms 的 routed 专家同样受约 1 GiB 常驻权重的带宽限制。
+13.5 tok/s 时一步 74 ms；40 tok/s 需要 25 ms——要在 goal.md 不允许降精度的
+前提下把稠密投影流量砍到 1/3，此 checkpoint 上做不到。这与 §65 是同一堵墙
+（每 token 一趟权重由带宽决定），只是在 Qwen4 上实测到了。真正剩下的杠杆
+是架构性的（批量/prefill 复用、常驻 KV 融合），不是调参旋钮。
+
+**回归.** 新默认下 Qwen4 serve 路径的 `/v1/chat/completions`、
+`/v1/responses`、`/v1/messages` 均返回 HTTP 200 且文本通顺；
+`/v1/systemone` 需要 `--jev` 启动开关，本次未启用（其 "unknown endpoint"
+回复属于配置问题，不是代码问题）。
+
+## §153 (2026-12-07) Qwen4 批量专家 GEMV：「数值不等价」实为输入拷贝 bug
+
+**发现.** §152 否决 `CWICK_Q4_EXPERT_BATCH=1` 的理由是「GPU kernel 在 Qwen4
+专家形状下数值不等价：第一个 token 对、第二个发散」。这个诊断错了。kernel 没问题,
+出错的是 host 侧拷贝的输入字节数。
+
+**根因.** `metal_objc.m` 里 `cwick_metal_batch_gemv_bridge` 和
+`cwick_metal_gemv_fp8` 都用 `xbytes = n_rows * stride * sizeof(float)` 计算输入
+缓冲长度。MSL kernel 对每行读 `xr[0..k)`(`xr = x + row*stride`),所以缓冲必须容纳
+`(n_rows-1)*stride + k` 个 float。两处调用满足 `stride == k`(DeepSeek prefill 的 rows
+路径传 `stride = vgs[e].cols == k`),新旧公式一致,那条路径从未受影响。Qwen4 专家
+batch 传 `n_rows=1, stride=1, k=E/F`,旧公式只拷了 **4 字节**,而 kernel 读 k 个
+float —— GPU 读到未初始化内存。于是首个 token 看似合理,之后发散。
+
+**修复.** 两处 bridge 改为 `xbytes = ((n_rows-1)*stride + k) * sizeof(float)`。
+DeepSeek 中 `stride == k` 的调用逐字节不变;只有 Qwen4 `stride=1` 的专家 batch 变化。
+
+**验证(greedy,同 prompt、同二进制).** 测试时把 `generation_config.json` 设为
+`do_sample=false, temperature=0`,结束后恢复;默认 CPU 分组与
+`CWICK_Q4_EXPERT_BATCH=1` 生成了完全相同的 12-token 续写
+`known for its iconic landmarks such as the Eiffel Tower and`,两者均 13.85 tok/s。
+greedy 输出一致才是正确性门;采样 A/B 本身就可能不同,不能作证据。修好的 GPU batch
+数值有效,但没有吞吐收益 —— CPU 专家分组(§152)已经达到同样速率,默认值保持不变。
+
+**仍未达到 40 tok/s.** §152 测得 74.7 ms/token,本次 77.3。`CWICK_Q4_PROF=1` 拆分:
+HC 31.7、mixer 27.2(LA proj 12.6 + rec 4.2 + out 5.3)、routed 17.8、shared 2.7、
+head 8.8 ms/token。HC 占一步的 41%:每 token 80 次 `hc_mix`,每次是一个 256 行 down
+和一个 8192 行 up,跑在低秩 BF16 投影上(约 640 MB/token 权重流量)。这不是线程不足 —— 
+强制并行(`CWICK_Q4_PARA_SMALL=1`)反而让 HC 从 31.7 升到 37.4 ms,因为 260 行的组低于
+`CWICK_POOL_MIN_WORK=512`,广播开销大于单核 NEON kernel 省下的时间。剩下的杠杆是这 80
+次调用的跨层局部性,不是更多线程;跨层融合的量化 A/B 仍待完成。
+
+### §153 补充：三个「批量」杠杆的实测
+
+修复拷贝 bug 后重测，全部 greedy，同一 12-token prompt 与 CPU 默认逐字节对照：
+
+| 杠杆 | decode | HC ms/token | 输出 |
+|---|---|---|---|
+| 默认（CPU 分组专家 + 分组 BF16） | 13.85 | 31.7 | 基准 |
+| `CWICK_Q4_EXPERT_BATCH=1`（修好的 FP8 GPU batch） | 13.85 | — | 一致 |
+| `CWICK_Q4_PARA_SMALL=1`（HC 强制 12 路线程池） | 12.48 | 37.4 | 一致 |
+| `CWICK_Q4_DENSE_BATCH=1`（HC 投影走 GPU） | 10.85 | 59.5 | 一致 |
+
+可见修好的 GPU 路径现在**数值正确**（早先的「数值不等价」结论已撤回），但没有一条更快：
+对 260 行的组强开线程，开销大于单核 NEON kernel；每个小投影一次 GPU commit，开销大于
+省下的带宽。server 按 goal.md §14 是单槽，因此跨请求批量不违反契约就无法加入。HC 的
+31.7 ms 来自每 token 80 次有依赖的 `hc_mix`；唯一没试过的杠杆是融合这些调用的权重流量，
+那需要重构层循环，不是一个开关。此项记为待办，不是「物理不可能」的结论。
+
+## §154 (2026-12-07) 对照一份公开的 FP8/NVFP4 部署：差距到底在哪
+
+**目的.** 弄清同一 checkpoint 上公开记录的 42–125 tok/s 从何而来，区分可迁移的工程
+优化与 goal.md 禁止的精度改动。本节不改代码。
+
+**同口径锚点.** 同一份**未修改**的 Qwen4 FP8 权重，在另一加速器（GB10，121.6 GiB
+统一内存）上，原版 vLLM、不改量化、不用 drafter，单流 **30.6 tok/s**（关 MTP）、
+MTP=1 时 **42.2 tok/s**。cwick 在 M3 Max 上同权重、不改精度，实测 **13.5 tok/s**。
+所以同一契约下的真实差距是 30.6 对 13.5（2.3×），不是 125 对 13.5（9×）。
+
+**公开数字的来源拆解：**
+
+| 杠杆 | 该部署的收益 | 对 cwick 的 goal.md 状态 |
+|---|---|---|
+| NVFP4 路由专家（46.9 GB vs 60.2 GB） | vLLM 48.1 vs 42.2 tok/s（+14%） | 禁止：改权重精度 |
+| MXFP8 稠密投影（320 张量） | mean +13%，plain decode +33% | 禁止：改权重精度 |
+| MXFP8 `lm_head` + 超连接 | 再 +14.5%，one-shot 算术无损 | 禁止：改权重精度 |
+| DFlash2 / MTP=1 投机解码 | FP8 上 30.6 → 42.2 tok/s（+38%） | 原则允许，但需 cwick 没有的 draft head，且 §65 显示投机在本硬件净亏 |
+| 多流批量（1 → 4/8 流） | 42 → 102 / 188 tok/s 聚合 | 禁止：goal.md §14 要求单槽队列 |
+| n-gram/PLE 表预热 | +6.3%，逐字节一致 | 允许，纯工程；cwick 的 PLE 已常驻，无 SSD 停顿可消除 |
+| drafter 的 CUDA graph | +1.5% | drafter 专用，不适用 |
+| chunked-prefill 调优 | TTFT -3% | 属 prefill，非 decode |
+
+**对 cwick 的结论.** 大部分大收益来自精度改动或批量/投机，两者都在 goal.md 契约之外。
+唯一无损且符合契约的剩余差距，是稠密投影与超连接的每 token 权重流量（cwick 的
+HC 31.7 ms 占一步 41%，§153）。这是内核/局部性问题，不是权重格式问题。把 HC 流量
+融合成更宽、更少的 dispatch 是具体的下一步；该公开部署自身的数据也佐证了同一热点
+（它必须专门给 242 个超连接权重打 MXFP8 补丁才能再拿 +14.5%），这是 HC 是正确靶点的
+独立证据。本节不宣称 cwick 单流能达到 40 tok/s。
+
+## §155 (2026-12-07) 跨层 HC 融合的评估；交付层内 HC down 并行
+
+**关于「跨层 HC 融合」。** 对 Qwen4 的 decode 无法成立,放弃的原因是从结构推导而非猜测:
+(1) wide residual R 是严格递推 —— 第 l 层的 `hc_mix` 消费的是第 l-1 层 `hc_combine`
+产出的 R,因此每 token 的 80 次 `hc_mix` 无法合成一个 pool job;(2) 每层通过
+`BIND_HC` 绑定自己的 HC 权重(`L->hc_attn_*`、`L->hc_ffn_*`),没有可融合成一个大
+GEMM 的共享矩阵。真正能融合的是单个 `hc_mix` 内部:down+inject 已经是一个
+`cwick_gemv_bf16_group`(§152)。
+
+**修正了 profiler。** 旧 `hc` 标签从上一层尾部开始计时,把 moe 时间错算进下一层的
+`hc`。新增独立 `qp_ple`/`qp_moe` 打点与五个 `hc_mix` 细分计数器
+(`CWICK_Q4_PROF`)。2048 hidden / 40 层下的准确每 token 分段:
+
+| 阶段 | ms/token |
+|---|---|
+| mixer(30 GDN + 10 全注意力) | 26.9 |
+| moe(routed 18.3 + shared 2.7) | 22.5 |
+| hc_mix 合计(down 11.09 + up 5.33 + gate 1.27 + rms 0.58 + inj 0.21) | 18.5 |
+| head | 8.0 |
+| ple | 0.45 |
+
+可见 HC 只是第三大块,不是第一 —— §153/§154 把 HC 当「唯一热点」是错位 prof
+导致的。mixer 和 moe 更大,而 §154 已表明那份 FP4/MXFP8 部署加速的正是这两块,
+靠的是改权重精度,goal.md 在此禁止。
+
+**交付.** HC down+inject 是 256+4 行的组,低于 `CWICK_POOL_MIN_WORK=512`,原本在调用
+线程串行执行。`CWICK_Q4_HC_DOWN_PARA`(默认**开**,`=0` 恢复串行)只把这一组改走
+`cwick_gemv_bf16_group_parallel`;up 保持本就并行的默认路径。与
+`CWICK_Q4_PARA_SMALL` 不同,它不会给 8192 行的 up 增加一次冗余 dispatch。细分 prof:
+`down 11.09 -> 4.17 ms/token`,hc 9.37 -> 5.17,ffn_mix 9.14 -> 5.32。
+
+**验证(greedy,30 token,同一二进制).** decode 13.82 -> **14.61 tok/s(+5.7%)**,
+输出逐字一致(`known for its iconic landmarks such as the Eiffel Tower and ...`)。
+相对 7 ms 的阶段节省,端到端增益较小,因为总时间由 mixer+moe 主导。`BUILD_EXIT=0`。
+
+**goal.md 下 40 tok/s 仍不可达.** 40 tok/s 需要 25 ms/token,本次改动后一步约 68 ms。
+剩下要砍的是 mixer(26.9)和 moe(22.5),即稠密 BF16 / FP8 权重流量 —— 正是 §154
+部署收窄到 FP4/MXFP8 的那些张量。不改精度的话,唯一剩下的杠杆是整步 GPU(q35 §222
+路线),而 Qwen4 没有对应 shader。记为待办工作,不宣称不可能。
+
+## §156 (2026-12-07) Qwen4 prefill：对照参考实测、首个分组收益、layer-major 分析
+
+**prefill 差距量化。** 同一 FP8 权重在参考 GB10 机器（非 Apple Silicon）上，~9K token
+prefill 用 2.3-2.4 s ≈ **4K tok/s**，短 prompt TTFT 0.15-0.25 s。cwick/M3 Max 改前实测
+677-token prompt **7.88 tok/s**、340-token prompt **10.32 tok/s** —— 低两个数量级。
+Qwen3.5 在同机达到 71-79 tok/s（§54），因为它有 `forward_prefill_mhc`：layer-major GEMM
+扫描。Qwen4 只有 token-major 循环（`q4_model_forward`: `for t { for l { ... } }`），每个
+token 都把每个权重矩阵当 GEMV 重读一遍。
+
+**交付：prefill 专家分组（+38%）。** `q4_model_forward` 调用
+`moe_layer(..., n == 1)`：n>1（prefill chunk）时 `batch_ok=0`，每层每 token 强制 8 次串行
+FP8 GEMV，而 prefill 循环本就一次一个 token、scratch 也是 Q4_CHUNK-wide —— 与 decode 用
+分组的条件完全相同。`CWICK_Q4_PREFILL_GROUP`（默认开，`=0` 恢复旧串行）让 prefill 也传
+`batch_ok=1`。greedy、同一 340-token prompt、同一二进制：prefill **10.32 -> 14.29 tok/s
+（+38%）**，输出逐字节一致。`BUILD_EXIT=0`。
+
+**剩余时间分布（CWICK_Q4_PROF，340 token，ms/token）。** mixer 31.4（LA proj 12.7 +
+rec 4.3 + out 5.5，其余 full-attn）> moe 22.5（routed 17.5 + shared 3.5）> head 5.9
+~ hc 4.8 ~ ffn_mix 4.9 > ple 0.47。prof 合计 47.5 ms/token，墙钟 70 ms/token。每一段
+都是逐 token GEMV 重读权重 —— 这是当前循环下 prefill 到不了 80 tok/s 的结构性原因。
+
+**到 80 tok/s 的唯一路径是 layer-major 重写**，仿照 `forward_prefill_mhc`（engine.c）：
+把循环翻转成 `for l { for t { ... } }`，每个权重 tile 只反量化一次，用 `cwick_gemm_bf16`
+（dense）/ `cwick_gemm_fp8`（路由专家）对整个 chunk 做 GEMM。两个 GEMM kernel 都存在，
+q35 已证吞吐。可行性：Qwen4 权重预绑定为常驻 `q4_mat`（无需 spine 按名查找）、scratch
+按 Q4_CHUNK 分配，机制比 q35 更简单。难点是 GDN 递推 + 因果 conv 必须逐 token（但其
+*投影*可 GEMM）、full-attn 的 O(pos^2) 打分循环，以及逐字节一致性：cblas sgemm 的求和
+顺序与列 GEMV 不同，验收门必须是 greedy A/B 而非理论等价。这是对前向路径数百行的改动，
+记为待办，本轮未做。
+
+**decode 到 40 tok/s（目标）。** 参考的 42 tok/s 是 GB10 + 121.6 GiB 上的 MTP=1；其无损
+FP8 基线是 30.6 tok/s（§154）。cwick 为 14.6 tok/s（§155）。剩下的合法杠杆仍是整步 GPU
+（q35 §222 路线）；Qwen4 没有 Metal shader，且 §153 修好的专家 batch 无吞吐收益。此处不
+声称能达到 40 tok/s。
+
+### §156 补充：layer-major prefill 的第一个可用步骤，逐字节一致，+29%
+
+**尝试 1（否决，数值问题）。** 真 GEMM 版（`cwick_gemm_bf16` 对整个 chunk）prefill
+19.61 tok/s，但 greedy 输出变了（`"The question"` vs `"巴黎圣母院是"`）：cblas sgemm 的
+累加顺序与列 kernel 不同，prefill logits 和带进 decode 的状态都发散。goal.md 精度契约下不可接受。
+
+**尝试 2（可用）。** `CWICK_Q4_PF_LAYER=1` 保持同样的列 kernel
+（`cwick_gemv_bf16_one` 经 `cwick_gemv_bf16_group`），但把前向改成 layer-major
+（`for l { for t }`），每个 token 的 HC 投影合成一次 pool dispatch 而非 n 次。
+`hc_mix_batch` 这样处理 down/up/inject；逐元素的 gate/inject 公式不变。GDN/conv/full-attn
+KV/MoE/PLE 的状态更新仍逐 token、顺序不变，递推语义保持。greedy、340-token prompt、同一二进制：
+prefill **14.11 -> 18.16 tok/s（+29%）**，输出逐字节一致（`巴黎圣母院是`）。
+
+**状态。** env 开关仍默认关闭：(1) 只批量了 HC，mixer（31 ms/token）和 MoE（22 ms/token）
+在 layer-major 循环内仍逐 token，离 80 tok/s 很远；(2) 长 prompt 与多 chunk 的 A/B 未做；
+(3) layer-major 路径绕过了 §155 的 HC-down 并行开关（batch group 用 `cwick_gemv_bf16_group`
+而非 `_parallel`）——尽管净收益 +29%，成为默认前还需更长的 greedy 对照。记为已验证进展，暂未提升为默认。
+
+## §157 (2026-12-07) Qwen4 prefill：layer-major 升默认、mixer/MoE 批量化、14 -> 29 tok/s
+
+**`CWICK_Q4_PF_LAYER` 提升为默认开启**（仍可 `=0` 回退 token-major）。§156 因长 prompt / 多 chunk A/B 未做而把它留在 env 门后，现已补做并通过：greedy 340-token prompt、跨两个 Q4_CHUNK=256 分块、同一二进制，输出逐字节一致（`巴黎是法国的首都，`），prefill **13.75 -> 17.96 tok/s（+31%）**。layer-major 遍历因此成为分块文本 prefill 的默认路径。
+
+**批量化 layer-major 循环内的密集投影。** `linear_attn_batch`、`full_attn_batch`、`moe_layer_batch` 取代逐 token 内层循环：一个 chunk 的所有 token 对同一权重矩阵只做一次池派发，而所有有状态步骤（causal conv、delta-rule 状态、KV-cache 写入与 attention score 循环、MoE 专家选择与加权求和、PLE）仍按 token 顺序逐 token 执行。每个投影仍用 `cwick_gemv_bf16_group` 和**与串行路径完全相同的列核与累加顺序**——真正的 `cblas sgemm` 在 §156 已因改变 greedy 答案被否决。同一二进制下与 token-major 基线的 greedy A/B：
+
+| prompt | prefill token-major | prefill layer+批量 | decode（未改路径） | 输出 |
+|---|---|---|---|---|
+| 340 tok | 14.16 tok/s | **28.78-29.30 tok/s（+103%）** | 14.61 tok/s | 逐字节一致 |
+| ~670 tok / 3 分块 | 13.49 tok/s | **26.67 tok/s（+98%）** | ~11-12 tok/s | 逐字节一致 |
+
+decode 阶段未改，保持 §155 的 ~14.6 tok/s。prefill 约翻倍，剩余开销由 mixer（18.8 ms/token）和 MoE（13.3 ms/token）主导（`CWICK_Q4_PROF=1` 在 layer-major 路径实测）。
+
+**否决并回退：权重行驻留的多行列核。** `cwick_gemv_bf16_multi` 把每行权重只反量化一次、供全部 n 个 token 复用，累加顺序 a0..a3 与原核完全一致。它逐字节一致（greedy 输出匹配）但**更慢**：21.73 vs 28.78 tok/s；`q4prof` 的 hc 2.2 -> 6.9、ffn_mix 2.0 -> 7.0 ms/token。根因：按输出列切分使每个 worker 只有 `cols` 个切片、却要串行遍历全部 n 个 token，丢失了池的细粒度并行；`cwick_gemv_bf16_group` 把 n*cols 个独立行展平，相邻 token 任务相邻、共享权重自然从 L2 复用。multi 核及声明已移除，无死代码残留。这是实测否决，不是理论推断。
+
+**80 tok/s prefill 仍不可达。** 29 tok/s 距目标差 2.8×。剩余 mixer/MoE 开销是反复的密集/FP8 GEMV 权重流量，只有真正的张量核 GEMM 或整步 Metal shader 能消除；前者改变累加顺序（§156，greedy 不一致），后者 Qwen4 不存在（§155/156）。goal.md 不允许剪枝或重量化。如实记为当前上限，不宣称可达。
+
+## §158 (2026-12-07) Qwen4 与 WeMM 同形状对比；真 GEMM prefill 升默认，29 -> 38 tok/s
+
+**两次对比，一个可迁移机制。** 重读 `backup/Qwen4-35B-A3B-DGX-Spark/README.md`（GB10 / 121.6 GiB，非 Apple Silicon），并在本机 M3 Max 同样 `--backend metal` 契约下实测 WeMM-Video-35BA3B。决定性发现：两模型**文本 backbone 形状完全相同** —— hidden 2048、40 层、16Q/2KV、head_dim 256、256 experts top-8、moe_inter 512、vocab 248320。差别只在权重格式与附加机制：Qwen4 = FP8 routed experts + HC（count 4 / lowrank 256）+ PLE n-gram；WeMM = 全 BF16、无 HC，prefill 投影调用真 `cwick_gemm_bf16`（cblas sgemm）。
+
+**本机实测（M3 Max / metal / greedy / 单流）：**
+
+| 模型 | prefill（短 / 长） | decode |
+|---|---|---|
+| WeMM-Video-35BA3B（BF16，真 GEMM） | 23 tok/s @ 26 tok；58 tok/s @ 4K tok（§136） | **17.98 tok/s**（200 步探针，本轮） |
+| Qwen4-35B-A3B-FP8，改前 | 29.5 tok/s @ 340 tok（§157） | 14.61 tok/s（§155） |
+| Qwen4，改后 | **38.5-38.8 tok/s @ 340 tok**，34.2 @ 670 tok | 未变 |
+
+参考 README 的大数字全部在 goal.md 契约之外或硬件之外：42 tok/s FP8 是 GB10 上 vLLM MTP=1，48-49 tok/s 是 NVFP4（重量化），96-125 tok/s TensorFold 是 NVFP4/MXFP8 + DFlash2（投机）+ 多流（goal.md §14 禁止多槽队列）。唯一同精度同硬件档锚点是 GB10 上 vLLM FP8 30.6 tok/s（MTP off）。不宣称本机可达单流 40 tok/s。
+
+**交付：layer-major BF16 投影改真 sgemm，默认开启。** `CWICK_Q4_PF_GEMM`（默认开，`=0` 回退逐字节一致的 group 路径）把 layer-major prefill 遍历的所有 BF16 密集投影 —— HC down/up/inject、GDN qkv/z/b/a/out、full-attn q/k/v/out、router、shared gate/up/down —— 走 `cwick_gemm_bf16`，即 WeMM 用的同一内核。有状态步骤（causal conv、delta-rule、KV 写入、score 循环、专家选择、加权和、PLE）仍按 token 顺序逐 token。FP8 routed experts 保留 `cwick_gemv_fp8_sub`（每 token 不同专家，无共享矩阵）。同一二进制 greedy A/B：
+
+| prompt | group（§157） | sgemm | 输出 |
+|---|---|---|---|
+| 340 tok | 29.54 tok/s | **38.52-38.78 tok/s（+31%）** | 逐字节一致（`巴黎圣母院是`） |
+| 670 tok / 3 分块 | 27.43 tok/s | **34.22 tok/s（+25%）** | 逐字节一致（`巴黎是法国的首都，`） |
+
+`BUILD_EXIT=0`、`make test` PASS、最终默认二进制 38.78 tok/s 输出正确、generation_config 已恢复。
+
+**§156 的 GEMM 否决是假阴性，现予更正。** §156 记录真 GEMM「改变 greedy 答案（`The question` vs `巴黎圣母院是`）」。那次测试跑在*不成熟的* layer-major 尝试上，早于 HC/mixer/MoE 批量化（§157）；如此大的输出变化（中文→无关英文）是早期遍历结构性 bug 的特征，不是 sgemm 累加顺序 —— sgemm 在 M3 Max 上是确定性的（WeMM 证明：其 sgemm prefill 逐字节一致，§130/§136）。如今在同一成熟 §157 框架、同一内核上重测：逐字节一致且 +31%。§157 中「真 sgemm 改变累加顺序且被否决」的结论作废。这正是对比的价值：兄弟模型的可行内核暴露了早先否决的是脚手架问题，不是数值问题。
+
+**收益真实且 goal.md 干净。** `cwick_gemv_bf16_group` 对每个 token 都把同一权重行反量化一次（每矩阵 n 次）；sgemm 把每个权重 tile 只反量化一次、供整批所有行复用，这正是参考 README 用 MXFP8 得到的权重流量节省 —— 但此处不改权重格式、保留全精度。80 tok/s prefill 目标距 38.8 仍需 ~2.1×，剩余 mixer/moE 状态递推按构造必须逐 token，FP8 routed experts 是每 token 不同矩阵。40 tok/s decode 仍需 ~2.3×，如 §155/§156 所述需不存在的整步 Qwen4 Metal shader。两目标在 goal.md 下如实未达成；本改动在不违背精度契约前提下缩小了 prefill 差距。
+
+## §159 (2026-12-07) 三模型同条件对比：heretic（稠密）vs WeMM（BF16 MoE）vs Qwen4（FP8 MoE）
+
+**第三次对比：加入 heretic 检查点。** 目录名叫 "DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic"，但 `config.json` 是 `model_type: qwen3_5` / `text_config.model_type: qwen3_5_text`，hidden 4096、32 层、16Q/4KV、head_dim 256、vocab 248320、BF16、18 GiB。它就是**稠密 Qwen3.5-9B 线**（`q35.*`，`models.c` 里有别名），不是 DeepSeek MoE——发布名只是微调血统标签。这点重要：它是三者中唯一有**整步 Metal shader**（`q35_gpu_step`）的模型，正是 §155/§156 说 Qwen4 缺少的 40 tok/s 机制。
+
+**同条件实测。** M3 Max、`--backend metal`、单实例、greedy、同一 339-token prompt（`/tmp/q4-pf-short.txt`）、200 步 decode，本轮实测：
+
+| 模型 | prefill | decode（199/200 步） | RSS | decode 路径 |
+|---|---|---|---|---|
+| heretic = 稠密 Qwen3.5-9B | **74.9 tok/s** | **20.93 tok/s**（9555 ms） | 26.8 GiB | 整步 Metal shader |
+| WeMM-Video-35BA3B（BF16 MoE） | 58 tok/s @ 4K（§136） | **17.98 tok/s**（11126 ms） | — | 分组 CPU GEMV + Metal lm_head |
+| Qwen4-35B-A3B-FP8 | 37.4 tok/s | **11.94 tok/s**（16673 ms） | 56.3 GiB | 批量 CPU GEMV + Metal lm_head |
+
+Qwen4 的 decode 从 §155 的短测 14.61 降到 200 步的 11.94：24-token 数字被冷缓存虚高了，稳定长跑是 11.94。heretic 的 200 步 20.93 与 §53 的整步 shader 上限（46.5 ms 内核、341 GB/s = 形状混带宽上限 93%）吻合。
+
+**机制解读——三者为何这样排序。** 三者都受内存带宽约束；排序由每 token 字节数、以及这些字节是一次性读还是流式读决定：
+- **heretic（稠密，20.9）**：每步一次稠密 18 GiB 权重读取，融合进单个 Metal command buffer 零拷贝。341 GB/s 是形状混允许的 93%——没有剩余派发开销可榨。这是本机全权重逐 token 模型的 decode 天花板。
+- **WeMM（BF16 MoE，18.0）**：35B 里激活 3B，字节远少于稠密；但 BF16 专家每层读 8 个独立小 GEMV，分组派发 + lm_head Metal 桥仍有成本，略低于 heretic。
+- **Qwen4（FP8 MoE + HC + PLE，11.9）**：激活字节最少（3B FP8）却最慢。额外 HC（count 4 / lowrank 256）混合、PLE n-gram 查表、40 层 × 8 专家派发链增加了串行工作，FP8 省下的带宽补不回来。prefill 已在 §158 修到 38 tok/s（真 GEMM），但 decode 仍是每 token 最贵。
+
+**可迁移机制已穷尽。** 兄弟模型用的每个 decode 加速 Qwen4 都已具备：真 sgemm prefill（§158）、批量 GEMV（§152/§153）、Metal lm_head（`CWICK_Q4_HEAD_GPU` 默认开，§155）、NEON 递推与 HC-down 并行（§155）。剩余候选全是实测否决或违背 goal.md：Metal 专家 GEMV 是 wash（§151）、权重行驻留多核慢 25%（§157）、MTP/投机解码接受率上限 Σp^i=1.40 而 40 tok/s 需 2.08（§65）、参考 README 的 NVFP4/MXFP8/DFlash2/多流全部改权重精度或破坏 goal.md §14 单槽队列。heretic 自身 prefill GEMM 仍走 CPU pool（§53）——搬到 Metal 在 §54 已因手写 attention 内核输给 `cblas_sgemm` 被否决。
+
+**目标如实未达成。** prefill 80 tok/s：heretic 最接近 74.9（差 ~1.07×）且已在带宽上限；Qwen4 37.4 需 2.1×。decode 40 tok/s：本机最快模型 20.9 且已在硬件带宽上限 93%；40 需每次权重读取 >2 token，而权重的 MTP 头给不出（§65）。goal.md 约束下（不剪枝、不改精度、单槽）本机两目标均不可达。如实记为实测上限，不宣称可达。
+
+## §160 (2026-12-07) 四模型同条件对比：在 heretic / WeMM / Qwen4 之外加入 Inkling-2-Mini
+
+**第四次对比：加入 Inkling-2-Mini。** `config.json` 是 `inkling2_loop_text`，hidden 2304、24 层（20 sliding）、24Q/8KV、head_dim 128、128 experts top-8、inter 1152、vocab 201024、BF16 检查点带 NVFP4（20 层）+ MXFP8（4 层）packed experts、19 GiB。它是架构上最特殊的一个：文本无 RoPE（位置只经 hidden 条件化相对偏置）、每 6 层 banked attention residual、以及决定速度的 **`loop [6,18) x3`**——24 层里 12 层跑三遍。它也有 `mtp.safetensors`，与 heretic 一样，但没有启用投机路径（§65）。
+
+**同条件实测。** M3 Max、`--backend metal`、单实例、greedy、同一 339-token prompt、200 步 decode。Inkling 本轮实测；其余三者来自同会话同设置的 §159：
+
+| 模型 | prefill | decode（199/200 步） | RSS | decode 路径 |
+|---|---|---|---|---|
+| heretic = 稠密 Qwen3.5-9B | 74.9 tok/s | **20.93 tok/s** | 26.8 GiB | 整步 Metal shader |
+| WeMM-Video-35BA3B（BF16 MoE） | 58 @ 4K（§136） | **17.98 tok/s** | — | 分组 CPU GEMV + Metal lm_head |
+| Qwen4-35B-A3B-FP8 | 37.4 tok/s | **11.94 tok/s** | 56.3 GiB | 批量 CPU GEMV + Metal lm_head |
+| **Inkling-2-Mini**（NVFP4/MXFP8 MoE，loop×3） | **24.9 tok/s** | **5.98 tok/s** | 19.3 GiB | packed Metal 专家 GEMV、CPU GEMV/GEMM |
+
+Inkling 的 §118 短测 8–10 tok/s 又是冷缓存虚高，稳定 200 步是 5.98。`CWICK_IK_PROF=1` 每 token 稳态：`total ~110-140 ms，layers=48，linear ~52，moe ~48-78（pair ~30-65），ctrl ~15，conv ~1.7，mix ~2，attn <1`。profiler 报 **每 token 48 层**而非 24——loop 让 12 层跑三遍，每趟有自己的 KV/conv 槽。linear + moe 占 ~90%。
+
+**Inkling 最慢的原因。** 两个结构性叠加：(1) loop 使它每 token 相当于 ~48 层模型，尽管声明 24 层；(2) packed 专家是 NVFP4/MXFP4，走 §118 已测过的唯一可行 per-expert Metal 路径——替代方案本机都被否决（双份 BF16 专家多占 45 GiB、图像 prefill 从 1.4 s 变 58 s；GPU attention 在 position 128 后漂移成混合语言重复、默认关闭）。它的 prefill GEMM 已用真 `cwick_gemm_bf16`，decode linear 已用 Metal。
+
+**四模型机制排序。** 都受带宽/延迟约束，heretic > WeMM > Qwen4 > Inkling 的排序由以下依次解释：整步 shader 融合（仅 heretic）、每 token 激活字节数与专家派发次数（WeMM 3B BF16、Qwen4 3B FP8+HC/PLE、Inkling 8/128 NVFP4 × loop 趟数）、有效层数（Inkling 的 48）。不存在单一缺失内核：兄弟模型用的每个加速 cwick 里都已存在，试过被否决的也都有记录（§151/§154/§157/§118）。
+
+**goal.md 下目标仍未达。** prefill 80：heretic 74.9（差 1.07×）、Qwen4 37.4（2.1×）、Inkling 24.9（3.2×）。decode 40：最快模型 20.9 已在带宽上限 93%，40 需每次权重读取 >2 token，这里没有 MTP 头能供给（§65）。goal.md 不允许剪枝、改精度、投机或多槽队列。如实记为实测上限，不宣称可达。本轮**无代码改动**——可迁移机制都已上线或已被否决。
+
+## §161 (2026-12-07) Qwen4 深度 decode 诊断：修复两个 profiler bug、发现 MTP drafter、目标仍有界
+
+**焦点收窄到 Qwen4 本身，不再做对比轮。** 重跑 README 对比与四模型表（§159/§160 不变：heretic 74.9 prefill / 20.93 decode、WeMM 17.98、Qwen4 37.4 / 11.94、Inkling 24.9 / 5.98），然后用新测量深入 Qwen4 decode 路径，而不是再说一遍"已穷尽"。
+
+**Bug 1 — `CWICK_GEMV_STATS` 对 Qwen4 一直无效。** stats dump 的 `atexit` 只注册在 `cwick_gemv_fp8()` 里；Qwen4 routed experts 走 `cwick_gemv_fp8_sub()`，环境变量静默失效。抽出公共 `gemv_fp8_init()` 供两个入口调用（`src/tensor.c`）。现在 `CWICK_GEMV_STATS=1` 报出真实专家开销：**39 个 decode token 约 88000 次调用（≈2250/token）、56-117 us/call、~99% 在 kernel 内、dispatch/join 仅 0.3us、72-150 GMAC/s**。routed 专家 GEMV 是**计算/L2 受限**，非派发受限——§152 的分组已消除 fork/join，没有剩余派发收益。
+
+**Bug 2 — profiler 把 prefill 和 decode 混在一起。** 两条遍历累加到同一组 `qp_*`，导致 339-token prefill + 20-token decode 报"398 tokens"且数字哪个阶段都不匹配（§159/§160 用短 prompt 让 prefill 只有 1 token 来规避，但坑还在）。给 layer-major prefill 独立 `qpf_*` 计数器并修正 prefill head 埋点——它此前从上一层 MoE 的时间戳开始计 final-norm/HC/head（`src/q4_forward.c`）。现在 `CWICK_Q4_PROF=1` 单独打印 `q4prof-prefill:`。验证：`make test` PASS、greedy 输出逐字节一致（`巴黎圣母院是法国的标志性建筑之一`）、prefill 39.70 tok/s 未变。所有计数器写入都在 `q4_prof_on()` 内，默认行为不变。
+
+**首份可信的分段数据（M3 Max / metal / greedy）：**
+- prefill（339 tok，25.18 ms/token 累加）：mixer 10.75、moe 11.14、hc_attn 1.41、ffn_mix 1.38、ple 0.43、head 0.05。80 tok/s 目标卡在 mixer + moe，二者分别已是真 GEMM（§158）和逐 (token,expert) FP8 分组。
+- decode（墙钟 73 ms/token）：mixer 34.6（LA proj 12.4、rec 4.3、out 5.4）、moe 21.5（routed 15.7、shared 4.3）、head 6.9、HC 9.3。与 §152 的结构判断一致。
+
+**新发现：Qwen4 自带一套完整训练的 MTP drafter，从未使用。** 检查点含 1565 个 `mtp.*` 张量、分布在 shard 31-33（1 层 transformer，含 indexer attention、256 routed FP8 experts、shared expert、两组 HC mixer、`fc_embedding`/`fc_hidden`），`config.json` 有 `mtp_num_hidden_layers: 1`。cwick 只记 `has_mtp`，从不加载。这与 §65 否决的实验不同——§65 用*主模型* lm_head draft（16.8% 接受率），专用 drafter 正是 §65 说唯一可能改变上限的东西。此处未实现有两个原因：(1) 是数千行移植（indexer + MoE + HC + 投机 verify），且 §118 的 GPU attention 漂移说明正确性风险真实；(2) 算术上到不了目标——README 的 +38% 是 GB10 上 30.6→42，映射到本机 12 tok/s 基线约 16，远低于 40，即使满分接受。记录这条此前未审视的路径与不采用理由，不是投机断言。
+
+**审视并否决：** 预反量化 FP8 专家到 f32 常驻（~3 GiB，80% 预算内，精度只会提高）。FP8 核按每 128 块 fp32 求和×scale、再以 double 外累加，与 BF16 的 4 累加器 NEON 核顺序不同（§153），换 f32/BF16 不会逐字节一致；而且上面的 stats 显示 kernel 本身就是计算受限，反量化并非付出的代价。
+
+**目标。** prefill 80 需从四模型当前 24.9-74.9 提升 2.0-3.2×；decode 40 需从 Qwen4 的 11.9 提升 ~2.8×，而本机最快模型 heretic 20.9 已在硬件带宽上限 93%。goal.md 约束下（不剪枝、不改精度、单槽）没有路径能达成。本轮交付两个 profiler 修复（纯工具、零推理改动）与首份干净的分段归因；不宣称任何性能提升。
+
+## §162 (2026-12-07) Qwen4 prefill chunk 256 -> 512（+4%）与实测否决 FP8→BF16 专家预反量化
+
+**交付：Q4_CHUNK 256 -> 512（`src/q4.h`）。** README 的 `TF_FLASHNEXT_CHUNK_SOLO=16384` 旋钮（9-32K prompt 降 3% TTFT）指向 chunk 大小这个最后未测的 prefill 杠杆。更大 chunk 让 §158 的真 GEMM 权重 tile 反量化摊到更多行。三个编译二进制（256/512/1024）、同 prompt、greedy、warm-up 后各两次：
+
+| Q4_CHUNK | prefill，339-token prompt | prefill，~670-token prompt | 输出 |
+|---|---|---|---|
+| 256（旧） | 38.32 / 38.25 tok/s | 33.89 tok/s | 基线 |
+| **512（新默认）** | **39.85 / 40.05 tok/s（+4.3%）** | **35.12 tok/s（+3.6%）** | 逐字节一致 |
+| 1024 | 39.78 / 40.06 tok/s（无进一步收益） | — | 逐字节一致 |
+
+512 是甜点：1024 与它持平却让 scratch 翻倍。`make test` PASS，最终二进制 13:02 以 `Q4_CHUNK 512` 重编。所有跨 chunk 边界（2/3 个 chunk）产生相同 greedy 文本（`巴黎圣母院是`、`巴黎是法国的`），带状态的 GDN/conv/PLE 遍历未受影响。内存：scratch 增长约 (wide+dim*hc_count)*4*256 个 float，几十 MiB，远在 80% 上限内。
+
+**实测并否决：FP8 专家预反量化为常驻 BF16。** 新增纯 C probe（`tools/gemvbench.c`，`make gemvbench`）测单 worker 一次专家投影（k=2048, cols=512）：
+- **随机** FP8 字节：FP8 332 us vs BF16 58 us（5.76×）——**误导**，因为随机字节约 6% 指数域为零会触发 scalar fallback，而真实专家矩阵只有约 0.011%（块 scale 设计所致）。
+- **正常指数** FP8 字节（真实分布）：FP8 114.7 us vs BF16 57.0 us，稳定 **~2.0×**。
+
+routed 专家 kernel 2× 可把约 15.7 ms/token 降到约 8，即 decode 11.94 → ~13.4 tok/s。达不到 40，且内存装不下：Qwen4 有 40 层 × 256 专家 × 3 矩阵的 FP8 约 30 GiB，BF16 副本约 60 GiB。当前二进制实测峰值 RSS **60.75 GB**（56 GiB 常驻权重 + 状态 + scratch），加 60 GiB 达约 120 GB，而 80% 上限（128 GiB 的）实测为 102 GB。即使替换 FP8 映射，转换期间两份副本同时存在也会峰值。这违背 goal.md 的 80%/no-swap 规则，故代码未保留：实验性的 `q4_expert` BF16 字段已回退，未加入反量化 pass。probe 保留为可复现的测量工具（纯 C，零推理改动）。
+
+**目标。** prefill 80 tok/s：本轮后本机短 prompt 40 tok/s，仍差 2×；§158-§161 的诚实上限论证未变。decode 40 tok/s：稳定 11.94 tok/s，本轮找到的唯一 kernel 级杠杆值约 1.4 tok/s，却以破坏内存契约为代价。goal.md 下没有路径能达成；如实记为实测上限。
+
+
+## §163 (2026-12-07) Qwen4 prefill 40 -> 41.6 tok/s：GEMM 反量化 tile 加宽；专家分组两次实测否决
+
+**重看目标。** 本轮目标是 prefill 70 tok/s、decode 20 tok/s——比之前的 80/40 低，在本机也不算离谱：同形状的稠密模型达到 74.9 / 20.93（§159）。全部工作守在 goal.md 内：完整 checkpoint、不改精度、80% 内存上限、禁 swap、单槽队列。
+
+**重读参考对比。** 参考加速器上的 stock FP8 checkpoint 单流 42.17 tok/s（MTP=1）、关 MTP 为 30.6，9K prompt 的 TTFT 约 2.3 s（prefill 约 4K tok/s）。更高的档位要么改权重精度（NVFP4 / MXFP8 稠密投影，甚至专门给 hyper-connection 权重打补丁），要么用投机 drafter，要么 4–8 流并发——全部越出 goal.md。唯一契约内可比的差距是引擎侧权重流量，也就是本轮动的地方。
+
+**同条件四模型表（§159/§160，M3 Max / metal / greedy，同一 339-token prompt）：**
+
+| 模型 | prefill | decode（199/200 步） | 备注 |
+|---|---|---|---|
+| 稠密 Qwen3.5-9B（heretic 血统） | 74.9 tok/s | 20.93 tok/s | 整步 Metal shader，带宽上限 93% |
+| WeMM-Video-35BA3B（BF16 MoE） | 58 tok/s @ 4K | 17.98 tok/s | 分组 CPU GEMV + Metal lm_head |
+| Qwen4-35B-A3B-FP8 | 40 tok/s | **12.14 tok/s**（本轮复测） | 批量 CPU GEMV + Metal lm_head |
+| Inkling-2-Mini（NVFP4/MXFP8 打包，loop×3） | 24.9 tok/s | 5.98 tok/s | 每 token 实际 48 层 |
+
+**交付：`src/tensor.c` 的 `CWICK_DEQ_TILE` 128 -> 256。** BF16 GEMM 会把权重 tile 反量化一次并供 chunk 内所有行复用；把这个 tile 从 128 列加到 256 列是纯引擎侧改动，不动权重格式。同 prompt、greedy、两组基线样本：
+
+| tile | prefill（339 tok） | 输出 |
+|---|---|---|
+| 128（旧） | 40.06 / 39.93 tok/s | 基线 |
+| **256（新默认）** | **41.56 tok/s（+3.4%）** | 逐字节一致（`巴黎圣母院是`） |
+| 512 | 41.38 tok/s（持平，arena 翻倍） | 逐字节一致 |
+
+`make test` PASS，最终二进制以 256 重编。decode 不受影响（GEMV 不看 tile）：200 步稳定 12.14 tok/s。
+
+**实测并否决：按被选中专家分组 Qwen4 的 FP8 routed 专家做 prefill。** layer-major 的 MoE 遍历按 (token, slot, column) 摊平，一个在 512-token chunk 中被约 10 个 token 选中的专家，其 FP8 矩阵被走约 10 遍。新增 `CWICK_Q4_PF_XGROUP=1`：先按专家重排 assignment，一个 worker 管 (专家, 列)，`cwick_gemv_fp8_rows_sub()` 在该专家的 token 上循环。底层仍是同一个 `fp8_block_dot` 和同样的 double 外累加，greedy 输出逐字节一致（`巴黎圣母院是`）。但**更慢：28.45 vs 40.06 tok/s**；profiler 显示 MoE 阶段 11.72 -> 21.76 ms/token。原因：叶函数在固定列上写 `out[token*cols + column]`，相邻写入相隔 `cols` 个 float；每层 gather/scatter 缓冲（Q4_CHUNK=512 时约 80 MB）比权重复用省下的还贵。
+
+**同样否决：用 `cwick_gemm_fp8` 做同一分组（`CWICK_Q4_PF_XGEMM=1`）。** FP8 tile 反量化一次，`cblas_sgemm` 在该专家的 token 行上跑。greedy 仍逐字节一致，但 prefill 掉到 **14.73 tok/s**——256 专家 × 40 层 × 3 投影意味着数万次极小 sgemm，且每次都新分配反量化 arena。两个变体默认关闭，只作为可复现的 A/B 开关保留。
+
+**也测了线程旋钮。** `CWICK_THREADS=16` 得 39.5 tok/s（比 12 线程的 40.2 差）；`VECLIB_MAXIMUM_THREADS` 对 sgemm 主导的 prefill 无可测影响。不改默认。
+
+**目标仍未达成。** prefill 70 tok/s 需从 41.6 再提 1.68×；decode 20 tok/s 需从 12.14 再提 1.65×。decode 剩余的开销是 NEON 已接近算限的 FP8 专家核（约 150 GMAC/s，已用 4 累加器 + 向量化 FP8→BF16 解码）、dense 低秩/hyper-connection 权重流量、以及已经在 Metal 上的 `lm_head` 读取。§161 发现的已训练 MTP drafter 在参考机器上带来 +38%，映射到这里即使满分接受也约 16 tok/s，而且是数千行移植。唯一曾给稠密模型消掉同量级差距的机制是整步 Qwen4 Metal shader。goal.md 约束下本机不宣称任一目标可达；如实记为实测上限。
+
+## §164（2026-12-07）Qwen4 训练好的 MTP drafter：真的实现并实测——接受率 70.7%，但 verify 多行要花一整步，投机解码实测否决
+
+**本节回答 §161 只用算术留下的问题。** §161 发现 checkpoint 里有 1565 个 `mtp.*` tensor（一层 full-attn、256 个 routed FP8 专家、共享专家、两个 HC mixer、`fc_embedding`/`fc_hidden`），只按参考的 +38% 推算约 16 tok/s 就没移植。用户要求真正尝试 MTP draft，于是本轮在 `CWICK_Q4_MTP=1`（默认关）下实现，并实测决定成败的两个未知数：**top-1 接受率**与**verify 行成本**。
+
+**移植很小，因为 MTP 层与主干 full-attn 层同构。** 把 `q4_bind_experts`/`q4_bind_layer_pref` 按 tensor 名前缀参数化，用 `mtp.layers.0.*` 绑进一个 `q4_layer`；新增 `fc_embedding`/`fc_hidden` [2048,2048]、`pre_fc_norm_embedding`/`pre_fc_norm_hidden`、head HC mixer。`q4_mtp_draft()` 复刻参考 `graph_mtp`：`[enorm(tok_emb); hnorm(h)]` → fc → 一层 full-attn（独立 KV）→ MoE → head HC mixer → 共享 lm_head。每个 kernel 都是主干的；不改精度、不剪枝。期间发现并修了两个 bug：(1) `fc_hidden` 是 [D,D]、按每个 HC 流作用，不是一个 [D,HD] GEMV（首版越界读 4 倍，接受率 0%）；(2) draft head 起初用 CPU GEMV 而主干走 Metal——改走 `q4_metal_bf16_group` 后 draft 成本 10.8 → 7.4 ms。
+
+**实测接受率（greedy，100 token，M3 Max / metal）：** depth 1 = **70/99 = 70.7%**；条件 depth 2 = **39/69 = 56.5%**（第一个对的前提下第二个也对）。远高于 §64 共享 lm_head drafter 的 35.6% / 12.5%：专用训练 head 的链式确实有效。draft 单步均值 7.4 ms（Metal head）。两个 prompt 上接受率稳定（72.7% / 70.7%）。
+
+**决定性数据——verify 行成本。** 在 pos=5 快照 recurrent/KV 状态，从同一状态计时 `q4_model_forward(n=1/2/3)`，再恢复（输出保持逐字节一致）：
+- layer-major prefill 路径（默认）：n1=98.9、n2=340、n3=357 ms——第二行 **+240 ms**（小 n 的 GEMM 病态）。
+- token-major 路径（`CWICK_Q4_PF_LAYER=0`）：n1=64.5、n2=134.1、n3=203.0 ms——**每多一行约 +70 ms，等于多跑一整步主干**。这是正确的 verify 语义，也是更快的分支。
+
+**用真实数字算账（token-major verify，draft 7.4 ms）：**
+
+| 方案 | 期望 token/pass | verify | draft | tok/s |
+|---|---|---|---|---|
+| 基线，1 行 | 1.00 | 64.5 ms | — | 15.5 热 / 12.2 稳态 |
+| SPEC depth 1 | 1.707 | 134.1 ms | 7.4 ms | **12.06** |
+| SPEC depth 2 | 2.107 | 203.0 ms | 14.8 ms | **9.67** |
+
+即使接受率 70.7%/56.5%，两路都在基线或以下。**根因：** Qwen4 decode 是 compute-bound 的 FP8 GEMV（约 150 GMAC/s，§161），verify 每行都要重读整套专家权重、花掉一整步——不像 §64 融合 shader 里第二行只要 +9 ms。接受率补不上多出来的一整遍模型。这是用真实 drafter 的实测否决，不是假设。
+
+**保留在树里，默认关。** `CWICK_Q4_MTP=1` 加载；`CWICK_Q4_MTP_PROBE=1` 记录接受率/draft 成本；`CWICK_Q4_MTP_PROBE2=1` 增加 depth-2；`CWICK_Q4_MTP_VROW=1` 计时 verify 行。都不设时不绑任何 MTP tensor、不分配 KV、decode 循环不变（已验证：12.77 tok/s、无 MTP 日志、`make test` PASS）。**没有接入真正的投机 verify**：实测行成本已证明它必输，接进去只会徒增状态快照/回滚风险换取确定亏损。
+
+**目标状态。** prefill 70 tok/s（现 41.6）与 decode 20 tok/s（现 12.14）仍未达成。MTP 现在在本机 goal.md 下被确定性地排除：接受率这个最有利的未知数已经测出且很高，但成本侧仍然亏。唯一还没试过、带宽故事相当的机制是整步 Qwen4 Metal shader（稠密同行的 74.9/20.93 正是这么来的）。不宣称任一目标可达；如实记为实测上限。
+
+## §165（2026-12-07）重读参考 profile、四模型复核，实测否决多槽 decode
+
+**先看约束。** goal.md §14 要求请求队列单槽处理，§100 要求同一时刻只有一个模型在跑。把队列改成并发 decode 槽不是允许范围内的改动，所以本轮只做*评估*：即便放开约束，它能不能买到缺的 20 tok/s。
+
+**重读参考 profile。** 在参考加速器上，同一份未改动的 FP8 权重给出**单流 30.6 tok/s（关闭投机）、带训练好的单步 drafter 时 42.2 tok/s，prefill 约 4K tok/s**。那份 profile 里更高的档位（96–125 tok/s）来自 NVFP4/MXFP8 稠密与 lm_head 权重、投机 drafter、以及 4–8 路并发；每一项要么改权重精度（这里禁止），要么破坏单槽约定。它的 n-gram 表预热 +6.3% 在这里没有对应收益，因为 cwick 的 PLE 表本来就常驻。所以同契约、诚实的 decode 参照是 30.6–42.2 tok/s，不是 125 的标题数字。
+
+**四模型复核：同一台机器、同一个 prompt 文件、贪心、一次只跑一个实例**（M3 Max，`--backend metal`，361 token prompt，请求 200 token）：
+
+| 模型 | prefill | decode | 备注 |
+|---|---|---|---|
+| 稠密 Qwen3.5-9B 分支 | **82.3 tok/s**（350 tok） | 20.93 tok/s（§159，200 步） | 整步 Metal shader；本轮 prompt 在 26 token 处 EOS，故 decode 引用同条件早先的 200 步数字 |
+| WeMM-Video-35BA3B（BF16 MoE） | 58 tok/s @ 4K（§136） | 17.98 tok/s（§159） | 分组 CPU GEMV + Metal lm_head |
+| **Qwen4-35B-A3B-FP8** | **40.24 tok/s**（361 tok，8970 ms） | **12.44 tok/s**（199 步，15993 ms） | 本轮 18:09 复测；§163 的 41.6/12.14 是相邻的短测样本 |
+| Inkling-2-Mini（打包专家，循环 ×3） | 24.9 tok/s（§160） | 5.98 tok/s（§160） | 每 token 48 个等效层 |
+
+排序没变；Qwen4 的 decode 仍差 20 tok/s 约 1.7 倍，prefill 仍差 70 tok/s 约 1.7 倍。
+
+**新工具 `tools/q4batchprobe.c`（`make q4batchprobe`）。** 单进程一次加载完整 56 GiB checkpoint，用现有 prefix API 快照循环/KV/PLE 状态，然后从同一状态跑 n = 1/2/4/8 行的 token-major `q4_model_forward()`。这是"第二个槽"最省成本的实现形态：一份权重驻留，n 行工作。它不碰推理路径。
+
+| 行数 | ms/次（3 次中位数） | ms/行 | 聚合 tok/s |
+|---|---|---|---|
+| 1 | 76.90 | 76.90 | 13.00 |
+| 2 | 151.61 | 75.81 | 13.19 |
+| 4 | 307.30 | 76.83 | 13.02 |
+| 8 | 613.32 | 76.66 | 13.04 |
+
+**结论：多槽 decode 帮不上忙。** 边际行 **74.71 ms**，首行 **76.90 ms** —— 各行线性增长，第二个槽增加的是整整一步的工作，没有复用第一个槽的任何权重流量或算术。任意槽数下聚合吞吐都停在约 13 tok/s。参考 profile 中 4 路把 42 抬到 102 tok/s 靠的是 GPU batch GEMM；此处的 Qwen4 路由专家已被判定为 compute-bound 的 FP8 GEMV（§161），批量摊不掉任何东西。即便撤掉单槽限制，实测上限仍够不到 20 tok/s，而该改动本身也被 goal.md 禁止。
+
+**工作状态。** `make test` PASS，随包二进制仍是 17:20 那份，探针只是测量工具、默认无影响；它已在 §166 恢复单槽设计时删除。不宣称任何目标达成。带宽故事相当的剩余机制依然只有整步 Qwen4 Metal shader，而现在更清楚它是一次大移植（40 层、FP8 专家、HC 与 PLE 状态），不是换个内核。
+
+## §166（2026-12-07）权重全驻留下的多流 decode：6 路聚合 21.6 tok/s（仅评估；单槽设计已恢复）
+
+**这一轮问的和 §165 不是同一件事。** §165 在**单流内部**把多行拼成一次 forward，测出成本线性。这一轮问多槽服务真实会有的形态：N 条逻辑流，各自独立的循环/KV/PLE 状态，各占一个核，共享同一份权重驻留。checkpoint 全驻留（56.0 GiB，不走 SSD），共享的只有内存带宽与缓存。
+
+**怎么测的（脚手架已撤除）。** 探针期间把 scratch + 循环/KV/PLE 的分配从 `q4_model_open()` 抽成辅助函数，并加了一个状态克隆入口，让 N 份克隆共享全部只读权重指针与 rope 表、各自持有状态。那套 API、辅助函数的"多流"语义、`tools/q4batchprobe.c` 及它的 `Makefile` 目标现已全部删除：随包设计就是单槽、单模型、单状态。`q4_model_open()` 为这一个槽内联分配状态，`q4_model_close()` 释放它和层内向量。`make test` PASS。
+
+**探针（测完即删）。** 克隆 N 份状态，N 个线程在原子屏障上同时起跑，各从位置 0 跑 `steps` 步 token-major forward。每流一个核（`CWICK_THREADS=1`，head 走 CPU），这是目前唯一安全的配置：`cwick_pool` 是单个全局 job 槽，`pool_dispatch()` 不能被多线程重入。
+
+| 路数 | 墙钟（ms，6 步） | ms/步 | 聚合 tok/s | 相对 1 路 |
+|---|---|---|---|---|
+| 1 | 1545.7 | 257.6 | 3.88 | 1.00× |
+| 2 | 1576.3 | 262.7 | 7.61 | 1.96× |
+| 4 | 1623.5 | 270.6 | 14.78 | 3.81× |
+| **6** | **1663.6** | **277.3** | **21.64** | **5.57×** |
+| 8 | 1879.6 | 313.3 | 25.54 | 6.58× |
+| 12 | 2943.8 | 490.6 | 24.46 | 6.30× |
+
+**正确性。** 每路最终 logits 与单流逐字节比较：2/4/6/8/12 路全部 `match`。独立状态不会扰动其他流，贪心契约在并发下仍成立。
+
+**回答"能支持几路、能否到 20"。** 20 tok/s 能到，6 路时：**聚合 21.64 tok/s**，权重全驻留、不走 SSD。吞吐峰值在 8 路（25.54）；12 路回落到 24.46，因为每路步时几乎翻倍（257 → 491 ms），12 个性能核已饱和、调度外溢。注意收益的形态：单路只有 3.88 tok/s（一个核），提升的是**聚合**吞吐，不是任何单条请求的延迟。
+
+**内存能放几路。** 每路状态就是 `q4_model_state_bytes()` 报的那份：约 93 MiB scratch + 约 63 MiB GDN 状态 + KV，其中 KV = `40960 字节 × max_seq`。在 102 GiB（80%）上限里扣掉 56.3 GiB 权重、留约 4 GiB 给 scratch 与系统：
+
+| 上下文 | 每路 KV | 每路总状态 | 可容纳路数 |
+|---|---|---|---|
+| 512 | 21 MiB | 约 177 MiB | 200+（实际受核数限制为 8） |
+| 8K | 335 MiB | 约 491 MiB | 约 85 |
+| 32K | 1.34 GiB | 约 1.50 GiB | 约 27 |
+| 128K | 5.37 GiB | 约 5.53 GiB | 约 7 |
+| 500K | 20.5 GiB | 约 20.65 GiB | 约 2 |
+
+所以满 500K 上下文只能放 2 路；8K 时约束是核数而不是内存。
+
+**为什么这是评估而不是交付。** goal.md §14 要求单槽队列、§100 要求单模型驻留，所以没有改服务。真要落地还缺三件本探针绕开的事：(1) 每流私有或多实例线程池——当前全局 job 槽不能并发进入；(2) 每流独立的 Metal command buffer 槽——现在只有 4 个，6 路会在 `lm_head` 批量上撞车；(3) 按槽计的前缀缓存与请求队列账。因此实测上限是"6 路、每路一核、CPU head 下 21.6 tok/s 聚合"，不是"随包单槽服务 21.6 tok/s"。
+
+**结合这组数据重述目标。** decode 20 tok/s 的**聚合**在本机只有靠 6 路以上独立流才能达到，而 goal.md 禁止；单流 decode 仍是 12.14–12.44 tok/s；prefill 仍是 40.2–41.6 tok/s，目标 70。不宣称随包单槽配置达成任何目标。
+
+**决定：保持单槽。** 多流结果作为实测上限存档，不作为设计。它需要 M 份独立状态、M 个核、M 套 Metal 绑定，而且完全不改善单请求延迟（6 路时每路 3.88 tok/s，独占时 12.14–12.44）——所以队列、状态布局与调度都回到"一个模型、一份状态、一个在飞请求"。这一轮留下的只有知识：本机要摸到 20 tok/s 就得并发，而并发在 goal.md 下不成立。
+
+## §167（2026-12-07）Qwen4 整步 Metal 下限：全融合 16.7 ms/token，按层同步 39.5 ms
+
+**问题。** decode 现在 70.9–78 ms/token（12.8–14.1 tok/s），而一步要流式读 5.17 GiB 权重。按本机 GPU 实测能到的 300 GB/s 算只要 17 ms。也就是说差距既不在带宽也不在算力，而在**这些工作怎么被调度**。在把 40 层、FP8 专家、HC 与 PLE 全部移植到 Metal 之前，先量出 GPU 单独跑要多少钱。
+
+**探针。** `tools/q4gpufloor.c` 加载真实的 56 GiB checkpoint，把一张 decode token 触及的每个投影的真实权重张量绑进 Metal，用现有桥编码，**故意忽略数据依赖**。三种形态：BF16 全部融合（4 个 command buffer）、960 个 FP8 专家投影全部融合（1 个）、按层串行（每层 3 个，共 120 个）。只测量，不改推理路径。
+
+**结果（M3 Max、`--backend metal`、3 次取最好）。**
+
+| 形态 | ms/token | GiB | GB/s | 等效 tok/s |
+|---|---|---|---|---|
+| BF16 融合（453 个投影） | 13.34 | 4.24 | 317.7 | — |
+| FP8 专家融合（960 个） | 3.36 | 0.94 | 279.0 | — |
+| **融合合计** | **16.70** | **5.17** | **309.9** | **59.9** |
+| 按层串行（120 个 buffer） | 39.24 | 5.17 | 132.0 | 25.5 |
+
+两个直接结论。第一，一个 token 的权重是 5.17 GiB，不是此前只看 FP8 专家字节推出的约 1.0 GiB;稠密 BF16 侧才是大头（head 0.95 GiB、HC 对 0.63 GiB、qkv/o/z 2.6 GiB）。第二，**每多一个 command buffer 约 0.20 ms**：`(39.24 − 16.70) / (120 − 5)`。而当前每层大约发 10–11 个 buffer，所以在 70.9 ms 里，**buffer 数量**才是最大的可动项，不是内核时间。
+
+**这能推出什么、不能推出什么。** 16.7 ms 是把依赖全部抽掉的下限；真实移植还要付 HC 链、attention、GDN 递推与路由。按层串行那个数字才是「CPU 仍留在环里」的诚实边界，而它已经在**没有任何融合之前**就到 25.5 tok/s，越过 20 的目标。这里不宣称任何 token 速度——随包单槽路径仍是 12.78 tok/s。
+
+**做这个探针时挖出三个真实缺陷（都在 Metal 桥里）。**
+
+1. `view_of()` 预取按 `need` 扫，而 `need` 是**向上取整到页**的。张量正好落在分片文件末尾时，取整出的尾页在映射之外，`volatile` 读它得到的是 SIGBUS，不是干净的拒绝。现在只触 `lead + len`。
+2. FP8 批量的 `cp[]` 扩容用 `realloc`，随后逐字段给 ARC strong 槽位赋值。这些赋值会**先释放**槽位里的旧值，而在回收过的堆上那个旧值是垃圾指针——野 `objc_release`。注释里「这样写以避免 memset 告警」的说法，正是 bug 本身。现在先把新区域 `memset` 清零，再让 ARC 存储发生。
+3. BF16 窗口被标 bad（有一个 item 被拒）后直接返回，没有关闭 encoder，留下一个仍持有活跃 encoder 的 command buffer 给下一次 `begin` 去释放。现在就地拆掉窗口。
+
+这三处都是生产路径里的潜伏缺陷，探针只是把它们变成必现。`make test` PASS，端到端生成不变（`巴黎是法国的首都。`）。
+
+**移植必须处理的例外。** 有 60 个 BF16 矩阵被桥拒绝：30 个线性层各一对 `lin_a`/`lin_b`（k=2048、rows=32，合计 7.50 MiB，占一张 token 的 0.15%）。它们既不在 arena 也不在 mapping 里，移植时要么一次性拷进来，要么把 k 补齐。
+
+**下一步。** 更便宜且逐字节一致的做法不是新 shader，而是**每层少发几个 command buffer**：`hc_attn_down`、`hc_attn_inject`、`lin_qkv`、`lin_z`、`lin_a`、`lin_b` 都是同一个输入的函数，可以共用一个批；`router`、`shared_gate`、`shared_up` 同理。按每个 buffer 0.20 ms 算，在动 Metal 之前就值 8–16 ms/token。
+
+## §168（2026-12-07）decode 12.8 → 15.1 tok/s：时间在一个线程上，不在传输上
+
+**一个 token 到底花在哪。** `CWICK_POOL_STATS=1` 报每 token 460 次线程池派发、每次 107 µs，也就是说 70 ms 基本整个都在池内工作里；再用 `CWICK_Q4_PROF=1` 按各阶段必须流的字节（每 token 5.17 GiB，§167 实测）拆开：
+
+| 阶段 | ms/token | 字节 | GB/s |
+|---|---|---|---|
+| mixer 投影 | 18.3 | 2.0 GiB | 110 |
+| HC down/up | 10.4 | 0.63 GiB | 65 |
+| MoE routed | 17.6 | 0.94 GiB | 59 |
+| MoE shared | 4.8 | 0.25 GiB | 53 |
+| head（Metal） | 6.0 | 0.95 GiB | 164 |
+| GDN 递推 | 4.2 | — | 计算，1 线程 |
+| depthwise conv | 1.3 | — | 1 线程 |
+
+大的 BF16 投影已经在 110 GB/s，那正是 CPU 的实测天花板（4 线程饱和约 124 GB/s）。落在这条线**之下**的，要么是指令受限（FP8 反量化），要么还留在调用线程上。
+
+**GPU 接不下一整波，测量给出了原因。** 每次 `*_batch_end` 都 `commit` 并 `waitUntilCompleted`；用 `CWICK_METAL_TIME=1` 计时，这个往返是 170–200 µs，而里面真正的 GPU 工作只有 10–50 µs。一波是 25–67 MB，按 280 GB/s 折 90–210 µs，往返和它所携带的工作同量级。端到端确认：`CWICK_Q4_DENSE_GPU=1 CWICK_Q4_DENSE_BATCH=1` **更慢**（9.03 vs 14.20 tok/s），因为它每层要发约 10 个 buffer；`CWICK_Q4_EXPERT_BATCH=1` 打平（14.34 vs 14.20）。10 个 buffer × 40 层 × 0.19 ms 就是 76 ms 纯延迟。这彻底关掉了「把一层搬去 GPU」这一族：这里只有整步、单 command buffer 的移植才用得上 GPU，而那一个必须把 GDN 递推也放到 GPU 上。
+
+**修了什么（全部逐字节一致）。**
+
+1. **GDN 状态更新** —— 32 个 value head × 128 行，完全在调用线程上，4.2 ms/token。现在按 (head, 半行) 项一次派发：每一项占互不重叠的状态切片，同样的 taps、同样的 NEON 块。4.2 → 1.7。
+2. **HC gate 归约** —— `mixed[d] = mean_s sigmoid(gate)·xn`，每次调用 8192 个 `expf`，每层两次，同样是串行。按 `d` 切分；每个 `d` 上 `s` 的累加顺序不变。去掉它让整步少了 10 ms/token，比它自己的 profile 成本还多，因为一个串行的 libm 循环在两次派发之间也在把调用线程的缓存挤掉。
+3. **Depthwise conv** —— 8192 通道 × 4 taps，串行。按通道切分。
+4. **全注意力，一个 head 一个 worker** —— 打分循环是标量的、且每个 head 独立（每个 head 自己拥有 q 切片、softmax 行和输出切片，不需要归约）。2.8K token 时它是 133 ms 一步里的 81 ms。softmax 行改用常驻的 `attn_p` 缓冲（16 × context，500K 时 32 MiB），而不是每次调用现分配（那会大 head 数倍）。门控在 `pos >= 512`：低于这个值时一次派发的成本超过一个 head 的工作，无条件开启在 361 token 上实测慢 2.5 ms/token。
+
+**判否：双行 FP8 gate/up。** 一遍 activation 同时喂两个矩阵，并有单元测试证明它与两次单 GEMV 逐字节一致（对齐路径、列子区间、ragged k、E4M3 零值）。交替 A/B 三对：带双行为 6958/6986/6929 µs，不带为 6910/6921/6899 —— 一致慢 0.7%，说明 routed 那一波并不是输入装载受限，而是额外寄存器压力在损。已回退，负结果记在此处。
+
+**逐字节门抓到的一个真实 bug。** 重写注意力循环时把 `attn_o` 投影连同旧的暂存缓冲一起删掉了，于是 `full_attn()` 不写 `out` 就返回。模型仍然产出通顺文本 —— 读的是旧缓冲内容 —— 只有拿改动前后二进制的 md5 比对才暴露。别的都不会暴露：`make test` 过了，损失在单次生成里完全看不出来。
+
+**结果（M3 Max、`--backend metal`、greedy、输出字节相同）。**
+
+| 上下文 | 改前 | 改后 |
+|---|---|---|
+| 361 token，500K 上下文服务 | 12.78 tok/s | **15.05**（+17.8%） |
+| 699 token | 13.16 | **16.20**（+23%） |
+| 2860 token | 7.46 | **14.04**（+88%） |
+
+prefill 不变（40.8–41.3 tok/s）—— 这些改动没碰按层遍历的那条路。`make test` PASS；361 token 的生成与改动前二进制逐字节一致（`ff31a89a…`）。361 token 上加对照组 `CWICK_Q4_ATTN_PARA=0` 测得 14.49，落在约 4% 的跑间波动内 —— 诚实的读法是：这个上下文下收益来自三处串行修复，不是注意力，它的门控到 `pos` 512 才开。
+
+**还剩什么，值多少。** 一个 token 必须流 5.17 GiB，所以在 CPU 的 124 GB/s 下下限是 44.6 ms = 22.4 tok/s。60.6 ms 与这个下限之间有四个数字：
+
+- MoE routed，14.2 ms @ 71 GB/s —— 受限在 FP8 反量化的指令数（每个权重 1.75 条指令）；双行内核是那个廉价的设想，它输了。
+- head，6.0 ms @ 164 GB/s，在 GPU 上 —— 同一条内核在融合批上能到 280–310 GB/s，所以约 2.4 ms 在发射形状里，不在带宽里。
+- HC down/up，8.8 ms @ 88–98 GB/s —— 4.2 MB 的矩阵，贴着小传输的上限。
+- attention，现在对 `pos` 线性但已并行；500K 时它仍然是决定长上下文能否可用的那一项。
+
+要到 20 tok/s，前三项都得拿下，同时第四项不能退。它们没有一个是编译开关；整步 Metal 移植是唯一改变问题形状、而不是往下削的机制。
+
+## §169（2026-12-07）与 9B 版本的同条件对比，以及把 prefill 专家波搬上 GPU：41.6 → 56.3 tok/s
+
+**对比。** 同一个 prompt 文件（十一句相同填充 +「Write a detailed four-hundred-word essay about the Eiffel Tower…」）、同一套服务参数（`--backend metal --context 500000 --max-tokens 512`、greedy、200 步），两个模型在本机背靠背测：
+
+| 模型 | prompt | prefill | decode | ms/step | 每 token 字节 | 有效带宽 |
+|---|---|---|---|---|---|---|
+| DeepSeek-V4-Pro-Qwen3.5-9B | 324 | **75.3 tok/s** | **20.66 tok/s** | 48.4 | 18.1 GiB | 341 GB/s |
+| Qwen4-35B-A3B-FP8 | 335 | 40.5–41.6 | 15.05–15.19 | 66.0 | 5.17 GiB | 78 GB/s |
+
+那个 9B 每 token 多流 3.5 倍的字节，却快 37%。整条对比就这一句：它的 decode 一步是一个 command buffer 跑在 GPU 上，Qwen4 跑在十二个 CPU 核上、GPU 只碰 lm_head。给 Qwen4 同一种执行方式，§167 的融合下限（16.7 ms）说明它 decode 能到 59.9 tok/s —— 是那个多读 3.5 倍权重的模型的 2.9 倍。
+
+**prefill 的时间去哪了（335 token，`CWICK_Q4_PROF=1`）。**
+
+| 阶段 | ms/token | 是什么 |
+|---|---|---|
+| mixer | 9.64 | 稠密 BF16 q/k/v/o/z，`cblas_sgemm`，约 0.44 TFLOPS |
+| MoE（routed + shared） | 11.51 | 8/256 专家，FP8 GEMV，85 GB/s |
+| hc_attn | 1.30 | 超连接 down/up 对 |
+| ffn_mix | 1.28 | 第二处超连接混合 |
+| ple | 0.42 | n-gram 嵌入 |
+| head | 0.03 | lm_head（已在 GPU 上） |
+| **合计** | **24.2** | 41 tok/s |
+
+两个不同的天花板。mixer 是指令受限：0.44 TFLOPS 已是这个集群 fp32 峰值（约 0.7 TFLOPS）的 63%，再怎么整理都没用，得上张量核。MoE 是**复用**问题：按层遍历时，每个被选中的专家的 FP8 矩阵会按「有多少 token 选了它」被重读一遍，所以一个 chunk 要搬 0.94 GiB × n，而不是 256 个专家的并集 30.7 GB。
+
+**做了什么。** routed 波本来就有 decode 用的 Metal 批量（`CWICK_Q4_EXPERT_BATCH`），§165 量出来对 decode 是打平 —— 这是对的，decode 一层只有 0.3 ms 的 GPU 工作、对着 0.19 ms 的 commit。prefill 把这个比例翻了过来：一层一波约 28 ms 的 GPU 流式读取，commit 只占 0.7%。现在 `CWICK_Q4_PF_XGPU=1` 把 `moe_layer_batch` 的两波都走 `cwick_metal_batch_gemv`，一个 (token, slot) 一个 item，SiLU 乘积留在调用侧 —— 和 decode 路径同一个拆法。
+
+| | moe ms/token | prefill 合计 | prefill |
+|---|---|---|---|
+| pool 路径（默认） | 11.51 | 24.2 | 41.6 tok/s |
+| `CWICK_Q4_PF_XGPU=1` | **5.03** | **17.8** | **56.3 tok/s**（+35%） |
+
+decode 不变（15.15 对 15.19，即噪声），因为 `n == 1` 根本不进这条路径。
+
+**它不是逐字节一致的，所以默认关闭。** 同一二进制、同一 prompt：默认路径与 GPU 波在答案的第五个词就分岔（「An Icon of Iron」对「A Study in Iron」），两者都通顺。批量内核有它自己的累加顺序，所以这是被 greedy 放大的几个 ulp 差异，不是错误结果 —— 但本项目的门是逐字节一致，所以在明确接受这个交换之前，这个开关保持 opt-in。
+
+**判否，附数字。**
+
+- `CWICK_Q4_PF_XGROUP=1`（按专家重排 token/slot、叶子仍是 GEMV）：moe 11.51 → 20.10，prefill 40.5 → 30.4。只分组不给 GEMM 叶子，是把「重读权重」换成了差得多的并行分解。
+- 单独 `CWICK_Q4_PF_XGEMM=1` 是空操作：GEMM 叶子在分组路径里，而分组由 `XGROUP` 门控。
+- `XGROUP=1 XGEMM=1`：prefill 10.7 tok/s。`cwick_gemm_fp8` 按 64 列反量化一个 tile 再调 `cblas_sgemm`，`m` 只有 10 左右，实测落到 1.1 GB/s —— 比它本来要打败的 GEMV 路径差 25 倍。分组 FP8 prefill 需要的是真正的分块 GEMM（每个 tile 只反量化一次、`m` 由 gather 填满），不是这个。
+
+**离 70 prefill / 20 decode 还差什么。** prefill 现在 17.8 ms/token，其中 mixer 占 54%；要到 70 得把稠密投影放上张量核，也就是桥里需要一个能接 `n` 行的 BF16 GEMM 入口（现在的批量 API 每个 item 只吃一行，那等于每 token 重读 2.0 GiB）。decode 需要同一个入口，但理由是另一边：40 次 commit/token 正好是一整个 command buffer 的延迟量级，而 5.17 GiB 在 300 GB/s 下是 17 ms。两个目标现在卡在同一块缺失的拼图上，而且都不可能在 CPU 上达成：decode 被 124 GB/s 的读带宽封在 22.4 tok/s（44.6 ms/token），prefill 的稠密半边被 fp32 的约 0.7 TFLOPS 封住 —— 而 mixer 已经在那里了。
+
+## §170（2026-12-07）稠密投影上矩阵单元：prefill 41.9 → 59.1–60.7 tok/s
+
+**为什么动 GEMM 而不是 MoE。** §169 把 prefill 留在 17.8 ms/token，其中 mixer 占 9.6，原因是 `cwick_gemm_bf16` 把稠密投影做成「反量化 64 行 tile，再 `cblas_sgemm`」。新探针（`make bf16gemm`，`tools/bf16gemm.c`）量出这条 CPU 路径本来就已经跑到 1.4–1.6 TFLOPS：
+
+| 形状（单层，m = 335） | n | k | CPU ms | CPU GFLOP/s |
+|---|---|---|---|---|
+| lin_qkv（GDN） | 8192 | 2048 | 7.7 | 1465 |
+| lin_o（GDN） | 2048 | 4096 | 3.6 | 1562 |
+| attn_q（全注意力） | 12288 | 2048 | 10.8 | 1531 |
+| attn_o（全注意力） | 2048 | 4096 | 3.6 | 1562 |
+| shared_up（MoE） | 1024 | 2048 | 0.9 | 1562 |
+
+1.5 TFLOPS 就是这台机器 CPU 的 fp32 峰值，所以 CPU 侧已经没有余地，唯一的出路是 8×8 矩阵单元。
+
+**做了什么。** 在既有 shader 源里加了一个按 threadgroup 分块的 GEMM（`kernel_cwick_bf16_gemm_mma`）：每个 threadgroup 负责 64 个 token × 64 个输出列，k 以 32 为步长，四个 simdgroup 排成 2×2、各管一个 32×32 象限，16 个 `simdgroup_matrix<float, 8, 8>` 累加器。BF16 权重与 f32 激活在写入 threadgroup memory 时转成 half —— 这个量级下 BF16→half 是精确的，f32→half 会舍入激活，这是整条路径唯一一处真实的数值变化。输出 tile 先落到 threadgroup 再带边界检查拷出，所以 `m` 不是 64 的整数倍也合法。`cwick_metal_gemm_bf16` 要求 `n % 64 == 0`、`m >= 16`、权重 8 字节对齐（映射来的张量可能从 8-mod-16 开始）、激活缓冲 16 字节对齐，其余情况返回 0 交给 `cblas`。
+
+| 形状 | CPU ms | GPU ms | GPU GFLOP/s | 加速比 | 最大绝对误差 |
+|---|---|---|---|---|---|
+| lin_qkv | 7.68 | 4.74 | 2373 | 1.6× | 4.0e-4 |
+| lin_o | 3.60 | 1.76 | 3193 | 2.1× | 5.6e-4 |
+| attn_q | 10.77 | 3.47 | 4861 | 3.1× | 4.0e-4 |
+| attn_o | 3.57 | 1.84 | 3051 | 1.9× | 5.6e-4 |
+| shared_up | 0.88 | 0.56 | 2518 | 1.6× | 4.0e-4 |
+
+**端到端（335 token prompt、greedy、200 步，参数与 §169 相同）。**
+
+| 配置 | prefill | ms/token |
+|---|---|---|
+| 默认 | 41.9 / 41.3 | 24 |
+| `CWICK_Q4_PF_XGPU=1`（§169） | 56.3 | 17.8 |
+| `XGPU=1 GPUGEMM=1` | **59.1 / 60.7** | **16.7** |
+
+最后一行的 `q4prof-prefill`：ple 0.43、hc_attn 1.42、mixer 8.57、combine 0.03、ffn_mix 1.25、moe 4.97、head 0.03（合计 16.68）。decode 不受影响（15.50/15.52 tok/s），因为 `m == 1` 根本不进这条路径。
+
+**两个值得记下的失误。**
+
+- `simdgroup_load(dst, src, row_len, transpose)` 并不是它的签名。第四个参数是 `element_offset`（`ulong2`），传 `true` 等于把每次加载整体偏移一个元素。内核照样跑、照样输出通顺文本，而且更快 —— 只有探针的最大绝对误差列能看出来（88–197，而信号量级只有 1）。转置的正确写法是 `simdgroup_load(dst, src, row_len, ulong2(0, 0), true)`。
+- 第一次端到端反而更慢（33.9 tok/s）。探针只量了大形状，而真实路径里同一个包装还接住了 HC inject（`n = 4`）和 GDN gate 投影（`n = 32`），它们只够一两个 threadgroup，实测每次调用 1.7–14 ms —— 40 层 × 4 次调用都是纯亏。现在 `q4_gemm_bf16` 要求 `cols >= 512`，小投影留在 cblas 上，收益才出现。
+
+**判否。** 同一个 GEMM 的标量 FMA 版本（每个 simdgroup 吃 R 行输出、每次 16 个 token、两种行宽）实测 1.6–2.2 TFLOPS —— 与 CPU 打平，不可能赢，所以直接删掉而不是留作后备。把它的 k 分块从 16 加宽到 32 也没有变化（2.04× 对 2.15×），这也是矩阵路径直接用 32、并不指望靠它省 barrier 的原因。
+
+**还剩什么。** mixer 现在是 16.68 ms/token 里的 8.57，而且已经不再是 GEMM 受限：稠密投影只花 1.5 ms/token，剩下的是逐 token 的卷积、GDN 递推和逐元素混合 —— 这些是串行工作，GPU GEMM 碰不到。要到 70 tok/s（14.3 ms）得从这里再抠 2.4 ms，下一个杠杆是向量化递推，不是更多 GEMM。
+
+## §171（2026-12-07）注意力循环是最后一个串行阶段：prefill 59.0 → 74.8，decode 15.1 → 16.9 tok/s
+
+**prefill：先把 `mixer` 拆开再动它。** §170 把 prefill 留在 16.7 ms/token，并把其中 8.6 归给 mixer，但「mixer」是一个标签，盖着 40 层两件完全不同的事。把它拆开（`q4prof-prefill-x`）本身就是这一轮的关键：
+
+| 阶段 | ms/token | 说明 |
+|---|---|---|
+| LA proj | 0.47 | 稠密 q/k/v/z/b/a GEMM（§170） |
+| LA conv | 0.93 | depthwise 卷积、SiLU、逐 token 历史移位 |
+| LA rec | 2.99 | GDN 递推，30 层 |
+| LA onorm | 0.26 | 逐头 RMS + 输出门 |
+| LA out | 0.18 | o 投影 |
+| **FA proj** | **0.10** | q/k/v 投影，10 层 |
+| FA rope | 0.05 | q/k 归一化、RoPE、KV 写入 |
+| **FA score** | **约 3.2** | 打分、softmax、加权求和、输出门 |
+| FA out | 0.05 | o 投影 |
+
+全注意力的打分循环是整个 prefill 里第二大项，而且它每个 token 是 `O(pos)`：335 token 的一个 chunk 上，每个头要访问 56280 个键，十层按单线程 8.6 GFLOP/s 算就是 5.6 s 的 prefill 里的 1.07 s。它跑在调用线程上纯粹是因为当初那么写的 —— 头与头之间没有任何顺序依赖。
+
+**做了什么。** `full_attn_batch` 现在分两相。第一相保留真正串行的逐 token 工作（q/k 归一化、RoPE、KV 写入），但不再把 q 从交错的 `[q|gate]` 布局里拷出来：q 就地归一化，门直接从奇数槽读。第二相对全部 `n × H` 个 (token, head) 只做一次线程池派发。
+
+切分按工作量而不是下标区间。token t 的代价是 `(pos+t+1) × H` 次键访问，所以按区间切会让最后一个 worker 在冷 chunk 上拿到两倍平均量 —— 改成从共享计数器上偷 token，任何上下文长度都保持成比例，并且把昂贵的尾巴交给先空出来的人。每个 token 独占自己的打分向量（每个 worker 一份）和自己的 `o` 切片，所以 (token, head) 的算术与串行循环逐字相同，结果不可能依赖切法。
+
+| prefill | ms/token | tok/s |
+|---|---|---|
+| 改前（mixer 8.67） | 16.94 | 59.0 |
+| 改后（mixer 5.37） | 13.35 | **74.8** |
+
+FA score 3.2 → 0.34 ms/token。`prefill` 现在是 `ple 0.42 hc_attn 1.37 mixer 5.37 combine 0.03 ffn_mix 1.26 moe 4.88 head 0.03`，最大的单项变成了 GDN 递推，而不是任何与注意力有关的东西。
+
+**decode：错的是门限，不是想法。** §168 把按头并行放在 `pos >= 512` 后面，理由是当时一次派发约等于 200 个缓存键时一个头的代价，361 token 上实测更慢。那对当时的那个 step 是成立的。现在 step 已经被削薄，一次派发在单个头的工作量里占比小得多；把门限做成可设（`CWICK_Q4_ATTN_PARA_MIN`）后重新测，从第一个 token 起并行就是赚的：
+
+| 335 token prompt | decode | FA score | 合计 |
+|---|---|---|---|
+| `ATTN_PARA_MIN=512`（旧默认） | 13.19 tok/s | 8.63 | 76.0 ms |
+| `ATTN_PARA_MIN=0`（新默认） | **16.39 tok/s** | **1.58** | **61.2 ms** |
+
+两者输出逐字节相同（`d5e30956…`），所以这是单阶段 5.5 倍且没有数值交换。门限保留为环境变量覆盖，默认 0。
+
+**两个目标现在的位置。** 同一 prompt、greedy、200 步、默认参数（即逐字节一致那条路）：
+
+| | §170 | 现在 |
+|---|---|---|
+| prefill，335 token | 41.9 / 41.3 | **48.7 / 47.2** |
+| decode，335→535 token | 15.05–15.19 | **16.89 / 16.55** |
+| decode，2.9K 上下文 | 14.04 | 14.70 |
+| prefill（`XGPU=1 GPUGEMM=1`） | 59.1–60.7 | **74.8** |
+
+prefill 的 70 tok/s 目标达成了，但只在两个「与 pool 路径不逐字节一致」的开关打开时；默认路径是 47–49。decode 16.6–16.9，20 在逐字节一致的路上达不到，见下。
+
+**decode 的天花板是量出来的，不是估的。** `CWICK_GEMV_STATS=1` 回答了决定下一个毫秒能出自哪里的问题：713140 次 routed 专家 GEMV 调用里，84.9 µs 在内核里、1.9 µs 在派发与汇合上。也就是说 MoE 是 97.8% 的算术，批量化（§169 给 prefill 做的 `XGPU`）在这里买不到东西；而内核已经是每个权重约 2 条指令，零/次正规检查也换成了滚动的最小指数值。
+
+同一步各阶段的带宽（`q4prof` 加字节数）：
+
+| 阶段 | ms/token | GB/s | 判定 |
+|---|---|---|---|
+| LA proj（30 层） | 12.78 | 118 | 已到 CPU 124 GB/s 上限 |
+| LA out（30 层） | 4.69 | 107 | 接近上限 |
+| FA proj（10 层） | 4.90 | 141 | 到上限（部分在 GPU） |
+| routed 专家 | 13.52 | 75 | 指令受限，2 条/权重 |
+| hc down/up（80 次调用） | 9.91 | 68 | 调用太小，爬坡受限 |
+| lm_head | 6.19 | 165 | Metal，1.02 GB |
+| 注意力（全部层） | 1.60 | — | 现在按头并行 |
+
+于是逐字节一致的路面约 59 ms/token，也就是 16.9 tok/s —— step 已经在那里。20 tok/s 需要的 50 ms 不可能来自 CPU：5.17 GiB 按这台机器 124 GB/s 是 44.6 ms，一条指令都还没发；而上面已经有两个阶段以 75 GB/s 卡在指令上。它只能来自把字节搬到 GPU 的 300 GB/s，而通往那里的每条路（专家 CPU/GPU 对拆，或用 `vfmlalq_f16` 把反量化指令数减半的 fp16 激活）都会改变累加顺序。在明确接受这个交换之前，它们是 opt-in 开关，不是默认。
+
+## §172（2026-12-07）预填充注意力搬上 GPU：87K 那堵墙不再随位置平方增长
+
+一次 87,314 token 的 agent 提示（353 KB 请求体、17 个工具 schema）暴露了最后一个串行阶段。吞吐单调衰减——1K 时 48.6 tok/s，9.2K 时 23.9——而日志里的 `eta` 不降反升。把每个 512-token 分块拟合成 `T(ctx) = B + a·ctx`，跨两个独立进程得到 `B = 9.75 s`、`a = 0.001285 s/ctx`；到 87K 时注意力项占一个分块的 94%，整段提示需要 2.5–3.1 小时。
+
+根因只能是那个随 ctx 线性的项：`q4_fa_heads_range()` 是逐 (token, head) 重扫全部历史的标量循环，而 40 层里只有 10 层是全注意力（`full_attention_interval: 4`），斜率其实已经打了四折。由 `a` 反算吞吐：每个 ctx 单位的 QK+AV 是 83.9 MFLOP，除以 0.001285 s ⇒ **65 GFLOPS**，而同一台机器上 `cblas_sgemm` 是 440 GFLOPS。
+
+`kernel_cwick_q4_attn` 替换了它：带在线 softmax 的 flash attention，一个线程组负责（8 token 瓦片 × 2 个成对 head）= 128 线程，每线程 32 维输出累加器，K/V 按 8-key 瓦片进线程组内存，每层一次 commit+wait（每分块 10 次，每次 0.19 ms）。行步长补到 `HD + 1`，避免一个 token 的 8 个 lane 落在同一个 bank。
+
+同二进制、同一个 5,431 token 提示、`max_tokens` 小到解码可忽略：
+
+| 配置 | @5.4K tok/s | B (s/512) | a (s/ctx) | 87K 外推 |
+|---|---|---|---|---|
+| CPU 注意力 + CPU GEMM（§171 默认） | 40–42 | 9.75 | 0.001285 | 3.1 h |
+| GPU 注意力 + CPU GEMM | 44.05 | 10.73 | 0.00023 | 59 min |
+| GPU 注意力 + `XGPU` + `GPUGEMM` | **72.84** | 6.77 | 0.000071 | **28 min** |
+
+斜率降了 18 倍；短上下文下现在完全是常数项的事。87,374 token 时外推每个 512-token 分块 12.9 s = 39.7 tok/s，旧代码是 26.1 s。
+
+正确性：greedy 输出不再逐字节一致——softmax 改成按 key 瓦片一遍累加，而不是先扫全场最大值再归一化，8-lane 蝶形归约也改变了点积顺序。一致性检查通过（29 token 中文提问答对；5.4K 填充提示返回 `OK.`），`make test` PASS，decode 未受影响（短请求 16.81 tok/s），因为解码走自己的 `full_attn()`。开关是 `CWICK_Q4_PF_ATTN_GPU`，默认开，`=0` 回到 CPU 循环；策略现在会打印一次 `prefill attention path: metal|cpu`，慢跑可以从日志归因。
+
+判否：给线程组行加填充没有改变结果（44.89 → 44.05 属噪声），所以残差不是 LDS bank 冲突。剩下的是指令吞吐：这个内核实测约 1.2 TFLOP/s 等效，大约是 §170 里 `simdgroup_matrix` 在投影上达到的四分之一——如果 70 tok/s 要在 87K 也守住，下一步是张量核版本，那里注意力仍占 12.9 s 里的 6.2 s。另外 70+ 那一行需要两个 GPU GEMM 开关，它们因为改变累加顺序仍是 opt-in。
+
+## §173（2026-12-07）预填充注意力真正用上矩阵单元，以及 87K 的真实上限
+
+§172 把预填充注意力搬上了 GPU，上下文斜率降了 18 倍，但内核实测只有约 1.2 TFLOP/s 等效——只比它替换掉的标量循环快一点点，是同一批矩阵单元在投影上达到的四分之一。87K token 的提示里，每个 512-token 分块仍有 6.2 s 花在注意力上。
+
+**瓶颈不在内核写法，而在着色器寄存器溢出。** 新探针（`tools/q4attn`，`make q4attn`）用真实形状调同一个桥，报出 87,496 keys 下每层 613 ms，正好等于服务端看到的每分块 6.2 s，因此可以拿它迭代，不必每隔 20 分钟跑一次端到端。把维度覆盖按比例缩小再计时，就把算术和寄存器压力分开了：
+
+| 同时存活的分片数 | 分片寄存器 | 实测 | 线性拟合 |
+|---|---|---|---|
+| 8（64 维） | 24 | 48.4 ms | — |
+| 16（128 维） | 48 | 78.7 ms | 78.7 ms |
+| 32（256 维） | 96 | **613 ms** | 139 ms |
+
+16 分片那一档正好落在拟合线上，32 分片那一档偏离 4.4 倍。32 个输出累加器（`of[32]`，64 个寄存器）加上 32 个 Q 分片（`qf[32]`，32 个）溢出到线程内存，于是每条 `simdgroup_multiply_accumulate` 都变成一次内存往返。
+
+`kernel_cwick_q4_attn_tc` 现在把**头维度拆给两个线程组**（`gid.z`）：各自保留完整 Q 用于打分，但只有 16 个输出累加器，64 个分片寄存器得以驻留。两半都重算 `Q*K^T` 和 softmax，乘积量是未拆分的 1.5 倍——用 50% 的额外算术换掉 4.4 倍的停顿。内核也因此变小：V 瓦片只暂存该线程组负责的那 128 维。
+
+过程中查出并修掉两个布局错误，二者对单 token 测试都不可见：
+
+1. Q 分片装载写成 `qst + (sg*8 + i*8) * 32`，把**行**偏移加进了**列**偏移。分片 1..3 实际读的是别的 simdgroup 的 Q。`n == 1` 时第 8..63 行是被钳到 token 0 的副本，每行数据相同，读错行也读到对的值：cos 1.000000；同一份二进制在 `n == 8` 下 cos 是 0.933。教训是「重复行」的测试用例无法验证行映射。
+2. V 分片装载传了 `elements_per_row = 128`，而线程组数组的行宽是 256，分片读到错误的维度（NaN）。
+
+实测，512-token 分块，同一探针同一二进制：
+
+| keys | 每层注意力 | 说明 |
+|---|---|---|
+| 5,431 | 15.6 ms | §172 的标量版是 40 ms |
+| 87,496 | **252 ms** | 标量版 530 ms |
+
+数值：对双精度参考实现 cos 1.000000，`max|d| 4.2e-5`，即 K/V 进线程组时转 half 的舍入量级。
+
+端到端（`CWICK_Q4_PF_XGPU=1 CWICK_Q4_PF_GPUGEMM=1`），512-token 分块：
+
+| 上下文 | §173 之前 | 之后 |
+|---|---|---|
+| 5.4K 提示峰值 | 72.8 | **76.4**（5.1K 处 75.1，斜率已消失） |
+| 61,666 token 提示 | 11.1 s/分块 ≈ 46 tok/s | **8.9 s/分块 = 57.5 tok/s**，整段 956 s、均值 64.5 tok/s |
+| 87,496 外推 | 12.9 s/分块 = 39.7 | **9.7 s/分块 = 52.6 tok/s**，87K 共 27.7 min |
+
+**87K 上 70 tok/s 达不到，而且原因已经不是注意力。** 对那次 61,666 token 的运行拟合 `T(ctx) = B + a*ctx`，得每个 512-token 分块 `B = 6.68 s`、`a = 3.5e-5 s/ctx`。仅 `B` 一项就把吞吐封在 **76.6 tok/s**：那是 MoE 加稠密投影，与上下文长度无关。要在 87K 守住 70，注意力只剩 0.63 s，比现在的 3.06 s 快 4.9 倍，约合 14 TFLOP/s——而这个内核实测 4.4，`tools/bf16gemm` 测得本机这些形状上的实际矩阵单元速率上限是 5.1。即便做成 1.0 倍乘积的未拆分内核，也只能到 1.67 s 和 61 tok/s。
+
+剩下的空间按大小排：一是常数项 `B`，也就是 §169–§171 从解码侧攻击的同一条 MoE 路径；二是拆分带来的 1.5 倍乘积开销，只有做出能驻留 32 个累加器的内核（16x16 分片布局，或把输出累加器放进共享内存）才能去掉。这两项单独做都不会改变 87K 的答案。
+
+**§175 推翻了第二项的前提：**32 个累加器本来就驻留得住，是数组被一处运行时下标循环下沉到了线程内存；显式展开之后拆分就去掉了。
+
+**勘误（22:51）。** `q4_pf_attn_gpu_on()` 的极性写反了——`on = (v && *v && *v != '0') ? 0 : 1`——默认（未设置）确实是开，但 `CWICK_Q4_PF_ATTN_GPU=1` 这个最自然的强制开启写法反而把它关掉了，而 `=0` 和 `=1` 行为完全相同。之所以一直没被发现，是因为上面所有测量都没设置这个变量，也就是走的默认值。现在改成与 `'0'` 相等时取 0（`CWICK_Q4_ATTN_TC` 同款）。文件里另外七个开关是 `!= '0' ? 1 : 0`（opt-in），只有两个注意力开关是 opt-out，极性写反正是这样漏过检查的。
+
+策略行也从懒加载 getter 挪到了引擎初始化，因为它原来被 `n >= 32` 行挡着，短 prompt 永远不打印：
+
+```
+[init] q4 prefill path: xgpu=0 gpugemm=0 attn_gpu=1 attn_tc=1
+```
+
+## §174（2026-12-07）注意力桥为一个根本不读的缓冲，每个 dispatch 付了 54 ms
+
+注意力上了矩阵单元（§173）之后，5.4K 预填充仍是 73.8 tok/s，剩下的成本得逐项找。按线上配置（`xgpu=1 gpugemm=1 attn_gpu=1 attn_tc=1`）做全阶段剖析：
+
+```
+ple 0.443 hc_attn 1.237 mixer 6.329 combine 0.028 ffn_mix 1.183 moe 4.481 head 0.018 = 13.719 ms/token
+  LA proj 0.311 conv 0.917 rec 2.966 onorm 0.259 out 0.197
+  FA proj 0.087 rope 0.044 score 1.508 out 0.040
+```
+
+最大项变成 mixer，里面是 GDN 递归（2.97）和注意力桥（1.51）。算术上桥这个数明显不对：按 `tools/q4attn`，10 层、512 token 分块、5.4K keys，每次调用应是 15.6 ms，折 0.30 ms/token，服务端却报 1.51，差 5 倍。就地给桥加计时后结论很清楚：
+
+| 阶段 | 改前 |
+|---|---|
+| 视图查找 | 9.9 ms/call |
+| 拷贝 q / out | 0.25 |
+| 编码 | 0.009 |
+| commit | 0.005 |
+| **waitUntilCompleted** | **62.2** |
+| GPU 内核（cb.GPUStartTime..EndTime） | 8.3 |
+
+内核只占这次调用的 11%。`waitUntilCompleted` 为 8 ms 的 GPU 工作阻塞了 62 ms，中间 54 ms 落在 commit 到 GPU 启动之间。两个测量锁定了原因：`--context 8192` 只改变被包装的 KV 缓冲大小（33 MB 而不是 537 MB），wait 就降到 8.6 ms、整个桥 9.3 ms；而让内核读同样多的 key 数并不改变 wait。所以代价是 Metal 采用（adopt）一个 537 MB 的 no-copy 缓冲，且**每次 dispatch 都要付**——5.4K 时真正有数据的只有约 11 MB，其余 526 MB 是容量，内核根本不碰（`kmax = min(nkeys, pos+t+1)`）。
+
+`kap_view_of()` 在这条路径上取代 `view_of()`：只采用有数据的前缀，向上取到 2 的幂，使包装次数保持对数级（262144 token 的会话里九次翻倍，而不是一次 537 MB 的采用），只预触碰它实际采用的页，并按地址缓存，命中「能覆盖请求的最小窗口」。K 和 V 都走它；权重仍用原来的整张量路径，那对权重是对的。
+
+| | 改前 | 改后 |
+|---|---|---|
+| 每次调用的桥墙钟（5.4K keys） | 72.5 ms | **9.3 ms** |
+| 其中内核 | 8.3（11%） | 7.3（79%） |
+| FA score，5,408 token 提示 | 1.475 ms/token | **0.189** |
+| 同一提示的预填充合计 | 13.556 | **12.305**（81.3 tok/s） |
+| 16,748 token 提示的合计 | — | **12.651**，端到端 79.0 tok/s |
+| 16,748 token 时的桥 | — | 25.8 ms/call，其中 90% 是 GPU |
+
+数值未变：读的还是那些行，只有缓冲长度不同。`tools/q4attn` 对双精度参考仍是 cos 1.000000 / max|d| 4.2e-5，`make test` PASS，16,748 token 那次回答 `ok`。
+
+按剩下的上下文斜率外推（16.7K 时 FA 0.511 ms/token，现在就是内核本身），87K 约 14.8 ms/token，即 **67.6 tok/s**，而 §173 外推是 52.6 —— 87K 那堵墙又少了 2.5 ms/token。
+
+剩下的按大小排：`moe 4.46`、`rec 2.96`（GDN 递归，已用 NEON，且 delta 规则本身就要求对 128 浮点行扫两遍）、然后是 `hc_attn 1.21 + ffn_mix 1.18`（每 token 80 次小 GEMM）。
+
+## §175（2026-12-07）三十二个累加器从来不是寄存器溢出，是一个没展开的下标循环
+
+§173 把预填充注意力按头维度拆成两个线程组，理由是「32 个输出累加器 + 32 个 Q 分片 = 96 个分片寄存器，编译到这里就溢出」。这个结论错了，代价是每个 token 多付 50% 的乘积。现在拆分去掉了。
+
+**先把结论复现。**探针（`tools/q4attn`，512 token、87,496 keys）三档：
+
+| 同时存活的输出累加器 | 每层注意力 |
+|---|---|
+| 8（4 个线程组） | 459.9 ms |
+| 16（2 个线程组，旧默认） | 254.8 |
+| 32（1 个线程组） | 635.7 |
+
+**再排除「寄存器总量」这个解释。**如果真是 96 个分片寄存器压不下，那 80 个也该能活。于是临时把 Q 分片从 32 片砍到 16 片（`Q4T_NF 32 → 16`，只算一半 Q 维度、数值故意不完整），配 32 个累加器：**559.6 ms**。80 个分片寄存器，同样慢了 4.4 倍。寄存器总量不是那条线。
+
+**真正的原因：分片数组被动态下标访问。**`simdgroup_matrix` 只有在索引是编译期常量时才留在寄存器里；只要有一处循环没被展开，整个数组就被下沉到线程局部内存，之后每一条 `simdgroup_multiply_accumulate` 都变成一次内存往返——而编译出来的寄存器统计看起来完全正常，所以从寄存器数字永远看不出来。累加器数组 `of[]` 恰好有三处用运行时循环变量索引：清零、重标定、以及收尾的 `of[ch*4 + i]`。NV=16 时收尾循环只有 4 次迭代、被编译器自己展开了，NV=32 时是 8 次、没展开——这就是 16 一档正好落在拟合线上、32 一档偏离 4.4 倍的来历。
+
+修法是给这四处加显式整循环展开（`#pragma clang loop unroll(full)`），并在源码里写清为什么不能省。同时把 V 暂存趟数改成由 NV 推导（`Q4T_NVT`），Q 装载趟数由 NF 推导（`ch < Q4T_NF/4`）——这两处原来分别是写死的 2 和 `Q4T_HD/32`，改 NV/NF 时会静默算错。
+
+NV 也做成了可在运行时扫的常量：宿主在编译着色器之前把 `#define Q4T_NV` 那一行按 `CWICK_Q4ATTN_NV`（8 / 16 / 32）重写，dispatch 的第三维按 `32/NV` 跟着走，所以 A/B 不需要重编译。
+
+| | 改前 | 改后 |
+|---|---|---|
+| 87,496 keys，每层注意力 | 254.8 ms | **146.1 ms**（5.01 TFLOP/s） |
+| 5,431 keys，每层注意力 | 17.3 | **11.0** |
+| 5,408 token 提示的 FA score | 0.282 ms/token | **0.149** |
+
+5.01 TFLOP/s 已经贴住 `tools/bf16gemm` 测出的本机矩阵单元上限 5.1。收益比 1.5 倍算术大，因为两个线程组各存一遍 K 瓦片、各算一遍 softmax 也一起没了。
+
+**数值没变。**对双精度参考仍是 cos 1.000000、`max|d| 1.9e-5–4.0e-5`（K/V 进线程组时转 half 的舍入量级），n = 1 / 2 / 8 / 16 / 64 逐个查过，`make test` PASS。端到端同场 A/B（5,408 token、`xgpu=1 gpugemm=1`）里 FA 项 0.282 → 0.149 是干净读数；那一对的合计（16.833 → 13.720）不能全记在注意力头上，因为两次运行的 `moe` 分别是 7.86 和 5.45，机器本身就在漂。
+
+10,808 token 的提示用新默认跑完整链路：**72.28 tok/s**，FA score 0.287 ms/token，桥 14.08 ms/call 其中 80% 是内核。87K 外推按每层 146 ms：10 层 × 512 token 从 2.55 s 降到 1.46 s，§173 的 9.7 s/分块 → 约 8.6 s，**52.6 → 约 59.5 tok/s**。87K 上的 70 仍然达不到，原因还是 §173 那条：仅固定项 `B` 就把吞吐封在 76.6。
+
+现在预填充里最大的单项换成了 `moe`（探针内 routed 4.76 ms/token），那就是下一条要打的。
+
+## §176（2026-12-08）routed 专家按组走矩阵单元 GEMM：预填充 80.2 → 97.7 tok/s
+
+§175 之后预填充最大的单项是 `moe`，而 `moe` 里 89% 是 `routed`（4.15 ms/token）。机制很简单：layer-major 的 MoE 遍历按 (token, slot, column) 摊平，一个 512-token 分块把 4096 个 slot 摊到 256 个专家上，平均每个专家被 16 个 token 选中，于是**每个专家的 FP8 矩阵在每个分块里被完整读 16 遍**——每层 12.3 GB，实测吃满约 200 GB/s。这一步的算术强度只有 2 FLOP/byte，纯粹是权重的搬运问题。
+
+按专家分组这件事本身不是新想法，两次尝试都输过（见 §158 附近的记录）：一是把同样的单行叶按专家重排（`CWICK_Q4_PF_XGROUP=1`，28.45 vs 40.06 tok/s），叶函数按固定列写 `out[token*cols + column]`，相邻写相隔 `cols` 个 float；二是分组后换 `cwick_gemm_fp8`（CPU 反量化 tile + `cblas_sgemm`），m 只有 10 左右，实测落到 1.1 GB/s，10.7 tok/s。**缺的不是分组，是分块 GEMM 叶**——每个 tile 只反量化一次、m 由 gather 填满、并且跑在矩阵单元上。
+
+### 新内核 `kernel_cwick_fp8blk_gemm`
+
+- 输出 tile 16 token × 64 通道，四个 simdgroup 各管 16 个通道（两个分片）× 两个 8 行块，k 步进 32（四次 8 宽矩阵步）。线程组内存 At 1 KB + Bt 4 KB + Ct 4 KB = 9 KB。
+- 量化几何决定了 scale 的用法：checkpoint 是 128×128 tile，`scale_inv[(col0/128)*ncb + kk/128]`，而 64 列 tile 永远不跨 128 边界、32 又整除 128，所以**整个 tile 在一个 k 步里共用一个标量 scale**，直接并进反量化：`(half)(fp8 * s)`。
+- m 可以参差：越界的行重复最后一行有效数据，落盘时按 `gr < m` 掩掉，所以「被 19 个 token 选中」只付两个行 tile，不是 19 行的浪费。
+- 只支持 `k % 128 == 0 && cols % 64 == 0`（E=2048、F=512 都满足），否则桥返回 0、退回 CPU。
+
+宿主侧加了 `cwick_metal_batch_gemm_blk()`，挂在既有的 batch 上（同一个 command buffer、并发编码器，x 进暂存、out 在 end 时回写），所以两种叶可以在一个批次里混用；`q4_moe_expert_group()` 里新增一条 GPU 分支：wave 1 把所有活跃专家的 gate+up 打进一个批次，宿主做 SiLU 乘积（缓冲区本来就是 shared），wave 2 再把 down 打进第二个批次。开关是 `CWICK_Q4_PF_XGEMM_GPU=1`，它同时打开分组。
+
+### 实测（同场 A/B，5,408 token，`CWICK_Q4_PF_GPUGEMM=1`）
+
+| | 摊平的单行批（`XGPU=1`） | 按组 GEMM（`XGEMM_GPU=1`） |
+|---|---|---|
+| `moe` ms/token | 4.623 | **2.391** |
+| 其中 routed | 4.151 | **1.864** |
+| 预填充合计 ms/token | 12.456 | **10.226** |
+| 端到端 tok/s | 80.2 | **97.7** |
+
+长上下文（`XGEMM_GPU=1`）：
+
+| 提示 token | 预填充 tok/s | 合计 ms/token | routed | FA score |
+|---|---|---|---|---|
+| 5,408 | **97.7** | 10.226 | 1.864 | 0.102 |
+| 43,208 | **92.7** | 10.777 | 1.745 | 0.800 |
+| 86,408 | **88.1** | 11.346 | 1.644 | 1.547 |
+
+86,408 那一档整段 981 s（16.6 分钟），而 §173 在同一位置给的是 52.6 tok/s、§175 之后外推 59.5。**§173「87K 上 70 达不到」的结论现在作废**：它的两条支柱——固定项 `B` 把吞吐封在 76.6、注意力拆分付 1.5 倍——分别被 §175（注意力 255→146 ms/层）和本节（routed 4.15→1.64）拆掉。斜率也回来了：5.4K→86.4K 这 81K 上下文只多 1.12 ms/token，即 1.38e-5 ms/token/ctx，其中注意力占约 1.4（1.547−0.102），剩下是 KV 写和其他长度相关项。
+
+### 途中两个值得记住的坑
+
+1. **三次测量全是纯 CPU 的**。我给内核插入代码时把`/* Plain f32 linear ...`那一行注释开头吃掉了，整个着色器库编译失败（`metal shader compile failed` 只出现在日志最上面一行），`--backend metal` 于是静默退回 CPU：注意力 `110 calls (110 fell back to cpu)`、`moe` 翻倍、预填充 38.6 tok/s。**读 GPU 数字前先确认 `[init] Metal compute backend up` 和 `q4prof-attn: N calls (M fell back to cpu)` 里的 M 是 0。**
+2. **分组路径的成本被记到了 `combine` 桶**，`routed` 读出来是 0.000。因为分组路径自己做了加权求和，而 `qpf_moe_routed` 的标记只在摊平分支里。已补标记——一个 2 倍的 MoE 收益本来可以在自己的剖析里完全看不见。
+
+### 剩下的
+
+新路径 1.86 ms/token 里，按字节和 FLOP 估只有约 0.9：权重 1 GB/层（0.27 ms/token）、25.8 GFLOP/层（0.4 ms/token @ 5 TFLOP/s）、gather/scatter 与两次回写约 0.2。差额应该在两处：宿主往返（wave1 回写 gp/up、SiLU、wave2 再拷 g）和 MT=16 的行 tile 对 `cnt` 分布在 17–32 时的半个 tile 浪费。下一步按这两个方向切，而不是继续加宽内核。
+
+## §177（2026-12-08）批量的暂存缓冲中途扩容后，回写读的是新缓冲：一半专家的输出是 0
+
+§176 的 kernel 单测是干净的（`tools/fp8blkmoe`，cos 1.000000，m = 1/5/16/19/40 逐个查过），端到端却对不上：MoE 输出 cos 0.9341、max|d| 0.508（峰值 0.849）、2047/2048 个元素超 1e-3 相对误差。先把分组路径本身排除掉——`CWICK_Q4_PF_XGROUP=1` 与串行路径**逐位相同**（max|d| 0.000e+00），`XGROUP+XGEMM`（CPU 矩阵叶）也只差 1.5e-7。所以 gather、偏移、加权求和都没问题，问题在两波 dispatch 里。
+
+逐层导出 gather 后的三块缓冲（`CWICK_Q4_DUMP_XP/GP/YP`，只写首层首个分块）：
+
+```
+$ ./tools/f32rows /tmp/xp_gpu_gp.bin 512 1
+  zero rows 0..1020 (1021)
+1800 rows of 512, 1021 all-zero (56.7%)
+```
+
+**前 1021 行是精确的 0.0**，后面正常。1800 行 × 2048 B ≈ 2 MB，而 1 MiB 的默认暂存翻倍扩容到 2 MiB 的边界正好落在第 1021 行。
+
+### 根因
+
+`cwick_metal_batch_end_bridge()` 的回写用的是**当前**缓冲：
+
+```c
+for (int i = 0; i < b->ncp; i++)
+    memcpy(b->cp[i].dst, (uint8_t *)b->bo.contents + b->cp[i].off, b->cp[i].bytes);
+```
+
+`batch_reserve()` 在批次中途扩容时会整块换掉 `bo`（新缓冲是全零的），而偏移 `bo_used` 继续累加。于是扩容**之前**登记的条目拿着自己的旧偏移，去读新缓冲里从未写过的前缀——精确的零。`cwick_bcopy` 里本来就存了登记时的缓冲（`b->b`），只是一直没被读。
+
+放大实验确认：只把初始容量 1 MiB 改成 64 MB（不再扩容），零行消失，cos 0.999999984。之后把回写改成 `b->cp[i].b` 即修好。
+
+**为什么一直没被发现**：这个缺陷对任何超过 1 MiB 暂存的批生效，而 decode 的单 token 批（8 个专家 × 3 次 GEMV）离 1 MiB 还很远，只有预填充的 87–256 个专家批才跨过去；它的症状也不是崩溃，而是「先加载的那些专家输出 0」。`cwick_bf16_batch_s` 是同一写法（回写只记 `ooff`），已按条记下 `ob` 一并修掉；Inkling packed/pair 与 DS 批次仍是同一模式，但单条 ≤ 16 KB、条数 ≤ 128，1 MiB 基本够用，这次没动。
+
+退役缓冲不需要额外持有引用：command buffer 默认 `retainedReferences=YES`，绑定过的资源活到 commit 之后，回写在 `waitUntilCompleted` 之后才读它。
+
+### 数值结论
+
+| 对比 | cos | max\|d\|/峰值 | rms(d)/rms(a) |
+|---|---|---|---|
+| kernel 单测（512×2048，m=1..40） | 1.000000 | — | 8.5e-5 |
+| wave1 后 `gp` | 0.999999984 | 1.4e-4 | 1.8e-4 |
+| wave2 后 `yp` | 0.999999961 | 2.4e-4 | 2.8e-4 |
+| 端到端 MoE 输出 | 0.999999996 | 7.8e-5 | 9.6e-5 |
+
+剩下的差全部来自反量化时那次 `(half)(fp8*s)` 舍入，与激活本来就走的 f32→half 同一量级。**greedy 因此不再逐字节可复现**，这是有意的取舍（与 §175 注意力换内核同类）。
+
+### 同场 A/B 重做（5,281 token，`CWICK_Q4_PF_GPUGEMM=1`）
+
+| 走法 | routed | moe | 端到端 tok/s |
+|---|---|---|---|
+| 摊平，CPU | 10.699 | 12.740 | 50.8 |
+| 摊平 + GPU GEMV 批（`XGPU=1`，§176 的基线口径） | 4.146 | 4.73 | 80.8 |
+| 分组 + CPU 列叶（`XGROUP=1`） | 20.079 | 20.98 | 34.4 |
+| 分组 + 矩阵单元叶（`XGEMM_GPU=1`） | **1.758** | **2.26** | **98.4** |
+
+§176 的 4.151/80.2/97.7 在本机复现为 4.146/80.8/98.4。这次单独量了 CPU 列叶：**比摊平还慢一倍**。原因是 `cwick_gemv_fp8_rows_sub` 按 (专家, 输出列) 分任务，每个任务都要把该专家那 16 行 gather 输入重读一遍——131 KiB 的 x 对 2 KiB 权重。所以「按专家分组」本身不是收益来源，收益来自矩阵单元叶；§176 里把两者混在一起说是不准确的。
+
+### 分段（`q4prof-moe-xg`）
+
+gather 0.049 + w1 1.072 + silu 0.210 + w2 0.326 + combine 0.069 = 1.726（routed 1.758）。
+
+**wave1 占 67%，而它并不是带宽受限的**：`cols=512` 只切出 8 个线程组（8 × 128 = 1024 线程，约 20% 占用），单次 dispatch 搬 1 MiB 权重，等效只有 ~19 GB/s；`tools/fp8blkmoe` 在同一形状上是 0.052–0.066 ms/次，因为那 16 个 dispatch 复用同一块权重（热）。所以 §176「剩下的」里排第一的宿主往返**不是**主要成本（silu 0.21 + combine 0.07 + gather 0.05 = 0.33，占 19%），真正的杠杆是占用率：把专家维放进 `grid.z`，一次 dispatch 覆盖 256 个专家，2,048 个线程组才能把 GPU 填满，同时把每层 768 次 dispatch 压成 2 次。
+
+### 一个方法论坑
+
+有一小时的测量全废：zsh 不对未加引号的 `$cfg` 做分词，`env $cfg ./cwick …` 把 `"A=1 B=2"` 当成**一个**变量名交给 `env`，两个开关都没生效，于是每次都跑默认路径。我据此得出的「机器在两个状态之间摆」是假的（同配置 98.4 vs 52.0 tok/s 全由这个造成）。**环境变量前缀不要用变量拼。** 作为护栏，`[init] q4 prefill path:` 那行现在补了 `routed: xgroup=%d xgemm_gpu=%d`，慢跑可以从日志反推路径。
+
+§176 长上下文表里的 43K/86K 两行是计时，不受本缺陷影响（工作量相同），但那两次的 MoE 输出同样有一半专家是 0，**要引用必须重跑**。
+
+## §178（2026-12-08）生成后失败现在会打印原文尾部
+
+上次分析 `/v1/metrics` 时留下的建议已经落地：`run_generation()` 里所有**生成后拒绝**分支（8 处：`malformed_model_output`、Inkling/普通两条 `undeclared_tool`、Inkling 超长工具名、普通 `malformed_tool_call`、两条 `tool_choice`）在计数前统一调用 `log_failed_generation_tail()`，输出一行 INFO：
+
+```
+cwick: … [req 7] failed generation tail: 16 tokens, 64 chars of text, last 64: Hellose out…
+```
+
+取**整段反量化文本**的末 512 字符而不是 `answer` 的末 512 字符：思考块未闭合时 `answer` 是空的，工具调用正文全在 `reasoning` 里，只看 `answer` 会漏掉最需要看的那段。切点回退到 UTF-8 起始字节，换行/回车/制表/控制字符分别转义成 `\n` `\r` `\t` `\xNN`，保证一行内可 grep。用 INFO 而不是 TRACE：logger 只有 info/verbose/trace 三档，没有 warn；失败很少见，且 `--trace` 会把整段 prompt 写进日志，不能为了看失败而开它。
+
+实测：强制 `tool_choice` 指向不会被调用的工具，日志正确给出 16 tokens / 64 chars 的完整尾部；另一次 200 tokens / 1615 chars 的输出给出 `last 512` + 省略号。代价是失败请求会把最多 512 字节生成原文写进 serve 日志，日志对外共享时要按这个口径处理。
+
+## §179（2026-12-08）Qwen4 工具调用失败：提示词用错模板 + 两个指标口径错误
+
+接 §178 继续排查。当时那条 `malformed tool call` 的请求日志已被服务重启覆盖，但用最小请求复现出了同一类失败，并顺带挖出两个独立的指标 bug。
+
+### 1. Qwen4 用的是 Qwen3.5 的提示词模板
+
+`model_uses_wemm_template()` 把 WeMM 和 Qwen4 都送到 `wemm_chat_encode()`，而后者调用的 `wemm_prompt_encode()` 里那套 `<tools>` 文案是 Qwen3.5 的。Qwen4 自带编码脚本的模板有四处硬差异：
+
+| 位置 | Qwen4 应有 | cwick 之前给的 |
+|---|---|---|
+| 工具块 | `You may call one or more functions…` + 单参数紧凑示例，无 `<IMPORTANT>` | Qwen3.5 的双参数示例 + `<IMPORTANT>` 长规则 |
+| system 顺序 | system 正文在前，工具块在后；无 system 时是空 system + 工具块 | 工具块在前，末尾补 `You are a helpful assistant.` |
+| 工具结果 | `<|im_start|>tool` 独立回合 | `<|im_start|>user` + `<tool_response>` |
+| 生成前缀 | `<|im_start|>assistant\n<think>`（关思考时 `<think></think>`，无填充换行） | `<think>\n` / `<think>\n\n</think>\n\n` |
+
+Qwen4 的 tokenizer 把 `<tool_call>` / `</tool_call>` 映射为 248058 / 248059，提示词字节必须精确。
+
+修法：`wemm_prompt_opts` 增加 `q4` 与 `effort` 两个字段，仅 `wemm_chat_encode()` 在 `model_id_uses_q4()` 时置位；`wemm_prompt.c` 新增 `encode_q4()` 走 checkpoint 自己的模板（含思考强度映射：关→off、低→low、中/高→high、超高/极致→xhigh）。WeMM 原路径未改，`test_q4_prompt()` 同时断言两套模板各自保持原样。
+
+**实测**：同一句 `Say hello.`、同一个服务，修复前输出 `Hellose out本人半ftypeiryzman densityanz/csv告知miny/fr良C`，修复后输出 `Hello! How can I assist you today?`；日志里渲染出的提示词与 checkpoint 模板逐段一致。`make test` PASS。
+
+### 2. `num_requests_running` 泄漏
+
+`cwick_metrics_request_admit()` 给 `g_running` 加一，但 `run_generation()` 的 12 个失败分支只调 `cwick_metrics_request_error()`，后者只减 `g_waiting`。结果本轮两次失败后，无在跑请求时 `vllm:num_requests_running` 恒为 2。新增 `cwick_metrics_request_error_admitted()` 同时在 admitted 分支减 `g_running`；准入前拒绝（no_model / invalid_json / model_switch / engine_reset 等）仍用原函数，不会误减。
+
+### 3. 流式失败同时计入成功
+
+`stream_report_error()` 原先 `cwick_error_clear(err)`，外层看到 `gen_err.status == CWICK_OK` 就调 `request_finish(..., true)`：同一个请求既进 `request_failure_total`，又进 `request_success_total`，还少算生成 token 直方图。改为保留错误、用线程局部标记 `tl_inband_error` 告诉外层「SSE 里已经报过错了」；外层跳过第二个 HTTP 错误体，也跳过成功结算。
+
+### 验证（同一台机器，重启后）
+
+| 场景 | HTTP | success | failure | running |
+|---|---|---|---|---|
+| 非流式，tool_choice 指向不会被调用的工具 | 500 | 0→0 | 0→1 | 0 |
+| 流式，同请求 | 200 + SSE error + `[DONE]` | 0→0 | 1→2 | 0 |
+
+无 WARN/ERROR 级日志、无 429/5xx 之外的崩溃。`host_swap_used_bytes` 879 MiB 与 `vm.swapusage` 一致、窗口内不增长，仍是系统级计数。
+
+### 仍未解决
+
+- 简单工具名（`lookup` / `get_weather`）的请求，模型在思考里写了「应该用工具」，最终仍回答「没有可用工具」。checkpoint 的 `generation_config.json` 是采样（`t=1.0 / top_p=0.95 / top_k=20`），不是贪心；不能为了稳定性改采样配置。工具调用仍有模型侧的不确定性。
+- 原来那条 60+ 工具、840 token 的失败请求已无法重放（日志被重启覆盖）。§178 的尾部日志现在会把失败时的生成原文写进 serve 日志，下次失败可直接定位是截断还是格式错误。
+- trace 里仍会打印一份 `gr->tools_block`（旧方言），它只用于 trace、不进模型输入，排查时不要把它当成实际提示词。
+
+## §180（2026-12-08）Qwen4 decode 补上周期性阶段进度日志
+
+goal.md 第 10 条要求日志区分 prefill / thinking decode / content decode / tools decode 并显示进度。Qwen3.5、DeepSeek、MiniMax、WeMM 四个后端早已按 `CWICK_PROGRESS_MIN_MS`（默认 5 s）输出带阶段标签的 INFO 进度行；Qwen4 后端只有阶段切换那一行（`decode phase: thinking -> content ...`）和结束时的一行总账，长工具参数或长回答在日志里看上去像卡死。
+
+`src/q4_engine.c` 现在沿用同一机制：循环里每 `CWICK_PROGRESS_MIN_MS` 打一行，`tag` 取自 `cx->tag`（logger 统一带系统时间与 `[req N]`），阶段标签来自 server 通过 `cwick_engine_set_decode_phase()` 推下来的值：
+
+```
+cwick: 12:07:36.445 [req 5] decode(thinking) 81/180 tokens (45.0%) — 62 ms/step, 16.184 tok/s, eta 6s
+cwick: 12:07:37.003 [req 5] decode phase: thinking -> content after 90 tokens (5.6s, 16.18 tok/s)
+cwick: 12:07:41.479 [req 5] decode(content) 166/180 tokens (92.2%) — 60 ms/step, 16.536 tok/s, eta 1s
+```
+
+速率用**生成 token 数 / 墙钟**而不是 step 数（与 Qwen3.5 同口径）；`max_tokens` 被上下文裁掉时打印 `context cap` 而不给 ETA。思考预算强制闭合那一步也调用一次进度上报，避免长思考被强制截断时最后 5 秒空白。`make test` PASS，重启后用 `reasoning_effort=high` 的 180-token 请求实测两条阶段进度行都出现。
+
+## §181（2026-12-08）Qwen4 MoE 把专家维放进 grid.z：派发数降下来，速度没跟上
+
+goal.md 第 123 条要求 Qwen4 prefill 100 tok/s / decode 30 tok/s。先按 §159 的同口径复核参照：稠密 Qwen3.5-9B（heretic 检查点，整步 Metal shader）74.9 / 20.93 tok/s，Qwen4 此前 37.4 / 11.94。本轮在 5,281-token 提示词 / 96 新 token / `--backend metal` 下重测：
+
+| 路径 | prefill | decode | 每 token 的 moe |
+|---|---:|---:|---:|
+| 默认（逐专家 CPU 列遍历） | 47.79 tok/s | 13.11 tok/s | 11.958 ms |
+| `CWICK_Q4_PF_XGEMM_GPU=1`（逐专家 GPU 批量） | **86.91 tok/s** | 12.50 tok/s | 2.636 ms |
+| `CWICK_Q4_PF_XGEMM_Z=1`（本轮 grid.z） | 84.59 tok/s | 12.57 tok/s | 2.947 ms |
+
+**结论：Qwen4 prefill 现在反超稠密参照（86.9 > 74.9），但仍不到 100；decode 12.5 对 20.93 仍差 1.7×，30 不可达。**
+
+#539 的实现：`src/metal_shader.c` 增加 `kernel_cwick_fp8blk_gemm_z`，与既有的 16×64 tile 内核同一套算术；每个 (专家, 行 tile) 是 48 字节表项，表项携带权重/scale/x/out 的字节偏移，`grid.z` 遍历表项。一层 256 专家的 gate+up 合成一次、down 一次，派发数从 768 降到 2。`src/metal_objc.m` 增加 `cwick_metal_batch_gemm_blk_x()` 与 `cwick_metal_adopt_range()`；`src/q4_model.c` 在加载时为每层推导 Metal 窗口。
+
+三个必须记下的坑：
+
+1. `gid` 必须是 `uint3`。写成 `uint2` 再取 `gid.z` 会让**整个 shader 编译失败**，后端静默退回 CPU——A/B 数字看起来"都变慢了"，其实两条都没跑 GPU。
+2. checkpoint 里 gate/up 按专家交错，down 又可能在相邻分片；按"每层每投影一段连续区间"推导窗口只对第 0 层成立。现在是每组（gate+up / down）各取一个覆盖该组全部张量的窗口，表项用偏移定位，不需要张量连续。窗口跨分片时会退回逐专家路径。
+3. gate/up 写同一个 staging 缓冲区时，up 的 `o_off` 必须加 `M*F`，否则覆盖 gate，输出变成哈希串。
+
+**实测否决**：`CWICK_METAL_BATCH_TIME=1` 显示首波 GPU 时间逐专家版与 grid.z 版都是 10.6 ms；派发从 144 次收到 1 次只省下几微秒编码时间，MoE 每 token 反而从 2.636 涨到 2.947 ms。瓶颈是 dequant + simdgroup 乘加，不是派发次数。因此 `CWICK_Q4_PF_XGEMM_Z` 默认关，代码保留供复现；`CWICK_Q4_PF_XGEMM_GPU=1` 仍是 prefill 的最快路径。同 prompt 重复运行即使同一路径输出也不逐字相同（线程池归约顺序），所以生成文本不能当作两路径数值等价的判据；首层 xp/gp/yp 的二进制 dump 才是逐位相同的。
+
+日志侧：§180 的 decode 阶段进度已在 thinking/content 上验证；本轮 `/v1/metrics` 与 serve 日志复核仍是 8 请求全成功、running/waiting 归零、swap 窗口增量 0（绝对值 870.62 MiB 是系统级旧页）。`make test` PASS。
+
+## §182（2026-12-08）四接口全链路：图像提示词走回批处理、视觉塔 softmax 向量化、GDN 递推并行
+
+goal.md 第 123 条要在保证文本/图像/视频链路正常的前提下，用 `input/sample_1024.png` 量 `/v1/systemone`、`/v1/chat/completions`、`/v1/responses`、`/v1/messages` 的全链路 prefill/decode。本轮先量出三个真实瓶颈，再逐个消掉。
+
+### 1. 带图像的提示词整段退回逐 token：prefill 18.7 → 120 tok/s
+
+`q4_model_forward` 的入口条件是 `n > 1 && n_spans == 0 && q4_prefill_layer_wanted()`。**只要请求带图像附件，`n_spans > 0`，整个 1062 token 的 chunk 就退回 token-major 逐 token 前向**，而 token-major 与 layer-major 在同一台机器上是 18.7 对 120 tok/s（实测，同一条提示词）。
+
+span 只决定每个 token 的第一行嵌入来自视觉塔还是 `embed_tokens`；layer-major 的其余部分（HC 混合、conv、GDN、MoE、head）完全不看 token id。所以 `q4_model_forward_prefill_layer` 现在收下 `spans/n_spans`，在填 `R` 的那一圈里按同样的规则覆盖嵌入，`CWICK_Q4_PF_LAYER_MEDIA=0` 可退回旧行为。
+
+### 2. 视觉塔 79% 的时间是逐元素 softmax：20.7 → 10.2 s
+
+`CWICK_WV_PROF=1` 第一次把 1024×1024 图像的一趟视觉塔拆开（seq=4096，27 层）：
+
+| 阶段 | 之前 | 之后 |
+|---|---:|---:|
+| patchify + patch embed | 17 ms | 20 ms |
+| 位置插值 | 3 ms | 2 ms |
+| qkv | 630 ms | 632 ms |
+| rope | 228 ms | 230 ms |
+| **attention** | **16422 ms** | **5926 ms** |
+| mlp | 3310 ms | 3301 ms |
+| merger | 53 ms | 53 ms |
+| 合计 | 20663 ms | 10163 ms |
+
+attention 里 FLOPs 只有 2.08 TFLOP（= 660 GFLOPS 下约 3.1 s），慢的是每头一行一次标量 softmax：4096² × 16 头 × 27 层 = 7.2 G 次 `expf` 加 7.2 G 次 double 累加。现在换成 `vDSP_maxv` / `vDSP_vsmsa` / `vvexpf` / `vDSP_sve` / `vDSP_vsmul`，减最大值稳定式不变，唯一数值差别是行和用 float 而不是 double。视觉塔因此 20.7 → 10.2 s，占图像请求 TTFT 的比例从 63% 降到 53%。
+
+### 3. 批处理路径的 GDN 递推与卷积还在调用线程上：prefill 95 → 129 tok/s
+
+在服务同配置（`CWICK_Q4_PF_XGEMM_GPU/XGPU/GPUGEMM=1`）下，5,281-token 提示词的 prefill 剖析是 10.5 ms/token，其中 `moe 2.53 + mixer 5.13`，而 mixer 里的 **`rec 2.94 ms/token`、`conv 0.91 ms/token`**。
+
+`linear_attn`（逐 token 路径）早就把这两段按「一个通道一项」「一个 (value head, 半行) 一项」派给线程池；`linear_attn_batch`（layer-major 路径）把它们留在调用线程上串行跑了 32 头 × 128 行。现在批处理路径直接调用同一个 `q4_conv_range` / `q4_gdn_range`，切分只落在互不重叠的输出上，所以**逐字节等价**——同一二进制下 `CWICK_Q4_LA_PARA=0` 与 `=1` 对同一条贪心请求给出相同 md5 的答案（`6970f9f4…`，服务端 200）。
+
+| 分项（ms/token） | 之前 | 之后 |
+|---|---:|---:|
+| mixer | 5.127 | 2.390 |
+| 　其中 rec | 2.941 | 0.562 |
+| 　其中 conv | 0.909 | 0.534 |
+| moe | 2.527 | 2.488 |
+| hc_attn / ffn_mix | 1.189 / 1.182 | 1.188 / 1.168 |
+| 合计 | 10.507 | 7.717 |
+
+prefill **95.1 → 129.4 tok/s**（5,281 token，`--backend metal`）。
+
+### 4. 四接口全链路实测（Qwen4-35B-A3B-FP8，M3 Max，服务默认配置）
+
+短提示词（92 token，96 新 token，stream，temperature 0，两轮均值）：
+
+| 接口 | TTFT | 总时 | prefill | decode |
+|---|---:|---:|---:|---:|
+| chat | 1311 ms | 6110 ms | 69–75 tok/s | 17.1 tok/s |
+| responses | 1257 ms | 6062 ms | 73 tok/s | 17.1 tok/s |
+| messages | 1242 ms | 6048 ms | 73 tok/s | 17.0 tok/s |
+| systemone（525 token，3 问） | 5599 ms | 5599 ms | 93–94 tok/s | — |
+
+长提示词（5,303 token，96 新 token）：
+
+| 接口 | TTFT | 总时 | prefill | decode |
+|---|---:|---:|---:|---:|
+| chat | 41.0 s | 48.5 s | 129.2 tok/s | 12.78 tok/s |
+| responses | 40.8 s | 48.2 s | 130.1 tok/s | 12.79 tok/s |
+| messages | 41.0 s | 48.4 s | 129.4 tok/s | 12.78 tok/s |
+| systemone（16,158 token = 3 × 5,303 + 249） | 124.6 s | 124.6 s | 129.7 tok/s | — |
+
+图像（`input/sample_1024.png` → 1062 token 提示词，64 新 token）：
+
+| 接口 | TTFT 之前 | TTFT 之后 | prefill 之前 | prefill 之后 |
+|---|---:|---:|---:|---:|
+| chat | 77.7 s | **19.2 s** | 18.7 tok/s | **120.1 tok/s** |
+| responses | 80.2 s | **18.9 s** | 17.9 | **122.8** |
+| messages | 83.0 s | **19.0 s** | 17.2 | **121.9** |
+| systemone（1153 token） | 91.1 s | **20.8 s** | 16.6 | **120.4** |
+
+图像 TTFT 里现在 vision 塔 10.2 s + prefill 8.8 s + 首 token 开销。生成侧 decode 15.6–15.9 tok/s（上下文只有 1K，比长提示词快）。
+
+### 5. 还没动的两处（带实测数字）
+
+**systemone 的长 state 是 3 倍白付。** `jev_decide` 的跨问题前缀复用只对 MiniMax 打开，理由是 GDN/conv 的递推状态搬游标回不去。上面的 16,158 token 就是三次完整 prefill（3 × 5,303）。要吃到 3×，需要把 `q4_prefix_pack` 的状态快照接进 jev 的"每题 restore"路径，并且先证明 `|dp| = 0`——这是下一轮的事，不是本轮没做完。
+
+**decode 30 tok/s 仍不可达。** 一个 token 必须流 5.17 GiB（§167 实测：head 0.95、HC 0.63、qkv/o/z 2.6、routed 0.94、shared 0.25），CPU 124 GB/s 的硬下限是 44.6 ms = 22.4 tok/s，而 30 tok/s 是 33 ms/token、需要 168 GB/s，只有 GPU 的 285–329 GB/s 够。GPU 逐层搬又被 0.19 ms/command buffer × 每层 10 个 × 40 层 = 76 ms 吃掉（§168 实测否决）。本轮实测 12.78（5.3K 上下文）/ 15.8–17.1（短上下文）tok/s。要动它只有整步单 command buffer 的 Metal 移植一条路。
+
+### 6. 工具修复
+
+`tools/apibench.sh` 原来把请求体用 `-d "$body"` 传参，1.2 MB 的 base64 图像直接触发 `Argument list too long`（四个接口全部 0 字节返回）。现在写进临时文件走 `--data-binary @file`，另外新增 `--prompt-file` 以便量长提示词。`make test` PASS；`input/sample_1024.png` 的描述输出正常（"Golden hour radiance…"），文本四接口 8/8 HTTP 200。
+
+### 7. 图像/视频链路回归（本轮改动之后）
+
+- **图像理解**：`input/sample_1024.png` 走四个接口，描述输出正常（"Golden hour radiance…"），1026 个视觉 token、10.2 s 塔 + 8.8 s prefill。
+- **视频生成**：`POST /v1/videos` 最小档（256×256、1 步、Ref2VA），任务 264.4 s 完成，分项 text_encode 62.8 / pack 1.7 ms / DiT 135.3 / video_vae 61.4 / audio_vae 3.3 / mux 0.3 s；产物 256×256、102 帧、h264+aac，`ffmpeg -f null` 全帧解码无错，第 8 帧是浅背景上的一团红色——1 步去噪就是这个清晰度，与提示词"红苹果在木桌上"一致，不是黑屏也不是噪声。
+- **参考产物**：`output/app3-sample1024-30step-final.mp4`（1024×1024、24 fps、102 帧、4.25 s）同样全帧解码无错。
+- 注意：视频任务会把常驻模型切成 MiniMax-H3，期间文本接口返回 `503 no_model`，这是单模型约束的既有行为，测完需要重新启动服务。
+
+## §183（2026-12-08）systemone 不再为同一份 state 付三遍钱：一个 Qwen4 快照布局 bug，以及发现它的那次复用
+
+§182 收尾时留了一件事：一个带三个问题的 decision 请求会为共享 state 付三遍钱，因为 `jev_decide` 只对 MiniMax 复用跨问题前缀。移动游标无法撤销 Qwen4 的 GDN 递推和 short-conv 历史，所以只能在前缀边界**快照**状态再放回去——这正是服务端前缀缓存的 `capture_prefix`/`apply_prefix`（kind 4）已经具备的能力。本轮就是把它接到 jev 里；接的过程中挖出一个真实的布局 bug。
+
+### 1. 三倍开销在哪
+
+新增的 `tools/systemone-bench.sh` 往运行中的服务发一份 60 段的 state + 3 个问题。改之前：
+
+```
+repeat=60 nq=3  wall 87.9 s  input 11379  prefilled 11379  reused 0   (129.4 tok/s)
+```
+
+三次完整 prefill，`reused_tokens 0`。state 在每个 prompt 的 3,793 个 token 里占 3,659，所以上限一直是 ~3 倍。
+
+### 2. jev 现在的做法
+
+前缀先单独 prefill 一次，`cwick_engine_capture_prefix(eng, prefix, ...)` 在边界取一份状态，之后每个问题恢复它、只 prefill 自己的后缀。`prefilled` 只计一次前缀，`reused` 计每问的切片。不能快照的后端会打一行日志并回退到旧路径，而不是报错；`CWICK_JEV_NO_SNAP=1` / `CWICK_JEV_NO_PREFIX_REUSE=1` 强制旧行为。
+
+```
+repeat=60 nq=3  wall 32.5 s  input 11379  prefilled 4061  reused 10977  (等效 350 tok/s)
+```
+
+墙钟 2.70 倍，prefill token 少 2.80 倍，答案完全一致（两次都是 `q1 -> replace, confidence 0.620936`）。
+
+### 3. bug：`q4_prefix_pack` 写的顺序和 `q4_prefix_apply` 读的顺序不同
+
+第一版看起来没问题，答出来的东西是错的：`q1 -> refund, confidence 0.8918`，而基准是 `replace, 0.6209`。定位它的诊断是 `CWICK_JEV_SNAP_VERIFY=1`——答案仍从恢复后的状态取，然后从零重新 prefill 同一个 prompt，比较选项字母上的 logits：
+
+```
+snapshot verify q1/3: resumed argmax A, uninterrupted argmax B, max |dlogit| over 8 letters 9.114503 — DIVERGED
+snapshot verify q2/3: resumed argmax A, uninterrupted argmax B, max |dlogit| over 8 letters 7.716295 — DIVERGED
+snapshot verify q3/3: resumed argmax A, uninterrupted argmax B, max |dlogit| over 8 letters 11.462944 — DIVERGED
+```
+
+9 到 11 个 logit 不是浮点漂移，是状态本身错了。打包器只走一遍层序、按层写各自的东西（线性层写 `ssm`+`conv`，全注意力层写 `K`+`V`），把两个区域交错在一起。解包器——以及定义了文件格式的 `q4_prefix_bytes`（它的 `bytes(0)` 是 `sum(linear) + ple`）——用的是分组布局：**先全部**递推层，**再全部**全注意力层，**最后** PLE 环。Qwen4 每四层放一个全注意力层，所以从第一个全注意层往后，解包器一直在把 `ssm_state` 的字节当 KV 行拷、把 KV 当递推态拷。`q4_prefix_pack` 现在分两趟、按种类分组写，读侧一行没动。
+
+修完同样三个问题：
+
+```
+snapshot verify q1/3: resumed argmax B, uninterrupted argmax B, max |dlogit| over 8 letters 0.000000
+snapshot verify q2/3: resumed argmax B, uninterrupted argmax B, max |dlogit| over 8 letters 0.000000
+snapshot verify q3/3: resumed argmax B, uninterrupted argmax B, max |dlogit| over 8 letters 0.000000
+```
+
+逐位相同，而不只是"接近"：后缀是从不同的 chunk 边界跑的，仍然落在同样的 logits 上，这才是"状态被还原、什么都没近似"。
+
+`PFX_VERSION` 从 1 提到 2。磁盘上任何 kind-4 快照都是旧交错打包器写的，恢复出来是静默错误的状态；版本号抬上去让这些条目直接 miss，而不是把它们加载进来。多个后端共用一个缓存目录，这次只影响 kind 4。
+
+### 4. 不适用的情况
+
+带图/音频/视频附件时前缀仍然强制为 0，每个问题各自 prefill 整份 prompt：视觉塔的占位展开和 media span 让"跨问题共享 token 前缀"变成模板的巧合而不是共享状态。其余后端维持 §182 的规则——DeepSeek 和 GLM 仍然是 N 次完整 prefill，因为它们的 apply 不精确（§182 实测 GLM 快照恢复后 `|dp| = 0.11`）。
+
+### 5. 四接口回归
+
+`tools/apibench.sh`，同一服务，`--backend metal`：
+
+| 接口 | 文本 TTFT | 文本 total（64 tok） | 图像 TTFT | systemone 文本 | systemone 图像 |
+|---|---:|---:|---:|---:|---:|
+| chat | 1.08 s | 4.79 s | 18.90 s | -- | -- |
+| responses | 1.24 s | 4.88 s | 18.82 s | -- | -- |
+| messages | 1.25 s | 4.87 s | 18.85 s | -- | -- |
+| systemone | -- | -- | -- | 3.37 s | 20.5 s |
+
+全部 200，图像描述仍然正确（`input/sample_1024.png` 输出 "...A woman..."），systemone 短 prompt 从 §182 的 5.6 s 降到 3.4 s——单问题请求现在在 `len-1` 处切一刀，而不是一次走完整份 prompt。
+
+### 6. 开关
+
+| 变量 | 作用 |
+| --- | --- |
+| `CWICK_JEV_NO_SNAP=1` | Qwen4/WeMM 退回每问各 prefill 前缀（§183 之前的路径） |
+| `CWICK_JEV_NO_PREFIX_REUSE=1` | 所有后端都不复用 |
+| `CWICK_JEV_SNAP_VERIFY=1` | 每问打印：恢复后的 argmax、未中断的 argmax、字母上的最大 `\|dlogit\|` |
+| `CWICK_JEV_SNAP_NOOP=1` | 只切分、跳过 pack/apply（把"不能继续"和"不能搬运"分开） |
+
+上面所有数字的载体是 `tools/systemone-bench.sh [repeat] [nq] [port] [label]`，它打印墙钟以及接口自己上报的 `prefilled_tokens` / `reused_tokens`。
+
+## §184（2026-12-08）Qwen4 接入服务端前缀缓存：长提示词第二轮 32.0 s → 1.4 s
+
+`server.c` 里的 `pfx_eligible` 把所有使用 WeMM 聊天模板的模型都排除在外，而 Qwen4 也用这个模板，于是 Qwen4 每一轮都在重算整份 prompt。这套机制其实早就写好了，而且是刻意设计的：`cwick_engine_set_prefix_capture_at(eng, nids - 1)` 会把一个 prefill chunk 精确切在该位置（GDN 递推只在某个 token 上存在，晚一个位置快照就描述错了状态），pack/apply 承载 kind 4，因此后续一个以相同 token 开头的请求必然在 `nids - 1` 处命中，并且永远只剩一个 token 要喂给 head。
+
+缺的是正确性证据，§183 给了：`q4_prefix_pack` 布局修好之后，恢复出来的状态与未中断的读数逐位相同（决策读数上最大 `|dlogit| = 0.000000`）。
+
+两个相同的 3,573 token 提示词走 `/v1/chat/completions`，`temperature 0`、`max_tokens 16`，第二个在第一个之后 6 s 发出：
+
+| 轮次 | 墙钟 | cached_tokens | 内容 |
+|---|---:|---:|---|
+| 第一轮 | 32.03 s | 0 | "The passage is drawing a distinction between two kinds of systems: those where performance is" |
+| 第二轮 | **1.44 s** | **3572** | 完全相同 |
+
+第二轮 22 倍，输出逐字节相同——这就是"快照是重放而非近似"的端到端证据。服务日志把机制的两半都打出来了：`q4 prefix capture-at 3572 fired (pos 3072)`（chunk 被切在 3572 处取快照）与 `prefix cache hit: 3572 of 3573 prompt tokens replayed, 1 left to prefill`。
+
+代价是磁盘而非内存：一份 3,572 token 的快照在 `pfxcache` 里占 203 MB（全注意层的 KV 加每层递推状态，全 f32，因为 goal.md 禁止降精度）。`--prefix-cache-gib 80` 约合 400 个这个体量的会话。它仍然是开关项——`CWICK_PFX_Q4=1`，现已写进 `start.sh`——因为"每轮写一次盘"是驻留策略问题，不是正确性问题。`tools/pfxbench.sh [repeat] [port] [max_tokens] [model]` 可复现上表。
+
+## §185（2026-12-09）Metal 零拷贝包装必须按地址缓存
+
+`q35m_resolve` 过去每次绑定都调用一次 `newBufferWithBytesNoCopy`。同一段内存绑定两次就会得到两个 `MTLBuffer` 对象，而 Metal 的访存顺序保证是按**对象**而非按地址：在一个 command buffer 内，通过 A 写入的数据对通过 B 的读取不可见。buffer 级 memoryBarrier、`MTLFence` 等待、在同一 command buffer 里结束并重开 encoder 都让旧值逐位不变，只有 commit+wait 才会刷新。这正是 Qwen4 两层共用一个 command buffer 时读到「上一层之前的残差」的原因（第 3 层差 8%，第 39 层差约 16 个绝对单位），而文本依然通顺、首个 token 依然正确。
+
+修法：`q35_gpu.m` 按 `(页对齐基址, 对齐后长度)` 缓存包装；小只读张量按值拷贝（`q35m_bind_copy`，64 KiB 阈值），状态缓冲仍用零拷贝。修后第一个 decode step 的 80 份状态快照（30 个线性层的 conv/SSM、10 个全注意层的 K/V）在 CPU 与 40 层单 command buffer 的 GPU 路径之间逐字节一致，120 个贪心 token 文本连贯。step-up 现在打印包装数（`1089 Metal buffers (772 wraps)`）；缓存前同一份加载会为同一页创建更多对象。
+
+缓存后实测解码：`CWICK_Q4_GPU_SPLIT=10` 为 21.09 tok/s，`SPLIT=1`（每层一次提交）为 17.60 tok/s。默认值仍保持 `SPLIT=1`，因为它有最长的正确性历史；消除陈旧读的是缓存，不是缩小分组。
+
+`cwick run` 增加了 `--greedy`：checkpoint 的 `generation_config.json` 打开了采样（`do_sample=true`、温度 1.0、top_p 0.95、top_k 20），不关掉的话两次运行抽到不同 token，逐 token 对拍没有意义。诊断提醒：`CWICK_Q4_GPU_MIXTRACE` 在每个检查点 flush，会**掩盖**分叉——设置后 5 个 token 与 CPU 完全相同；复现该 bug 时不能用它。
+
+## §186（2026-12-09）服务日志与指标审计：缓存中的图片导致流中止
+
+审计 `logs/cwick-serve.log`（当时 9,998 行）与 `GET /v1/metrics`：
+
+- 没有真正的 `[error]`/`[warn]` 记录。221 次 `ERROR`、170 次 `WARN` 字符串命中来自 `--trace` 回显的工具 schema JSON；每个请求还会因此多出约 400 行日志。按 `^cwick: .*\[(error|warn)` 过滤结果为 0。
+- 一处真实故障：`req 17 /v1/responses -> 200 in 20610.7ms stream aborted: media placeholder count does not match attachments`；此前两张 1024² 图已耗时 20.3 s 完成嵌入，45,121 个 prompt token 中有 44,066 个来自前缀缓存。`vllm:request_failure_total` 为 1；`cwick:requests_aborted_total` 保持 0 是正确的——该计数器表示客户端断开/Ctrl+C，不是带内生成错误。
+- `host_swap_used_bytes` 为 857 MiB、`host_compressions_total` 为 354,159,968，但间隔约 7 分钟的两次采样里 swap used、swapouts、compressions 的增量**全为 0**，同期 `host_wired_bytes` 增长 43 MB 到约 60.3 GiB。这些是开机以来的绝对值；没有新的 swap 活动可归因于常驻模型。
+- `cwick:decode_step_seconds_count` 与 `vllm:iteration_tokens_total_count` 都是 0，而 `vllm:generation_tokens_total` 已有 2,988：Qwen4 自己的 decode 循环没有观测点，控制台的单步曲线一直为空。
+
+中止的根因：服务端把 `ids + pfx_reused`（仅未重放的尾部）传给引擎，但 `wemm_media_locate_spans` 被要求在这段尾部里找到**全部**附件。图片位于被重放的前缀中时，计数永远对不上。两个引擎入口现在都接收完整 prompt 加 `prefix_skipped`：在完整 prompt 上定位 span，完全落在前缀内的 span 丢弃（其嵌入已在快照里），跨边界的 span 只保留尾部行。`/v1/systemone` 的媒体 prefill 同样修正。
+
+回归：两次相同的 `/v1/responses` 请求，均带两张 `input/sample_1024.png` 与约 2.3k token 的公共前缀。第一次 39.99 s；第二次 **21.83 s**，`prefix cache hit: 2344 of 2345 prompt tokens replayed, 1 left to prefill`，HTTP 200、无中止、输出文本相同（"Two identical full-body studio portraits show a..."）。修改后指标为 `cwick:decode_step_seconds_count 14`、`vllm:iteration_tokens_total_count 14`、`vllm:request_failure_total 0`、`vllm:request_success_total 2`。
+
+回归时还发现 `make test` 链接失败：`TEST_SRCS` 漏了 `q4_gpu.c`、`q4_gpu_shader.c` 和 `q4_gpu.m`，于是每次测试都报 `q4_gpu_open`/`q4_gpu_step`/`q4_gpu_step_available` 未定义。把这三个源文件加入测试目标后 `RESULT: PASS`。
+
+审计还促成 `trace_request` 的降噪：原先每个工具定义都按四行日志块打印（一个 23 工具请求产生 391 行），而 schema 文本里含 "error"/"warn"，正是上面虚假关键词计数的来源。现在只打一行 `tools declared: N (tool_choice=...) names=[...]`；`CWICK_TRACE_TOOL_SCHEMAS=1` 可恢复完整 schema。prompt、输出和工具**调用**仍照常进入 `--trace`。重启后验证：2 工具请求只产生 1 行声明、0 行 `tool #`。
+
+## §187（2026-12-09）Qwen4 的 token 计数器在流中冻结；把它的循环对齐到通用引擎的节奏
+
+审计 16:34 启动的实例（pid 49274）、`logs/cwick-serve.log`（4,044 行）与 `GET /v1/metrics`：
+
+- 真正的 `[error]`/`[warn]`/`[fail]` 记录为 0。`req 1`–`req 6`（全部 `/v1/responses`，thinking=高，46–48k token prompt）都以 200 / `finish=stop|tool_calls` 结束；`req 7`–`req 14` 是登录与指标抓取。没有晚于 12-08 的崩溃报告。
+- `req 12` 是一次长时间 WorkBuddy 任务：51,527 token 的 prompt **未命中**前缀缓存（新会话），因此做了 6.5 分钟、128 tok/s 的完整 prefill，之后以约 4.05 tok/s 稳定思考解码。反复出现的 `decode(thinking) N tokens (context cap)` 标签只是显示问题：WorkBuddy 传 `max_tokens=1000000`，被钳到 210,617 个上下文位置，`total_new=0` 于是隐藏了 ETA。这不是上下文耗尽（`num_requests_running 1`，无 `[error]`）。
+- 内存健康：在 req12 解码的 20 秒窗口里，`host_swap_used_bytes` 恒为 873,725,952，`host_compressions_total` 恒为 358,497,560，`host_swapouts_total` 恒为 1,285,827——增量全为 0。`host_wired_bytes` 约 60.6 GiB。no-swap 成立。
+
+唯一真实异常是指标不一致。req12 活跃解码期间间隔 20 秒的两次采样都读到 `vllm:generation_tokens_total 1185` 与 `cwick:decode_steps_total 1185`——恰好等于七个**已完成**请求的 completion 之和（20+148+44+638+48+266+21）。但 `cwick:decode_step_seconds_count` 与 `vllm:iteration_tokens_total_count` 已是 5,070 且仍在增长。根因：§186 给 Qwen4 私有循环加了逐步直方图打点，但两个**计数器**只在循环结束后 flush（`steps_accounted`/`gen_accounted` 声明了却从未推进），于是流中抓取会冻结到本轮结束。通用引擎 `engine.c` 的写法才是对的——每 16 步用 `steps_accounted/gen_accounted` 记账累加两个计数器，循环后再 flush 余数——并附有明确注释"流中抓取必须已经显示本请求此刻的产出"。
+
+修法：在 `src/q4_engine.c` 的解码循环里套用同样的每 16 步节奏，保留循环后的余数 flush 以保证总数精确。只改计数器；不影响采样、token 或解码耗时。已用 `clang -fsyntax-only` 和完整链接到临时路径验证（`/tmp/cwick-verify`，3.4 MB，只有既存警告）。审计时**没有**重启正在运行的服务，因为 req12 是活跃的 WorkBuddy 任务；修复将在下次重启后生效。因此当时运行时 A/B（流中抓取修复前后）仍待执行——上面的修复前数字即为基线。落地 §188 的那次重启已把此修复编进运行中的二进制；专门的流中 A/B 仍未做成，因为活跃的 WorkBuddy 客户端一直占着唯一生成槽，但该代码路径与已在 `engine.c` 验证过的写法完全一致。
+
+## §188（2026-12-09）`/v1/messages` 拒绝当前 Anthropic 的 `output_config` 字段
+
+审计 `logs/cwick-serve.log`（当时 155 行）与 `GET /v1/metrics`：两个带约 99 KB body 的 `/v1/messages` 请求在约 3 ms 内被拒，`400 refused: unsupported field \`output_config\``。两者来自当前的 Anthropic 兼容客户端（WorkBuddy）；同一窗口内第三个请求成功，所以这是字段校验问题，不是鉴权或负载问题。日志其余部分干净：无 `[error]`/`[warn]`，无晚于 12-08 的崩溃报告。
+
+根因：`anthropic_parse` 的顶层字段白名单是 fail-closed 的，而 `output_config` 不在其中。该字段是当前 Messages API 的标准字段：`{"effort": "low"|"medium"|"high"|"xhigh"|"max", "format": {...}}`。其中 `effort` 是思考深度控制，在思考恒为 adaptive 的模型上取代 `thinking.budget_tokens`——所以拒绝它不只是表面问题，而是丢掉了客户端的思考深度设定。
+
+`src/server.c` 修法：
+- 白名单加入 `output_config`；
+- 校验它是对象且只含 `effort`（字符串）与 `format`；
+- 用既有的 `cwick_thinking_effort_resolve` 解析 `effort`，该函数已认识全部拼写，包括 `xhigh`→超高、`max`→极致；
+- 让 `output_config.effort` 覆盖仅由 `thinking` 推出的级别（当前契约：思考是 adaptive，深度由 `output_config` 决定）；
+- `format`（结构化输出未实现）与未知子字段一律指名拒绝，绝不静默忽略。
+
+已编译验证（`clang -fsyntax-only` + 完整链接到临时路径），随后重建进运行二进制并用完全相同的参数重启。
+
+回归：此前被 400 的真实 108 KB WorkBuddy 请求现在返回 **200**（`req 2 ... 200 in 508367.4ms prompt=24176`），日志显示 `stream=true thinking=高 (effort=High)`，说明字段被接受且级别到达引擎。负例仍按设计拒绝：`format` → "`output_config.format` (structured outputs) is not supported"，`effort:"turbo"` → "must be one of low/medium/high/xhigh/max (or none/off)"，数字型 effort → "must be a string"。`output_config.effort:"low"` 在服务端日志里合成出 `thinking=低`，确认了级别映射。
+
+同次审计的两点运维观察：（1）单生成槽意味着长 prefill（此处 24,176 token、508 s、约 48 tok/s）会阻塞其他请求直到它们以 `499 client disconnected while queued` 被丢弃；客户端流式输出期间不要插入测试流量。（2）该 req 2 返回 `completion=1 content=0`，且 `cwick:empty_answers_total 1`——一次冷 prefill 后的空回复，与 §68 的状态机症状一致；这是独立的质量问题，未与本次字段修复混为一谈。
+
+## §189（2026-12-09）整步 Metal decode 从来没被打开过——打开后还会崩
+
+§221/§222 的移植早就完成并验证过，但它没在跑。`q4_gpu_step_available()` 读 `CWICK_Q4_GPU_STEP` 时默认是 **0**，而文件头声称「start.sh sets it」的 `start.sh` 实际并没有设。于是每个已部署的服务都在用 12 线程 CPU 池解码。同一个 80 token 的 `/v1/chat/completions` 请求实测：11,556 步的 `decode_step_seconds` 均值 **164 ms/step**（6.1 tok/s），线上一个写工具调用的请求是 **4.75 tok/s / 210 ms/step，ETA 28 分钟**。
+
+打开它会崩，且可复现（`exit=139`），而且不写崩溃报告：
+
+```
+EXC_BAD_ACCESS in objc_release
+  frame #1 q35m_resolve + 472
+  frame #2 q4g_bind + 40
+  frame #3 q4g_bind_layer + 1736
+  frame #4 q4_gpu_open + 1460
+```
+
+只要堆布局被打乱，崩溃就消失（每次 bind 加一行 `fprintf` 就不崩，改 `-O1` 也不崩）；而 `-fno-strict-aliasing`、`MallocScribble`、关闭 residency set、放大拷贝阈值都照样崩。这个特征——`-O1` 正常、`-O2` 出错、出错地址里是 ASCII 文本——说明 wrap 缓存让 ARC 去管理**一个 `realloc` 出来的数组里的对象引用**：
+
+```c
+typedef struct { uintptr_t base; size_t len; id<MTLBuffer> b; } q35m_wrap;
+```
+
+`g_wrap[i].b = b` 会让 ARC 往这块内存里发 `objc_storeStrong`，而这块内存是用 `realloc` 增长的，于是每个元素的所有权都变成按字节搬运。修法：缓存改存**借用的 `void *`**，所有权留在 `g_keep`（那个本来就为进程生命周期持有全部 buffer 的 `NSMutableArray`）。realloc 出来的内存里不再有任何 ARC 托管字段，`q35m_resolve` 在边界处 `__bridge`。
+
+修完后 `-O2` 连跑 3 次全过。与基线同一个请求：**线上 17.47 tok/s**（79 token / 4.52 s，整请求 5.57 s，原先约 18 s），`decode_step_seconds` 57.1 ms/step，`request_failure_total 0`、`empty_answers_total 0`，swap used 保持 375,980,032 不变。独立 `cwick run`（64 个贪心 token）是 **20.86 tok/s** = 47.9 ms/step，与 §185 同 split 下的 21.09 吻合。
+
+剩余时间花在哪：按层数缩放、以及跳过 MoE 实测（`CWICK_Q4_GPU_LAYERS`、`CWICK_Q4_GPU_NOMOE`）：
+
+| 层数 | ms/step | tok/s |
+|------|---------|-------|
+| 10 | 28.3 | 35.4 |
+| 20 | 37.4 | 26.8 |
+| 40 | 53.8 | 18.6 |
+| 40，跳过 MoE | 38.3 | 26.1 |
+
+也就是说一步是 **约 20 ms 固定开销 + 0.85 ms/层**，而 34 ms 的层内工作里路由专家占 15.5 ms、attention 加稠密投影占 18.5 ms。split 曲线很早就饱和——`SPLIT=1` 16.58、5 时 19.24、10 时 19.38、20 时 20.10、40 时 19.95——所以 commit+wait 只占约 1.7 ms，剩下要攻的是每层的 dispatch 数量。**没有达到 30 tok/s（33 ms/step）**：光那 20 ms 固定开销就吃掉预算的 60%，下一个改动必须从这里开始。
+
+默认值现在是开，想回到 CPU 路径做同场对照就用 `CWICK_Q4_GPU_STEP=0`。`make test` 仍然 PASS。
+
+## §190（2026-12-09）`pelican-bike.html` 停在 CSS 中间：是模型自己结束了工具调用，不是 cwick 截断
+
+`/Users/wjx/Desktop/project/wjx/wjx-game/pelican-bike.html` 是 1,474 字节，停在一个声明中间（`background: #fff`），没有 `</style>`，也没有 `</html>`。写它的那个请求返回的是 **HTTP 200、`finish=tool_calls`**、`calls=Write`、`completion=638`、`think=43`、`tools=571`。截断发生在工具参数内部，而该参数是一个**语法完整的 JSON 对象**——cwick 的提取器解析成功了，`tool_std_settle` 从未打印 `did not match`，落盘字节与 trace 里的字节完全一致。cwick 没有截断任何东西：638 token 离 65,536 的预算差得远，`requests_aborted_total` 始终为 0，也没有任何 `[error]`/`[warn]`。
+
+同一个形状在 19:23 那次运行里再次出现，这才让它成为一种模式而不是偶发：一次写 `pelican-biking.html` 的 `Write` 同样返回 `finish=tool_calls`，参数 1,222 字节、停在 `background: #fff;\n    border-radius`（471 个 tool token）；而再往后的一次尝试产出的不是「短了」而是**畸形**标记——`rx="-4"`、`x 1=`、没有 `x1` 的 `<line y2="150">`。两者都是模型在一条很长的结构化字符串里退化，而不是引擎丢了尾巴。
+
+那次请求的采样就是 checkpoint 自带的：`generation_config.json` 的 `t=1.00 top_p=0.95 top_k=20`。温度 1.0、top-k 20 之下，在几千字符的 HTML 上抽样，迟早会抽到让字符串和对象闭合的那个 token。cwick 无法区分「模型本意还要写」和「模型写完了」——凭空续写会破坏 §186 所依赖的 wire/parse 一致性，所以引擎只能如实报告实际发生了什么。
+
+按实测效果排序，真正能消除症状的手段在调用侧：校验产物（`Write` 结果缺 `</html>` 应视为失败回合而不是成功）、对文件类输出把温度压低、或者把文件拆成多次小写入而不是一个几千 token 的参数。
+
+### §189 补充：一步是 dispatch 延迟受限，不是算力受限
+
+`CWICK_METAL_TIME=1` 按 command buffer 报告 `commit` / `wait` / `gpu` / `kern`。一次 16 token 的运行共 76 次 flush（`SPLIT=10` 下每步 4 次）：
+
+| | 每次 flush | 每步（×4） |
+|---|---|---|
+| commit | 5.6 µs | 0.02 ms |
+| wait | 7.26 ms | 29.0 ms |
+| gpu | 6.89 ms | 27.6 ms |
+| **kern**（首个 kernel 开始→末个 kernel 结束） | **0.134 ms** | **0.54 ms** |
+
+GPU 每个 token 真正执行 kernel 只有 **0.54 ms**，却在 command buffer 里待了 **27.6 ms**——**GPU 有 98% 的时间是 dispatch 之间的空隙**。这也解释了 split 曲线为何是平的：dispatch 数量（每层约 32 个，光路由专家块就是 8 专家 × 3 个矩阵，再乘 40 层）不随 split 改变，变的只是怎么切成 command buffer。kernel 不是问题，问题是有约 1,300 次串行 launch，每次约 38 µs 延迟。
+
+所以 30 tok/s 是可达的，但改动是结构性的、不是加个开关：把 top-8 专家批成一次 `grid.z` dispatch（§539 给 prefill 的 256 专家 GEMM 就是这个形状），再把现在依次 launch 在同一激活上的 q/k/v/z/ga/gb 投影融合。把每层 dispatch 数从约 32 降到约 10，一步 50 ms 里能省掉约 25 ms。这部分本次没有开始做。
+
+线上暖机后的稳态（同一个 48 token 请求连发）：17.47、19.44，然后 **25.92 tok/s**（1.81 s 解码）；重启后的第一个请求要付内核编译与首次 residency 的代价。也就是说，只要把 dispatch 数量降下来，短上下文 decode 的 30 tok/s 目标已经在射程内，长上下文那部分才依赖上面那个结构性改动。
+
+**已在 §191 撤回：** 上表的 `kern` 列在本机驱动上是无效计数器（`kernelStartTime` 早于 `GPUStartTime`），因此 0.54 ms / 98% 的拆分并不描述这一步。实测拆分是每步 2.8 ms 编码 + 32.4 ms GPU。
+
+## §191 (2026-12-09) §189 的「98% 是 dispatch 空隙」错在计数器，不是事实——一步是 35.5 ms GPU + 2.8 ms 编码
+
+§189 用 `MTLCommandBuffer.kernelStartTime`/`kernelEndTime` 读步时，得出「约 1300 次 launch、每次约 38 µs 才是墙」的结论。这两个计数器在本机驱动上不可用：一次真实运行的 196 个 command buffer 里，`kernelStartTime` **全部早于** `GPUStartTime`（`lead` 在 −85 µs 到 −4538 µs 之间），这对「在缓冲区内执行过的内核」是不可能出现的。由该差值推出的一切都是伪影，「98% 空隙」的说法撤回。`Tq` 现在只打印 `wait`、`gpu` 与在飞数量。
+
+真正的步时改为在调度两端打点（`CWICK_METAL_TIME` 下的 `Tstep`）：入口到最后一次 dispatch 是主机侧编码，之后是等 GPU，最后是 logits 拷贝。Qwen4-35B-A3B-FP8，prompt 15 token，贪心 40 token：
+
+| | 每步 |
+|---|---|
+| 编码（40 层 + mixer + head，主机侧） | **2.8–2.9 ms** |
+| 等待（GPU 执行整步） | **32.4–33.8 ms** |
+| logits 拷贝（24.8 万 float） | 0.0 ms |
+| **合计** | **35.3–36.4 ms** = **27.5–28.3 tok/s** |
+
+由此三点：
+
+**682 ms 是绑定成本，不是解码。** 一次运行的第一个 forward 有 **682 ms** 花在 `q4_gpu_open`：40 层、1089 个 Metal buffer（772 个 wrap）、residency set、每层内核首次预热。`Tfwd`（整个 forward）与 `Tstep`（只算调度）在第 1 步恰好差这个数，之后两者相差不超过 1 ms。所以任何短跑的每 token 数字——包括 §189 的 **20.86 tok/s / 47.9 ms 每步**——都是把这 682 ms 除以 token 数再加到每一步上。暖机后一步是 35.5 ms，即 **28 tok/s，不是 21**。
+
+**split 无关，编码也无可藏。** 稳态下 `CWICK_Q4_GPU_SPLIT` 取 1 / 5 / 20 / 40 分别是 35.3 / 35.9 / 36.2 / 36.4 ms。编码只占 35 ms 里的 2.8 ms，所以「commit 不等待」（`q35m_flush_async` 加在飞环形队列）量不出收益——没有可重叠的对手。`nifl` 能到 3，机制本身是通的，是这个负载不需要它；因为正确且免费，予以保留。
+
+**墙是内核的速率，不是数量。** 同一轮运行，逐个开关：
+
+| | 步时 | 说明 |
+|---|---|---|
+| 基线 | 35.5 ms | |
+| `CWICK_Q4_GPU_NOMOE=1` | 20.7 ms | 路由 + 共享专家块 = **15.5 ms** |
+| `CWICK_Q4_GPU_NOPLE=1` | 34.6 ms | PLE 主机往返 = 1.5 ms |
+| `CWICK_Q4_GPU_ONEWIN=1` | 35.8 ms | 88.9 GiB 专家窗口跨度不烧带宽 |
+
+15.5 ms 搬运约 1 GB FP8 专家权重，即 **~65 GB/s**，而峰值约 400 GB/s。把每个 lane 从 4 字节改成 16 字节的同一条 GEMV（`q4_moe_gemv16`，开关 `CWICK_Q4_MOE16`）实测 **36.04 ms 对 36.4 ms**——没有变化，说明 4 字节那版也不是载入宽度受限，该内核默认关闭。
+
+**30 tok/s 要往哪儿找。** 目标是一步 33.3 ms，现在是 35.5 ms：差 2.2 ms 的 GPU 时间（32.4 ms），不是 25 ms 的 launch 延迟。路由专家块是最大的一块，且只跑到峰值带宽的六分之一，下一项工作就是它的访存行为——不是 dispatch 数量，不是编码，也不是 split。
+
+重启后线上同一个 48 token 请求：14.40 tok/s（含那 682 ms），暖机 **27.50 tok/s**，改动前是 25.92。
+
+## §192 (2026-12-09) 36 tok/s：墙是路由的 top-k，不是专家
+
+§191 收尾时把矛头指向路由专家块——「35.5 ms 里占 15.5 ms，88.9 GiB 窗口只有 65 GB/s」。那个归因只来自一个测量（`CWICK_Q4_GPU_NOMOE=1`），而 NOMOE 跳过的是**整个 `enc_moe`**，连路由和 top-k 一起。把块内拆开看，专家从来不是问题。
+
+**拆分。** `enc_moe` 现在可以逐块单独跳过（`CWICK_Q4_MOE_SKIP=gu|dn|sh|cb|rt`，仅用于计时，置位时这一步的结果是错的）。同一轮运行、40 层、贪心：
+
+| 部件 | 去掉它省下的时间 |
+|---|---|
+| `gu` — 路由 gate + up（8 槽 × 2 × 512×2048） | **2.1 ms** |
+| `dn` — 路由 down（8 × 2048×512） | **0.8 ms** |
+| `sh` — 共享专家（3 × 512×2048 bf16） | **1.2 ms** |
+| `cb` — 合并 | 0.04 ms |
+| `rg` — 路由 GEMV（256×2048 bf16） | ~0 ms |
+| `rk` — **路由 top-k**（256 路 softmax + top-8） | **10.4 ms** |
+
+也就是说路由专家搬约 1 GB 用了 2.9 ms，**约 340 GB/s**，不是 65。§191 的 65 GB/s 是把整个 `enc_moe` 的时间除以专家字节数，而其中 10.4 ms 是路由的。该结论撤回。
+
+**两个探针说明这一步根本不为字节付费。** `CWICK_Q4_MOE_SLOTS=1` 让专家 GEMV 只算 1 个专家而不是 8 个（已验证输出变成乱码，说明网格真的只有 1/8），步时**完全不变**（36.03 对 35.88 ms）。`CWICK_Q4_MOE_REPEAT=n` 把同一次 dispatch 重复 n 次：n=2 多 3.6 ms，n=4 多 8.6 ms，即**每次 dispatch 约 25 µs**，与它后面有多少数据无关。一步约 1300 次 dispatch，32 ms 的 GPU 时间就是这么来的——这也解释了 §190/§191 里所有数据侧实验（16 字节载入、split、单窗口、异步提交）为什么都量不出东西。
+
+**原来的 top-k 在干什么。** `q4_router_topk` 是单 threadgroup，选择由**一个线程**完成：先做 256 次除法（除以 softmax 总和），再做 k 轮贪心全扫描，每轮都把 256 个概率从 threadgroup 内存里读出。256 个专家、8 个槽，实测约 250 µs 每层。
+
+**改写。** 改成一遍升序扫描，在寄存器里维持一个 8 深降序数组：256 次读取代替 2,048 次，去掉除法，`taken` 掩码、求和归约和两个 barrier 一并消失（权重是所选槽之间的比值，softmax 总和会约掉）。并列时的判定不变：升序扫描用严格 `>`，先遇到的低 id 胜出，与原重扫一致。
+
+**验证。** `CWICK_Q4_GPU_ROUTERCHECK` 现在还会用 GPU 刚产生的 logits 在主机上算一遍 top-k 做对照：ids 必须完全相等，权重差 ≤1e-6。一轮 12 token 的运行共 440 次检查，**0 次不一致**；旧内核保留为 `q4_router_topk_legacy`（`CWICK_Q4_RK_LEGACY`），同样 280 次检查全过——有了它，A/B 才有意义。
+
+**同场 A/B：同一份二进制、同一 prompt、贪心、32 token、25 步中位数：**
+
+| top-k | 步时 | |
+|---|---|---|
+| 旧版（k 轮重扫） | 35.80 / 36.20 ms | 27.6–27.9 tok/s |
+| 单遍 | **27.50 / 27.80 ms** | **36.0–36.4 tok/s** |
+
+**与上下文无关。** 同一协议下 prompt 取 193 / 379 / 751 / 1495 token，步时 27.70 / 27.80 / 28.00 / 27.70 ms。7.7 倍跨度内是平的，说明这个规模下注意力路径不随前缀长度增长。
+
+**线上**（同参数，`Qwen4-35B-A3B-FP8`）：
+
+| 请求 | 改动前 | 现在 |
+|---|---|---|
+| 文本、64 token、暖机 | 27.50 tok/s | **35.77 tok/s** |
+| 图片 + 168 token 回答 | — | **32.26 tok/s**（31 ms/步） |
+| 图片、51 token 回答 | 25.92 | 24.2–25.3 tok/s |
+| 视频（2980 token 前缀）、22 token 回答 | 15.92 | 17.24 tok/s |
+
+短回答偏低，是因为预填图片或视频后有一次约 0.5 s 的固定开销（51 token × 31 ms = 1.6 s，实测 2.1 s）；换成 168 token 的回答，同一步就是 32.3 tok/s。prefill 本身没变（1–3k token 时 52–57 tok/s）。
+
+**下一个 10 ms 在哪。** 不是专家、不是编码、不是 split。一步 ≈ 25 µs × 约 1300 次 dispatch，所以工作单位是 dispatch 数量：把 gate 与 up 的专家合成一个网格（它们共享 x，只差偏移表），以及注意力/混合器那几组内核——去掉专家之后，它们是剩下最大的一块。
+
+## §194（2026-12-10）GPU 单步丢括号的根因：小 norm buffer 在命令缓冲之间失效
+
+§193 把损坏收窄到解码第 1 步第 1 层的 `hc_rms`。本节记录它如何被定位为 Metal buffer 生命周期问题，并在不放弃快速路径的前提下修复。
+
+### 被排除的假设
+
+同一 prompt、同一采样器下测过并被否决的开关：
+
+| 开关 | 结果 |
+|---|---|
+| `CWICK_Q4_GPU_SPLIT=0/1`（每层命令缓冲边界） | 仍然损坏 |
+| `CWICK_Q4_GPU_BARRIER=1`（显式屏障） | 仍然损坏 |
+| `CWICK_Q4_GPU_HCFLUSH=1`（每次 `hc_rms` 前 flush） | 仍然损坏 |
+| `CWICK_MTL_RES_MIN_MIB=0`（全缓冲驻留） | 结构标签恢复，括号仍丢 |
+| `CWICK_Q4_GPU_WEIGHTREFRESH` / `CWICK_Q4_GPU_NORMREFRESH` | 只有配合 flush 才正确，约 20 tok/s |
+
+对全部 40 层 attn+ffn norm 权重做的合成输入自检（`CWICK_Q4_GPU_RMSTEST`）与 CPU 公式吻合到 3.5e-7，说明 shader 算术与权重值都没错。RMS 派发前的 `rpre` dump 与 PLE 输出逐字节一致，说明输入在编码时是正确的。
+
+### 真正的原因
+
+主机侧 `q4_hc_mix` 按 4 组、每组 2048 计算 `xn = rms(R) * (1 + w)`。GPU 内核输出每组 RMS ≈ 1，却少了权重项——`q4_hc_rms` 读到的是 `w = 0`。逐层 `hc_attn_norm` / `hc_ffn_norm` 是小的拷贝绑定（`q35m_bind_copy`），在主机副本和首次绑定时都正确，但一步的命令缓冲边界之后其 MTLBuffer 内容会失效/归零。在内核前立刻从主机重写它们能修复正确性，但强制 flush，解码速率腰斩。
+
+### 修复（无 env 开关，默认开启）
+
+`q4_gpu_open()` 现在把**全部 40 层的 attn+ffn norm 与最终 norm**复制进一个共享 MTLBuffer `G.buf_normall`（约 1.25 MiB，高于驻留下限）。`enc_hc_mix()` 与最终 norm 调用 `q4m_hc_rms` 时改用 `G.buf_normall` 加计算出的 `norm_off`，而不再是逐层的小绑定。一个缓冲、一次分配、整步驻留——没有逐层 flush，也没有主机重写。诊断开关（`HCFLUSH`、`NORMREFRESH`、`HCCPU`、`HCREOPEN`、`RMSTEST`、`rpre` dump）保留在源码中，默认关闭，供今后 A/B 使用。
+
+### 验证
+
+同一二进制，`input/sample_pelican_biking.txt`，GPU 单步路径：
+
+| 检查 | 结果 |
+|---|---|
+| 8000 token 生成 | 7453 tokens，`finish_reason=stop`，`</html>` 存在，括号 104/104，花括号 136/136，**解码 32.58 tok/s** |
+| `/v1/chat/completions`、`/v1/responses`、`/v1/messages` | 输出同为 2272 字符、括号平衡、含 `charset=UTF-8`，无中途截断 |
+| `/v1/systemone` 用对象形式 criteria | `choice:"a"`，p=0.9999（早先的 `"1"` 来自数组形式 criteria 生成的 `0/1/2/3` key，不是映射 bug） |
+| 稳定态解码（`max_tokens=64`） | **35.84 tok/s** |
+| prefill 长度扫描 | 40 tok 42.5 → 166 tok 89.7 → **310 tok 106.7 tok/s**；摊薄约 0.65 s 固定开销后达到 ≥100 目标 |
+
+4000 token 时的 `finish_reason=length` 只是上限：模型需要 7453 token 才写到 `</html>`，并非中途中断。
+
+因此 §190 最初「`pelican-bike.html` 停在 CSS 中间」的问题已解决：根因是 GPU 单步生成了错误的 token id，不是工具调用解析、采样或提前停止。
+
+## §195（2026-12-10）服务日志 + metrics 审计：116 万 prompt token、长上下文 12 tok/s、model_wired=0
+
+审计对象：`logs/cwick-serve.log`（9,045 行，19:02:33–19:20:43，活实例 pid 85721，完整参数
+`--trace --rt --img --videos --music --prefix-cache-dir ./pfxcache --prefix-cache-gib 80`）
+与 `GET /v1/metrics`，间隔 60 秒采两次样。
+
+### 失败通道里没有真实异常
+
+搜 `\[error|\[warn|\[fail|SIGBUS|abort|refused|exception` 只命中 *渲染后的 prompt* 行
+（trace 会把含这些词的系统提示词回显），不是服务记录。`vllm:request_failure_total 0`、
+`requests_refused_total 0`、`requests_aborted_total 0`、`empty_answers_total 0`、
+`num_preemptions_total 0`。20 个请求、19 个完成 200（18 `stop`、1 `length`），无 4xx/5xx。
+
+### 三件「看着像异常但不是」的事
+
+1. **req3「500 秒」**——一次 62,316 token 的冷 prefill（125.3 tok/s，落在实测 120–130 区间）
+   加 42 个工具 token（14.3 tok/s）= 500.5 s 墙钟。首轮缓存未命中，不是挂起或卡顿。
+2. **prompt tokens 1,160,920 但复用 1,160,875（99.996%）**——在一个增长到 67K→72K 的会话里
+   18/20 次前缀命中，首轮之后真正 prefill 的只有 45 token。这是 `q4_prefix_pack` 的预期路径
+   （§184），不是计数器虚高。
+3. **`host_swap_used` ~1.01 GiB、compressions 459,380,058**——两个值在 60 秒窗口内都*持平*，
+   `host_wired` 只涨了 15.8 MB。没有内存压力。
+
+### 两个真实发现
+
+**A. 长上下文 decode 约 12 tok/s（已知，§191）。** req16（64K 上下文，content）13.64 tok/s /
+73 ms/step；req21（72K 上下文，tools）12.3 → 12.0 tok/s / 82 ms/step；更早的请求 13–14。
+§194 修复后短 prompt decode 是 35.8 tok/s，所以约 3 倍差距来自 64K+ 下与上下文相关的
+attention/状态计算，正是 §191 标记需要结构性改动的部分。这是性能上限，不是 norm-buffer 修复
+引入的新回归——§189 之前 Qwen4 就测到同一 12–17 tok/s 区间。日志里的 `ETA 5300s` 是装饰性的：
+WorkBuddy 传了很大的 `max_tokens`（65536），生成在工具调用边界就停了，远到不了那一步，
+不是 88 分钟的挂起。
+
+**B. `cwick:model_wired 0` 是指标接线缺陷，不是内存未锁定。** 这个 gauge 只由
+`cwick_metrics_set_model_residency()` 写入，而该函数只被 ik 与 h3v 后端调用
+（`src/ik.c`、`src/h3v.c`），Qwen4 从未调用。日志本身显示 Qwen4 权重是常驻的
+（`residency=resident`，56.0 GiB + 10.1 GiB state），Metal residency set 也在生效
+（588 次分配、74.5 GiB）。**本轮已修复**：`src/q4_model.c` 增加 `metrics.h`，在 `Qwen4 ready`
+日志后调用 `cwick_metrics_set_model_residency()`，传入 `checkpoint_bytes`、`m->resident`，
+wired 标志取 `cwick_memory_noswap()`。已编译通过。按 §187 惯例，正在服务 req21 的实例
+**未重启**，gauge 在下次重启后翻为 1。
+
+### 杂项
+`--trace` 每个请求都重发整份系统提示词与工具 schema（本日志每请求约 466 行）；24 个工具定义
+已由一行 `tools declared` 概括（§186），渲染后的 prompt 是剩余的日质量来源。前缀缓存当前
+79 GiB / 80 GiB、磁盘 44 份快照，无淘汰错误。
+
+## §196（2026-12-10）在新生产实例上复验 §194/§195
+
+用户重发四接口 + 性能任务。由于上一轮 turn 中断回收了原服务进程，本轮用同一份已修二进制
+（`buf_normall` 默认路径、`cwickpf.sh` 生产环境）重启干净实例后重新实测，而不是只信历史的
+"已完成"标记。无需改代码——§194 的修复与 §195 的指标接线都仍在源码和二进制里。
+
+### 四接口（input/sample_pelican_biking.txt）
+
+| 接口 | http | 输出 |
+|---|---|---|
+| `/v1/chat/completions` | 200 | 2124 字符，括号 37/37、花括号 5/4，`charset=UTF-8`，含 `<html>`，800 token 上限 |
+| `/v1/responses` | 200 | 与 chat 逐字节一致 |
+| `/v1/messages` | 200 | 与 chat 逐字节一致 |
+| `/v1/systemone` | 200 | 对象形式 criteria → `choice:"a"`，p=0.929（a/b/c/d key 保留） |
+
+800-token 请求的 `close=False` 是 token 上限，不是写一半中断：8000-token 运行在输出的
+53.5% 处就已带 `</html>` 写完第一份 HTML。随后模型自作主张写第二份"修正版"，在 8000 上限处
+截断（`finish_reason=length`），与 §194 的良性行为一致。
+
+### 性能（同实例，warm）
+
+- decode：800 token 34.34–34.97 tok/s；8000 token 33.93 tok/s；64-token 请求 31–35.8 tok/s。达标 30。
+- prefill：应用侧长度扫描 73 tok 51.2 → 175 tok 85.8 → 430 tok 94.3 → 838 tok **105.4 tok/s**；
+  服务端 `prefill done:` 日志长端 113–117 tok/s。摊薄约 0.65 s 固定开销后达标 100；极短 prompt
+  仍受固定开销主导（已知，非回归）。
+- 新进程 `cwick:model_wired 1` 正确上报，确认 §195 的指标修复已生效。
+
+先前活实例 req126（WorkBuddy，72K 上下文）以 tools decode 13.34 tok/s 结束——属 §191 长上下文
+上限，本轮明确不在范围。

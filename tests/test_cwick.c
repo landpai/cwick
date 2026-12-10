@@ -93,7 +93,7 @@ static void test_bf16(void) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 2. MXFP4 GEMV (NEON vs scalar reference)                            */
+/* 3. MXFP4 GEMV (NEON vs scalar reference)                            */
 /* ------------------------------------------------------------------ */
 static void test_mxfp4(void) {
     const int rows = 4, cols = 32;
@@ -6968,6 +6968,61 @@ static void test_h3_progress(void) {
         CHECK(pr.step <= pr.steps, "h3 progress: step never exceeds total");
 }
 
+static void test_q4_prompt(void) {
+    cwick_error e;
+    cwick_error_clear(&e);
+    const char *mj =
+        "[{\"role\":\"system\",\"content\":\"Be brief.\"},"
+        "{\"role\":\"user\",\"content\":\"Use lookup.\"},"
+        "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":["
+        "{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\","
+        "\"arguments\":\"{\\\"q\\\":\\\"x\\\"}\"}}]},"
+        "{\"role\":\"tool\",\"content\":\"done\"}]";
+    const char *tj =
+        "[{\"type\":\"function\",\"function\":{\"name\":\"lookup\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]";
+    json_value *m = cwick_json_parse(mj, strlen(mj), &e);
+    json_value *t = cwick_json_parse(tj, strlen(tj), &e);
+    CHECK(m && t, "q4 prompt: histories parse");
+    if (!m || !t) { cwick_json_free(m); cwick_json_free(t); return; }
+
+    wemm_prompt_opts o;
+    wemm_prompt_opts_default(&o);
+    o.q4 = true; o.thinking = false; o.effort = "关";
+    char *s = wemm_prompt_encode(m, t, &o, NULL, &e);
+    CHECK(s != NULL, "q4 prompt: renders");
+    if (s) {
+        CHECK(strstr(s, "You may call one or more functions") != NULL,
+              "q4 prompt: uses the checkpoint's own tools preamble");
+        CHECK(strstr(s, "use exactly this format") != NULL,
+              "q4 prompt: uses the compact call example");
+        CHECK(strstr(s, "<IMPORTANT>") == NULL,
+              "q4 prompt: does not inherit the other template's IMPORTANT block");
+        CHECK(strstr(s, "Be brief.") < strstr(s, "<tools>"),
+              "q4 prompt: system text precedes the tools block");
+        CHECK(strstr(s, "<|im_start|>tool\n") != NULL &&
+              strstr(s, "<tool_response>") == NULL,
+              "q4 prompt: tool results are their own turn");
+        CHECK(strstr(s, "Reasoning effort is set to off.") != NULL,
+              "q4 prompt: maps the thinking level onto the checkpoint's effort");
+        const char tail[] = "<|im_start|>assistant\n<think></think>";
+        size_t n = strlen(s);
+        CHECK(n >= sizeof(tail) - 1 &&
+              strcmp(s + n - (sizeof(tail) - 1), tail) == 0,
+              "q4 prompt: think block is tight, with no padding newline");
+        free(s);
+    }
+
+    wemm_prompt_opts_default(&o);
+    o.thinking = false;
+    char *w = wemm_prompt_encode(m, t, &o, NULL, &e);
+    CHECK(w && strstr(w, "<IMPORTANT>") && strstr(w, "<tool_response>"),
+          "q4 prompt: WeMM keeps its own template");
+    free(w);
+    cwick_json_free(m);
+    cwick_json_free(t);
+}
+
 int main(void) {
     printf("cwick verification suite\n");
     if (getenv("CWICK_TEST_FOCUS")) {
@@ -7027,6 +7082,7 @@ int main(void) {
     test_phase_account();
     test_thinking_effort();
     test_wemm_media();
+    test_q4_prompt();
     test_models();
     test_q35_prefix();
     test_logcap();
