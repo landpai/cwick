@@ -45,26 +45,51 @@
       -o ./models/Qwen/Qwen4-35B-A3B-FP8 \
       --include '*.safetensors' '*.json' -j 2
 
-其他常用模型，按需替换仓库名和输出目录：
-- 文本：deepseek-ai/DeepSeek-V4.1-Flash-1017、zai-org/GLM-5.3-Flash
-- 文本+图像：thinkingmachines/Inkling-2-Mini、Qwen/Qwen3.5-9B
-- 文本+图像+音频+视频：tencent/WeMM-Video-35BA3B
-- 图像：MiniMax-H3-Image；视频：MiniMax-H3；音乐：MiniMax-Music3、m-a-p/YuE2-3B；语音：Sophon-Realtime-32B-Tag
+【关键】-o 目录必须和 start.sh 里的 --root 一致，否则起服务时找不到权重。一律下到 ./models/<org>/<repo>：download_model.sh 不带 -o 时默认下到 ./<repo>（少了 models/ 前缀），所以每个模型都要显式带 -o。下载好的目录本身就是模型根目录（config.json + 分片），不要再转换。
 
-下载好的目录本身就是模型根目录（config.json + 分片），不要再转换。
+常用仓库 → -o 下载目录（括号里是 start.sh 的别名）：
+- deepseek-ai/DeepSeek-V4.1-Flash-1017 → ./models/deepseek-ai/DeepSeek-V4.1-Flash-1017（deepseek）
+- zai-org/GLM-5.3-Flash → ./models/zai-org/GLM-5.3-Flash（glm）
+- MiniMaxAI/MiniMax-M3.1-Flash → ./models/MiniMaxAI/MiniMax-M3.1-Flash（minimax）
+- xtools-at/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic → ./models/xtools-at/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic（qwen3.5-9b）
+- thinkingmachines/Inkling-2-Mini → ./models/thinkingmachines/Inkling-2-Mini（ik，文本+图像）
+- Qwen/Qwen4-35B-A3B-FP8 → ./models/Qwen/Qwen4-35B-A3B-FP8（qwen4，文本+图像+视频）
+- tencent/WeMM-Video-35BA3B → ./models/tencent/WeMM-Video-35BA3B（wemm，文本+图像+音频+视频）
+- MiniMaxAI/MiniMax-H3-Image → ./models/MiniMaxAI/MiniMax-H3-Image（图像，热切换）
+- MiniMaxAI/MiniMax-H3 → ./models/MiniMaxAI/MiniMax-H3（视频，热切换）
+- MiniMaxAI/MiniMax-Music3 → ./models/MiniMaxAI/MiniMax-Music3（音乐，热切换）
+- m-a-p/YuE2-3B → ./models/m-a-p/YuE2-3B（音乐，yue2）
+- adventists-ai/Sophon-Realtime-32B-Tag → ./models/adventists-ai/Sophon-Realtime-32B-Tag（语音，热切换）
+
+图像/视频/音乐/语音模型不必常驻：start.sh 已经注册好它们的目录，第一次调用对应接口时会自动热切换加载，不必单独起服务。
 
 ============================================================
 第 3 步：起服务
 ============================================================
-推荐用 start.sh：它一次打开前缀缓存、Web 控制台、模型目录、密码和全部管线注册。
+用源码目录里的 start.sh，它 cd 到自身目录一次打开：前缀缓存（./pfxcache，80 GiB）、Metal 后端、--web 控制台、--lan 局域网分享、--jev（/v1/systemone）、图像/视频/音乐/语音全部管线目录、密码、warmup 32、--models-dir ./models/，并把日志 tee 到 ./logs/cwick-serve.log。别名与 README 一致，选一个（不传参数默认是 deepseek）：
 
-  sh ./start.sh qwen4          # Qwen4-35B-A3B-FP8
   sh ./start.sh glm            # GLM-5.3-Flash
-  sh ./start.sh deepseek       # DeepSeek-V4.1-Flash
-  sh ./start.sh qwen3.5-9b     # Qwen3.5-9B（对外名 DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic）
-  sh ./start.sh wemm           # WeMM-Video-35BA3B
+  sh ./start.sh deepseek       # DeepSeek-V4.1-Flash-1017
+  sh ./start.sh minimax        # MiniMax-M3.1-Flash
+  sh ./start.sh qwen3.5-9b     # Qwen3.5-9B（对外 id DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic）
+  sh ./start.sh ik             # Inkling-2-Mini（文本+图像）
+  sh ./start.sh wemm           # WeMM-Video-35BA3B（文本+图像+音频+视频）
+  sh ./start.sh qwen4          # Qwen4-35B-A3B-FP8（文本+图像+视频）
+  sh ./start.sh yue2           # 音乐后端（注册 YuE2-3B）
 
-start.sh 服务 0.0.0.0:8001，密码 cwick-local，注册了图像 / 视频 / 音乐 / 语音管线。二进制默认端口是 8000，别混用。
+start.sh 服务 0.0.0.0:8001，默认密码 cwick-local（可用 CWICK_PASSWORD 覆盖），日志在 ./logs/cwick-serve.log。二进制自己裸跑的默认端口是 8000，别混用。
+不用 start.sh 时，也可手动起服务（以 Qwen4 为例，其余模型把 --root 换成上面表格里的 -o 目录）：
+
+  ./cwick serve --root ./models/Qwen/Qwen4-35B-A3B-FP8 \
+    --host 0.0.0.0 --port 8001 --backend metal --context 500000 \
+    --web --jev --prefix-cache-dir ./pfxcache --password cwick-local \
+    --img ./models/MiniMaxAI/MiniMax-H3-Image \
+    --videos ./models/MiniMaxAI/MiniMax-H3 \
+    --music ./models/m-a-p/YuE2-3B \
+    --rt ./models/adventists-ai/Sophon-Realtime-32B-Tag \
+    --models-dir ./models/ --store ./dbs/ --warmup 32
+
+起服务后先确认加载成功再看下面的调用示例。Ctrl+C 可随时干净退出。
 
 先登录拿 token（本提示词后续都用它；有代理时每条 curl 都加 --noproxy '*'）：
 
