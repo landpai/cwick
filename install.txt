@@ -1,0 +1,163 @@
+你正在帮助用户在本机安装并使用 cwick。请严格按下面的流程操作；每一步都以命令的真实输出为准，不要臆测结果。
+
+【cwick 是什么】
+纯 C 编写的端侧推理引擎，运行完整、不剪枝、不降精度的大模型（文本 / 图像 / 视频 / 音乐 / 语音）。内置兼容 OpenAI 的 /v1/chat/completions、/v1/responses，兼容 Anthropic 的 /v1/messages，以及图像 /v1/images/generations、/v1/images/edits、视频 /v1/videos、音乐 /v1/generate、语音 /v1/realtime、结构化决策 /v1/systemone。模型权重按发布原样运行，没有转换步骤。
+
+【运行环境前提】
+- 必须 Apple Silicon 的 macOS（arm64），内存越大越好；clang（未装则 xcode-select --install）和 git。
+- 模型权重不包含在安装里，需要单独下载，单个模型从约 18 GiB 到 475 GiB 不等——下载前先确认磁盘空闲空间。
+- 同一时刻只常驻一个模型；切模型走 /v1/models/switch，不用重启服务。
+
+============================================================
+第 1 步：一键安装（下载源码 → 编译 → 安装）
+============================================================
+一条命令完成：
+
+  curl -fsSL https://raw.githubusercontent.com/landpai/cwick/main/install.sh | sh
+
+它做的事：检查环境（macOS / arm64 / clang / git）→ 从 GitHub 克隆源码到当前目录下的 cwick/（源码会保留，不是临时目录）→ make 编译 → 把 cwick 二进制装到 ~/.local/bin（无需 sudo）→ 用 cwick help 自检。
+
+- 国内网络慢时，可用镜像前缀：把上面的 URL 换成
+  https://gh-proxy.com/https://raw.githubusercontent.com/landpai/cwick/main/install.sh
+- 源码默认下到执行这条命令时所在的目录下的 ./cwick，并且会保留；后面下模型、起服务要用里面的 download_model.sh / start.sh。想换个位置就设 CWICK_SRC_DIR：
+  CWICK_SRC_DIR=~/cwick sh -c 'curl -fsSL https://raw.githubusercontent.com/landpai/cwick/main/install.sh | sh'
+  注意：curl|sh 时「当前目录」就是你在终端里执行这条命令时所在的目录。
+- 其他可选项：PREFIX 改安装目录（默认 ~/.local/bin）、CWICK_REF 指定分支（默认 main）、CWICK_REPO_URL 指定仓库地址。
+- 安装后若提示 ~/.local/bin 不在 PATH，在 ~/.zshrc 加一行并重新打开终端：
+      export PATH="$HOME/.local/bin:$PATH"
+
+自检（应打印用法与子命令，不报错）：
+
+  cwick help
+
+若本机有代理环境变量（HTTP_PROXY 等），所有 curl 请求加 --noproxy '*'，否则本机地址也会走代理而失败。
+
+============================================================
+第 2 步：下载一个模型
+============================================================
+在刚才克隆出的 ./cwick 源码目录里操作（若设过 CWICK_SRC_DIR 则以那个目录为准）。先看仓库里有什么、多大，不下载：
+
+  ./download_model.sh Qwen/Qwen4-35B-A3B-FP8 --list
+
+下载权重与配置（脚本断点续传，支持 100 GiB 以上单文件）：
+
+  ./download_model.sh Qwen/Qwen4-35B-A3B-FP8 \
+      -o ./models/Qwen/Qwen4-35B-A3B-FP8 \
+      --include '*.safetensors' '*.json' -j 2
+
+其他常用模型，按需替换仓库名和输出目录：
+- 文本：deepseek-ai/DeepSeek-V4.1-Flash-1017、zai-org/GLM-5.3-Flash
+- 文本+图像：thinkingmachines/Inkling-2-Mini、Qwen/Qwen3.5-9B
+- 文本+图像+音频+视频：tencent/WeMM-Video-35BA3B
+- 图像：MiniMax-H3-Image；视频：MiniMax-H3；音乐：MiniMax-Music3、m-a-p/YuE2-3B；语音：Sophon-Realtime-32B-Tag
+
+下载好的目录本身就是模型根目录（config.json + 分片），不要再转换。
+
+============================================================
+第 3 步：起服务
+============================================================
+推荐用 start.sh：它一次打开前缀缓存、Web 控制台、模型目录、密码和全部管线注册。
+
+  sh ./start.sh qwen4          # Qwen4-35B-A3B-FP8
+  sh ./start.sh glm            # GLM-5.3-Flash
+  sh ./start.sh deepseek       # DeepSeek-V4.1-Flash
+  sh ./start.sh qwen3.5-9b     # Qwen3.5-9B（对外名 DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic）
+  sh ./start.sh wemm           # WeMM-Video-35BA3B
+
+start.sh 服务 0.0.0.0:8001，密码 cwick-local，注册了图像 / 视频 / 音乐 / 语音管线。二进制默认端口是 8000，别混用。
+
+先登录拿 token（本提示词后续都用它；有代理时每条 curl 都加 --noproxy '*'）：
+
+  TOKEN=$(curl -s --noproxy '*' localhost:8001/v1/auth/login \
+    -H 'Content-Type: application/json' -d '{"password":"cwick-local"}' \
+    | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+
+确认模型已加载：
+
+  curl -s --noproxy '*' localhost:8001/v1/models -H "Authorization: Bearer $TOKEN"
+
+模型目录锁在整个生命周期持有：服务在跑时不要再起第二个进程抢同一模型目录。
+
+============================================================
+第 4 步：调用接口
+============================================================
+【文本 / 多模态聊天】三种方言打同一个引擎，model 填 /v1/models 报的 id：
+
+  # OpenAI Chat Completions
+  curl -N --noproxy '*' localhost:8001/v1/chat/completions \
+    -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+    -d '{"model":"glm-5.3-flash","stream":true,"max_tokens":128,
+         "messages":[{"role":"user","content":"用一段话解释 MoE 路由。"}]}'
+
+  # OpenAI Responses（input items 进，response.* 事件出）
+  curl -s --noproxy '*' localhost:8001/v1/responses \
+    -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+    -d '{"model":"glm-5.3-flash","input":"用一段话解释 MoE 路由。","max_output_tokens":128}'
+
+  # Anthropic Messages（Claude Code 用这套；x-api-key 也能鉴权）
+  curl -s --noproxy '*' localhost:8001/v1/messages \
+    -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+    -d '{"model":"glm-5.3-flash","max_tokens":128,
+         "messages":[{"role":"user","content":"用一段话解释 MoE 路由。"}]}'
+
+  流式与非流式是同一个请求：加 stream:true 就是 SSE。加 reasoning_effort 调思考深度（"none" 关闭），加 tools 数组返回 tool_calls。
+  图片/视频输入：用 content parts（type:image_url / video_url），值用 base64 或 data URL；远程 HTTP URL 会被拒绝。Inkling 与 Qwen4 支持文本+图像，Qwen4 与 WeMM 还支持视频；Qwen4 没有音频塔。
+
+【结构化决策 /v1/systemone】只 prefill 不生成 token，必须关流式和思考：
+
+  curl -s --noproxy '*' localhost:8001/v1/systemone \
+    -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+    -d '{"model":"glm-5.3-flash","state":"Review the request.",
+         "questions":{"choice":{"type":"choice","instructions":"Is this urgent?",
+         "criteria":["yes","no"]}}}'
+
+【图像生成】POST /v1/images/generations，返回 b64_json；先切到图像模型：
+
+  curl -s --noproxy '*' -X POST localhost:8001/v1/models/switch \
+    -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+    -d '{"model":"MiniMax-H3-Image"}'
+  curl -s --noproxy '*' localhost:8001/v1/images/generations \
+    -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+    -d '{"prompt":"a pelican riding a bicycle","n":1}' > image.json
+
+  /v1/images/edits 是 multipart/form-data，image 字段可重复。图像只在约 4 MP 以上出干净图，服务端会渲染到 2048² 再缩回。
+
+【视频生成】POST /v1/videos 返回 202 + 任务 id，轮询到 completed 再取 mp4：
+
+  curl -s --noproxy '*' -X POST localhost:8001/v1/videos \
+    -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+    -d '{"prompt":"镜头缓慢扫过安静街道","size":"256x256","seconds":4,"steps":4}'
+  # 记下返回的 id，轮询 GET /v1/videos/$JOB 看 status / progress / phase
+  # 完成后：curl -s --noproxy '*' localhost:8001/v1/videos/$JOB/content -o clip.mp4
+
+  size 每轴 256–2560、32 的倍数；steps 1–30，2–4 步是快速验证，30 步在 2K 上要数小时。只用 Ref2VA，传首尾帧分区 variant 会 400。
+
+【音乐生成】POST /v1/generate，返回 taskId，轮询后取 WAV：
+
+  curl -s --noproxy '*' localhost:8001/v1/generate \
+    -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+    -d '{"model":"MiniMax-Music3","customMode":true,"instrumental":false,
+         "style":"warm acoustic pop, 96 BPM","title":"Morning Light",
+         "lyrics":"[Verse]\nMorning light","duration":20,"steps":30}'
+  # 轮询 GET /v1/generate/$TASK_ID 到 status == completed
+  # 下载 GET /v1/generate/$TASK_ID/content（32 kHz 16-bit 立体声 WAV）
+  # YuE2-3B 用 "model":"YuE2-3B"；纯音乐 instrumental:true 且不得带唱词。
+
+【语音 /v1/realtime】WebSocket：先切到 Sophon-Realtime-32B-Tag，连
+  ws://127.0.0.1:8001/v1/realtime?model=Sophon-Realtime-32B-Tag
+16 kHz base64 PCM16 用 input_audio_buffer.append 送入，response.audio.delta 回 24 kHz PCM。
+
+【Web 控制台】浏览器打开 http://127.0.0.1:8001/ ，内置页面可选择四种接口方言、切换模型、管理应用与设置。
+
+============================================================
+排障要点（按这个顺序查）
+============================================================
+1. 命令报错先看 exit code 和 stdout 原文；服务端每条诊断打到 stdout，一事件一行、带请求号，直接看启动 serve 的终端。
+2. 本机 curl 连不上：先确认加了 --noproxy '*'（环境有代理时本机地址也会走代理）。
+3. 401：先 POST /v1/auth/login 拿 token；Bearer 与具名 API key、x-api-key 均可鉴权。
+4. 503：目标管线未常驻或正忙，先用 /v1/models/switch 切过去；图像/视频/音乐/语音与文本模型共用一个槽位。
+5. 接口返回 400：检查 model 字段是否是 /v1/models 报的 id；Qwen3.5 用对外 id 而不是模型目录名；Qwen4 传音频会 400；视频 variant 传首尾帧会 400。
+6. 服务静默退出、无日志：多半是访问了包外/越界内存导致 SIGBUS，先看 ~/Library/Logs/DiagnosticReports/cwick-*.ips。
+7. 指标在 GET /metrics 和 /v1/metrics。看 host_swap_* 这类窗口增量，非零绝对值不代表违反 no-swap 设计。
+8. 同一时刻只跑一个 cwick 进程占用模型目录；不要为了并发起多个实例抢同一目录。
+9. 更细的参数、字段和事件清单看 docs/SERVER.md、docs/IMAGE.md、docs/REALTIME.md，完整实测看 docs/PERF.md。
