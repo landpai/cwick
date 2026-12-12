@@ -7136,3 +7136,147 @@ wired 标志取 `cwick_memory_noswap()`。已编译通过。按 §187 惯例，�
 
 先前活实例 req126（WorkBuddy，72K 上下文）以 tools decode 13.34 tok/s 结束——属 §191 长上下文
 上限，本轮明确不在范围。
+
+## §197 (2026-12-12) serve 日志 + 指标审计：+32 是 warmup，压缩数是开机级，一次回复确实为空
+
+审计了一个 15 分钟的 `serve` 快照：常驻 9B 稠密 checkpoint，服务一个带工具调用的编码 agent。
+3777 行日志（324 info / 1160 verb / 116 trace，**零 warn/error/fatal**），14 个请求全 HTTP 200，
+无 5xx/503，无拒绝或中止。完整方法与数字见 `docs/SERVE-DIAGNOSIS.zh-CN.md`。
+
+三件看着像 bug 的其实不是，一件看着良性的却是真的：
+
+- **finish reason**：指标里 `finished_reason="stop"` ×14，但访问日志是 9 `tool_calls` + 5 `stop`。
+  不是 bug——`cwick_metrics_request_finish` 用的是 vLLM 词汇表（stop/length/abort/loop）；工具调用是
+  一次正常停下的成功回合。加 `tool_calls` 标签反而破坏与 vLLM 的一致性。
+- **`host_compressions_total = 17681022`**：主机级、开机以来累计——启动行在任何 checkpoint 映射前
+  已经打印了同样的数。间隔 20 秒两次抓取，compressions、swapouts、swap_used 增量全为 **零**
+  （192 KiB / 1 GiB）。no-swap 成立。看斜率，不看绝对值。
+- **空工具参数**（`Received: {}`，21×）：`--trace` 显示 prompt 里带调用方 harness 自己的
+  `[harness] turn N` 标记。空的 `<parameter>` 块来自客户端 transcript，cwick 只是重放。
+  仍有 9 个请求以合法 `bash` 调用结束，服务端工具路径健康。
+- **空回复**（1×，`cwick:empty_answers_total`）：真实异常。请求 16 生成 2 个 token，都在未闭合的
+  `<think>` 里，然后 EOS → HTTP 200、`stop`、空 `content`。`cwick_tools_trailing_calls()` 正确地
+  没有触发（无可提升的调用）。指标 + 一次性日志就是预期的检测手段；把这个计数器画在失败率旁边。
+
+**修复：warmup 污染了 `generation_tokens_total`。** 该计数器是 1070，而
+`request_generation_tokens_sum` 是 1038——恰好差 32，即 `--warmup 32` 的长度。
+`serve_warmup()` 走 `cwick_engine_generate`，实时累加生成 token，但这些 token 从未对外服务。
+新增 `cwick_metrics_undo_internal_tokens()`（饱和 atomic 减法），在 warmup 后、端口开放前调用。
+prompt token 无需回滚——只有 `request_finish` 累加它，而 warmup 到不了那里；直方图同理。
+端到端验证：重启后客户端连入前抓取得 `generation_tokens_total = 0`
+（`decode_steps_total = 31`——warmup 计算仍留在工作量计数器里）；一个 1-token 请求后
+`generation_tokens_total = request_generation_tokens_sum = 1`。
+
+**观察项，未改：** 每个请求首步 decode 耗时 268–298 ms，后续步 45–49 ms（14/14），
+给 TTFT 增加约 0.22 s。它落在 `decode phase: thinking at token 1` 和 `forward 1` 之间，
+不在被计时的 `wemm_decode_forward` 里。稳态和正确性都没问题；优化需要另做一次
+`CWICK_METAL_TIME` A/B，不能靠猜。
+
+## §198 (2026-12-12) 工具调用失败是回灌时把参数丢了，不是前缀快照的问题
+
+一个面向常驻 9B 聊天模型的 agent 会话里，bash 工具三次失败，报
+`bash: missing or invalid argument(s) command; nothing was run. Received: {}`。
+怀疑对象是“被污染的前缀快照”。**不是**：整轮运行
+`cwick:prefix_tokens_reused_total` 为 **0**（5 次查找全是未命中），说明一次快照都没被应用过，
+每个 prompt 都是从零 prefill 的。没被恢复过的状态不可能被快照污染。
+
+**根因。** `src/q35_prompt.c` 里的 `render_tool_calls()`（以及 `src/wemm_prompt.c` 里那份同源拷贝）
+只有在 `function.arguments` 已经是 `JSON_OBJECT` 时才输出 `<parameter=...>`。而聊天协议规定
+`arguments` 是 **JSON 字符串**（`"{\"command\":\"ls -la\"}"`），只有部分客户端会预先解析。
+于是每一个**被回灌**的 assistant 回合都渲染成
+
+    <tool_call>
+    <function=bash>
+    </function>
+    </tool_call>
+
+模型于是在自己的历史里读到“一串没有参数的 bash 调用，但都返回了真实输出”，照着模仿，
+开始自己发空参数调用——正是客户端拒绝的那种。日志里能看清这个退化过程：第 1、2 回合发的调用
+是正常的（`ls -la`、读 README，都有真实输出），第 3 回合起变成空的，并三次拿到 `Received: {}`。
+`ik_prompt.c`、`mm_prompt.c`、`ds_prompt.c` 本来就会解析字符串形态（后者连 double-encoded 都解），
+只有这两份拷贝漏了这一步。
+
+**修复。** 新增共享助手 `cwick_json_args_object()`（`src/json.c`）：本身是对象就原样返回，
+是字符串就解析成对象（double-encoded 会多解一层），否则返回 NULL。两个渲染器改用它并释放副本。
+Qwen4 共用 `wemm_prompt.c`，因此同样受益。回归测试 `test_q35_tool_call_replay` 覆盖字符串形态、
+对象形态和 `arguments: null`；`make test` → RESULT: PASS。
+
+真机端到端验证：一个 `messages` 里带“字符串参数的历史 assistant tool_call”的请求，现在渲染出
+
+    <function=bash>
+    <parameter=command>
+    ls -la
+    </parameter>
+    <parameter=description>
+    List files
+    </parameter>
+
+且 prompt 里没有任何 `<function=bash></function>` 空块。
+
+**第二个发现：前缀缓存对这个调用方无能为力。** 快照写入是正确的（9 个文件 / 1.7 GiB；条目在与查找
+同一把锁下进入内存索引，查找的哈希口径与写入完全一致），也不是时序竞争：请求 N 的 twin 在
+15:06:36.290 已落盘，请求 N+1 在 15:06:36.337 才查找。它未命中的原因是调用方**每一轮都重写它第一条
+非 system 消息**：请求 1 那里是 `<context><environment>`，请求 2 起变成
+`[harness] turn N | context … (cached 0) out … | … min elapsed`，每轮数字都不同。于是 prompt 在开头就分叉，
+被缓存 prompt 的任何后缀都不再是下一轮的前缀。“按边界取 twin”的逻辑本身是对的，但补偿不了会变的开头。
+代价：请求 4 只是请求 3 加上 178 个 token，仍然付了 84.9 秒 prefill。
+
+**另有观察，未改。** prefill 占生成墙钟的 92%（4 个完成的请求合计 201.8 s / 218.6 s；86–89 tok/s）——
+杠杆在缓存上，而缓存要起作用得靠调用方把开头固定住。首步 decode 在被计时的 `forward` 内耗时 268–280 ms，
+后续步 45–49 ms（4/4），即约 0.22 s 的 TTFT；需另做 A/B。请求 6 花 88 秒 prefill 后只生成 1 个 thinking
+token 就停下——被 `cwick:empty_answers_total` 捕获，跨会话第二次出现。
+
+## §199 (2026-12-12) `/v1/messages` 报 `unsupported field cache_control`：这是请求级提示，不是协议字段
+
+**现象。** `POST /v1/v1/messages?beta=true -> 400 in 0.4ms refused: unsupported
+field `cache_control``，6 分钟里三次，每次 4849 字节 body，`auth=key:cwick_zqSyPqq`。
+
+**来源是客户端，不是服务端。** FreeHand 的 Anthropic provider 构造 body 时把
+`cache_control` 放在**顶层**（`providers.py`：`params = {..., "tools": …,
+"cache_control": {"type": "ephemeral"}}`），再交给
+`client.beta.messages.stream(**wire)` 发送。路径上的每一段都能对上：SDK 在已经是
+`/v1` 结尾的 base URL 后追加 `/v1/messages`（于是 `/v1/v1/messages`，被
+`path_only` 折叠），beta 命名空间加 `?beta=true`，而那个提示落在 body 顶层——
+Anthropic schema 里没有这个位置。block 级 `cache_control`（system 块、text 块、
+工具定义）一直被接受且从未拒绝，被拒的只是请求级这一种形态。
+
+**不是回归。** `git blame` 显示 fail-closed 白名单是 2026-11-10（c7b072e）建立的，
+2026-12-10（be19050）只**新增** `thinking`/`output_config`/`metadata`/`service_tier`，
+没有删任何字段；`git log -S'cache_control' -- src/server.c` 为空。变的是调用方：
+这把 key 今天 11:38:51 才创建，是这个 provider 第一次指向 cwick。
+
+**修法。** `cache_control` 进入白名单并被忽略。cwick 的前缀缓存是自动的、按内容寻址，
+断点本来就无法照做；拒绝一个我们已经在实现的提示，只会白丢一轮请求。此后任何产生新
+4xx 的请求都可以用 `CWICK_TRACE_REFUSED=1` 原样落盘
+（`./logs/refused-<pid>-<n>.json`，在回包之前写；默认关，因为 body 含整个会话）。
+
+**验证。** `tests/test_cwick.c` 增加一条（同一 body 里请求级 + block 级
+`cache_control` 必须成功）：`make test RESULT: PASS`。真机：同样的形态——顶层提示加
+system/text 两处 block 提示——现在 0.3 ms 返回 200。
+
+## §200 (2026-12-12) 并行工具调用到客户端时参数是空的：结束帧缺 `index`
+
+**现象。** 客户端报 `bash: missing or invalid argument(s) command; nothing was run.
+Received: {}`，而 cwick 自己的 trace 显示这次调用是完整的（`tool calls emitted: 1`，参数里有
+`"command"`），serve 日志里也**没有任何**空的 `[req N > bash]` 行。证据在客户端记录的
+transcript：某个 assistant 回合带三个调用，参数长度 `[171, 0, 186]`——中间那个是空的，而且只在
+模型**一次回复里发出多个调用**时出现。
+
+**根因。** chat 流先用开场帧宣告 call 0（`index:0`、id、name、`arguments:""`），随后用
+`index:0` 的增量帧流式发它的参数。当一次回复有多个调用时，其余调用由结束帧承载——
+`tool_calls_json(calls, n, empty_first=true)`——但这些条目**没有 `index` 字段**。按位置归并增量的
+客户端（`tc.get("index", len(calls))`，也就是 OpenAI 各家 SDK 的同一套兜底）于是把结束帧的
+第 0 个条目当成**新的**槽位：槽 0 保留流式收到的调用，槽 1 拿到 call 0 的 id 和 name 但参数为空，
+槽 2 拿到 call 1 的载荷。净效果：每一次并行调用都会凭空多出一个空参数调用。
+
+**修法。** `tool_calls_json()` 增加 `with_index`；流式路径传 true，缓冲 body 保持原 schema
+（非流式 `tool_calls` 没有 `index`）。`empty_first` 仍然让 call 0 的参数为空，避免客户端把已经在
+流里的字节拼接两次。
+
+**验证。** 用三调用的 prompt 跑 `curl -N`，现在先出 `{"index":0,…}`、再出
+`{"index":0,"function":{"arguments":…}}` 增量，最后结束帧带 `index:0`（空）与 `index:1`
+（完整载荷）；`make test RESULT: PASS`。
+
+**同时观察到、未改。** 有一轮在 50000 token 上限下跑到 2743 个 content token、18.2 tok/s
+（55 ms/步）仍无收敛迹象——跑满要 45 分钟。那是调用方的预算，不是服务端该夹的：`--max-tokens`
+只对没有写这个字段的请求生效，而这个请求写了。

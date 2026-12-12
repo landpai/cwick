@@ -190,9 +190,14 @@ static void render_tool_calls(qb *b, json_value *calls) {
         json_value *fn = cwick_json_get(tc, "function");
         if (!fn || fn->kind != JSON_OBJECT) continue;
         const char *name = cwick_json_str(cwick_json_get(fn, "name"));
-        json_value *args = cwick_json_get(fn, "arguments");
+        json_value *args_raw = cwick_json_get(fn, "arguments");
+        /* The protocol sends `arguments` as a JSON string; only some clients
+         * pre-parse it. Dropping the string form replayed every earlier call
+         * with no parameters, and the model then imitated its own history and
+         * emitted argument-free calls until the tool refused them. */
+        json_value *args = cwick_json_args_object(args_raw);
         qb_putf(b, "\n%s<tool_call>\n<function=%s>\n", i ? "\n" : "", name ? name : "");
-        if (args && args->kind == JSON_OBJECT) {
+        if (args) {
             for (size_t a = 0; a < args->count; a++) {
                 json_value *v = args->members[a].value;
                 qb_putf(b, "<parameter=%s>\n", args->members[a].key);
@@ -211,6 +216,7 @@ static void render_tool_calls(qb *b, json_value *calls) {
             }
         }
         qb_puts(b, "</function>\n</tool_call>");
+        if (args && args != args_raw) cwick_json_free(args);
     }
 }
 

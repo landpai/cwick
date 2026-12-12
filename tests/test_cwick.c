@@ -53,6 +53,7 @@
 #include "../src/ik_engine.h"
 #include "../src/wemm_media.h"
 #include "../src/wemm_prompt.h"
+#include "../src/q35_prompt.h"
 
 static int g_fail = 0;
 #define CHECK(cond, msg) do { \
@@ -1270,6 +1271,21 @@ static void test_server(void) {
     CHECK(http_request(port, "POST", "/v1/messages", anth_history, out, sizeof(out)) == 0 &&
               strstr(http_body(out), "\"type\":\"message\"") != NULL,
           "system blocks and tool_use/tool_result history are accepted");
+
+    /* A request-level cache_control is not in the Anthropic schema, but agents
+     * send it as "cache this conversation". The prefix cache is automatic and
+     * content-addressed, so the hint is ignored rather than refused -- at the
+     * top of the body and inside blocks alike. */
+    const char *anth_cache =
+        "{\"model\":\"glm_5_3_flash_synthetic\",\"max_tokens\":2,"
+        "\"cache_control\":{\"type\":\"ephemeral\"},"
+        "\"system\":[{\"type\":\"text\",\"text\":\"Be terse.\","
+        "\"cache_control\":{\"type\":\"ephemeral\"}}],"
+        "\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\","
+        "\"text\":\"hi\",\"cache_control\":{\"type\":\"ephemeral\"}}]}]}";
+    CHECK(http_request(port, "POST", "/v1/messages", anth_cache, out, sizeof(out)) == 0 &&
+              strstr(http_body(out), "\"type\":\"message\"") != NULL,
+          "cache_control is accepted at request and block level");
 
     /* fail-closed, each refused by name */
     const char *anth_nomax =
@@ -2746,6 +2762,69 @@ static void test_chat_tools_prompt(void) {
     free(a); free(b);
     cwick_tokenizer_free(tok);
     cwick_engine_free(eng);
+}
+
+/* ------------------------------------------------------------------ */
+/* 7b. Replayed tool calls keep their arguments                        */
+/* ------------------------------------------------------------------ */
+/* A chat client re-sends each assistant turn as an OpenAI `tool_calls`
+ * array whose `function.arguments` is a JSON *string* ("{\"command\":\"ls\"}").
+ * Rendering that only when it is already an object dropped the parameters,
+ * so the model read its own history as a series of argument-free bash calls
+ * and started emitting them itself -- the tool then failed with
+ * "missing or invalid argument(s) command; nothing was run. Received: {}".
+ * The prompt must carry the parameters back verbatim. */
+static void test_q35_tool_call_replay(void) {
+    static const char *msgs_fmt =
+        "[{\"role\":\"system\",\"content\":\"You are a coding agent.\"},"
+        "{\"role\":\"user\",\"content\":\"list the directory\"},"
+        "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":["
+        "{\"id\":\"c1\",\"type\":\"function\",\"function\":"
+        "{\"name\":\"bash\",\"arguments\":%s}}]},"
+        "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"README.md\"}]";
+
+    /* 1. The protocol form: arguments is a JSON string. */
+    char body[1024];
+    snprintf(body, sizeof(body), msgs_fmt,
+             "\"{\\\"command\\\":\\\"ls -la\\\"}\"");
+    cwick_error err;
+    cwick_error_clear(&err);
+    json_value *msgs = cwick_json_parse(body, strlen(body), &err);
+    q35_prompt_opts opts;
+    q35_prompt_opts_default(&opts);
+    char *p = msgs ? q35_prompt_encode(msgs, NULL, &opts, NULL, &err) : NULL;
+    CHECK(p != NULL, "tool replay: encode with string arguments");
+    if (p) {
+        CHECK(strstr(p, "<parameter=command>") != NULL,
+              "string arguments render a <parameter> block");
+        CHECK(strstr(p, "ls -la") != NULL,
+              "string arguments keep their value");
+        CHECK(strstr(p, "<function=bash></function>") == NULL,
+              "no argument-free bash call in the replayed prompt");
+        free(p);
+    }
+    cwick_json_free(msgs);
+
+    /* 2. The already-parsed form must keep working. */
+    cwick_error_clear(&err);
+    snprintf(body, sizeof(body), msgs_fmt, "{\"command\":\"pwd\"}");
+    msgs = cwick_json_parse(body, strlen(body), &err);
+    p = msgs ? q35_prompt_encode(msgs, NULL, &opts, NULL, &err) : NULL;
+    CHECK(p && strstr(p, "<parameter=command>") != NULL &&
+              strstr(p, "pwd") != NULL,
+          "object arguments still render");
+    free(p);
+    cwick_json_free(msgs);
+
+    /* 3. Absent or unparseable arguments must not crash or invent a parameter. */
+    cwick_error_clear(&err);
+    snprintf(body, sizeof(body), msgs_fmt, "null");
+    msgs = cwick_json_parse(body, strlen(body), &err);
+    p = msgs ? q35_prompt_encode(msgs, NULL, &opts, NULL, &err) : NULL;
+    CHECK(p && strstr(p, "<parameter=") == NULL,
+          "missing arguments render no <parameter>");
+    free(p);
+    cwick_json_free(msgs);
 }
 
 /* ------------------------------------------------------------------ */
@@ -7052,6 +7131,7 @@ int main(void) {
     test_tools();
     test_tool_promotion();
     test_chat_tools_prompt();
+    test_q35_tool_call_replay();
     test_server();
     test_store_per_app();
     test_batched_prefill_equiv("legacy", cwick_setup_synthetic);

@@ -2657,6 +2657,26 @@ static const char *anth_output_config_level(json_value *oc, char *err,
     return level;
 }
 
+/* A refused request is diagnosed by diffing the body the client actually
+ * sent, not by reasoning about what it should have sent. CWICK_TRACE_REFUSED=1
+ * writes that body verbatim to ./logs/refused-<pid>-<n>.json before the 4xx
+ * goes out. Off by default: the body carries the whole conversation. */
+static void trace_refused_body(const json_value *root) {
+    const char *want = getenv("CWICK_TRACE_REFUSED");
+    if (!want || !*want || !strcmp(want, "0")) return;
+    static unsigned seq;
+    char path[256];
+    snprintf(path, sizeof(path), "./logs/refused-%d-%u.json", (int)getpid(),
+             ++seq);
+    char *txt = cwick_json_write(root);
+    FILE *f = fopen(path, "wb");
+    if (!f) { free(txt); return; }
+    fwrite(txt, 1, strlen(txt), f);
+    fclose(f);
+    free(txt);
+    cwick_logf(CWICK_LOG_INFO, "refused", "request body saved to %s", path);
+}
+
 static int anthropic_parse(json_value *root, gen_request *gr,
                            const char *model_id, const cwick_model_entry *cur,
                            char *errbuf, size_t errcap) {
@@ -2665,7 +2685,15 @@ static int anthropic_parse(json_value *root, gen_request *gr,
     static const char *allowed[] = {
         "model", "messages", "system", "max_tokens", "temperature", "top_p",
         "top_k", "stop_sequences", "stream", "tools", "tool_choice",
-        "thinking", "output_config", "metadata", "service_tier", NULL,
+        "thinking", "output_config", "metadata", "service_tier",
+        /* Not part of the Anthropic schema, but agent clients do put a
+         * request-level `cache_control` at the top of the body, meaning "cache
+         * this conversation". Cwick's prefix cache is automatic and
+         * content-addressed, so there is nothing to honour and nothing to
+         * reject: a hint we already implement should not cost a 400. The
+         * block-level form (system / text / tool definitions) is read the same
+         * way -- ignored, never refused. */
+        "cache_control", NULL,
     };
     if (root->kind != JSON_OBJECT) {
         snprintf(errbuf, errcap, "request body must be a JSON object");
@@ -3120,8 +3148,14 @@ static int64_t query_int(const char *path, const char *key, int64_t dflt) {
 /* OpenAI `tool_calls` array for a set of parsed calls. With `empty_first` the
  * first call's arguments are left empty: those bytes were already pushed as
  * streaming deltas, and a client concatenates them onto this field. */
+/* One `tool_calls` array for a chat chunk or a buffered body. `empty_first`
+ * leaves call 0's arguments out, because those bytes already went out as
+ * deltas and a concatenating client must not see them twice. `with_index`
+ * adds the positional `index` that the streaming schema requires: a client
+ * merges deltas by that field, and without it a parallel call is appended to
+ * a *new* slot instead of the one it belongs to (see §200). */
 static char *tool_calls_json(const cwick_tool_call *calls, size_t n,
-                             bool empty_first) {
+                             bool empty_first, bool with_index) {
     if (!calls || n == 0) return NULL;
     char *joined = srv_asprintf("[");
     for (size_t i = 0; i < n; i++) {
@@ -3129,9 +3163,13 @@ static char *tool_calls_json(const cwick_tool_call *calls, size_t n,
                          : (calls[i].arguments_json ? calls[i].arguments_json : "{}");
         char *args = cwick_json_stringify(raw);
         char *name = cwick_json_stringify(calls[i].name);
-        char *next = srv_asprintf("%s%s{\"id\":\"%s\",\"type\":\"function\","
-                                 "\"function\":{\"name\":%s,\"arguments\":%s}}",
-                                 joined, i ? "," : "", calls[i].id, name, args);
+        char *next = with_index
+            ? srv_asprintf("%s%s{\"index\":%zu,\"id\":\"%s\",\"type\":\"function\","
+                           "\"function\":{\"name\":%s,\"arguments\":%s}}",
+                           joined, i ? "," : "", i, calls[i].id, name, args)
+            : srv_asprintf("%s%s{\"id\":\"%s\",\"type\":\"function\","
+                           "\"function\":{\"name\":%s,\"arguments\":%s}}",
+                           joined, i ? "," : "", calls[i].id, name, args);
         free(joined);
         free(name);
         free(args);
@@ -6215,7 +6253,7 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
             }
         }
     }
-    char *tcalls = tool_calls_json(calls, ncalls, false);
+    char *tcalls = tool_calls_json(calls, ncalls, false, gr->stream != 0);
     if (reasoning && *reasoning) {
         char buf[256];
         snprintf(buf, sizeof(buf), "%s reasoning", req_tag(gr->rid));
@@ -6383,7 +6421,7 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
              * the closing chunk still has to announce calls 1..N; the first
              * entry carries an empty arguments field so a concatenating
              * client does not see the streamed bytes twice. */
-            tcalls = ncalls > 1 ? tool_calls_json(calls, ncalls, true) : NULL;
+            tcalls = ncalls > 1 ? tool_calls_json(calls, ncalls, true, true) : NULL;
             /* The terminal Responses document embeds the call id and its
              * arguments, so rebuild it against the settled call. */
             if (gr->api == SRV_API_RESPONSES) {
@@ -12234,6 +12272,7 @@ static void handle_client(server_ctx *srv, int fd, uint64_t rid) {
         : is_msgs
             ? anthropic_parse(root, &gr, served_id, cur_ent, verr, sizeof(verr))
             : validate_body(root, &gr, verr, sizeof(verr), served_id, cur_ent);
+    if (vcode != 0) trace_refused_body(root);
     cwick_json_free(root);
     if (vcode != 0) {
         char *emsg = cwick_json_stringify(verr);

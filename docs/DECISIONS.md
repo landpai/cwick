@@ -9665,3 +9665,190 @@ cap inside that copy (`finish_reason=length`) — same benign behavior as §194.
 
 The earlier live req126 (WorkBuddy, 72K context) ended at 13.34 tok/s tools
 decode — the §191 long-context ceiling, explicitly out of scope for this round.
+
+## §197 (2026-12-12) Serving-log + metrics audit: the +32 was warmup, the compressor count was boot-wide, and one answer was genuinely empty
+
+Audited a 15-minute `serve` snapshot of a resident 9B dense checkpoint serving
+one tool-calling coding agent: 3777 log lines (324 info / 1160 verb / 116
+trace, **zero warn/error/fatal**), 14 requests all HTTP 200, no 5xx/503, no
+refusals or aborts. Full method and numbers in `docs/SERVE-DIAGNOSIS.md`.
+
+Three things that looked like bugs were not, and one that looked benign was:
+
+- **finish reason**: metrics showed `finished_reason="stop"` ×14 but the access
+  log had 9 `tool_calls` + 5 `stop`. Not a bug — `cwick_metrics_request_finish`
+  uses vLLM's vocabulary (stop/length/abort/loop); a tool call is a successful
+  turn that stopped. Adding a `tool_calls` label would break vLLM parity.
+- **`host_compressions_total = 17681022`**: host-wide, since boot — the startup
+  line already printed the same number before any checkpoint was mapped. Two
+  scrapes 20 s apart showed **zero** delta on compressions, swapouts and
+  swap_used (192 KiB / 1 GiB). No-swap holds. Read the slope, not the level.
+- **empty tool arguments** (`Received: {}`, 21×): `--trace` shows the agent
+  harness's own `[harness] turn N` markers in the prompt. The empty `<parameter>`
+  blocks come from the client's transcript; cwick replays them. 9 requests still
+  finished with valid `bash` calls, so the server tool path is healthy.
+- **empty answer** (1×, `cwick:empty_answers_total`): real anomaly. Request 16
+  generated 2 tokens, both inside an unfinished `<think>`, then EOS → HTTP 200,
+  `stop`, empty `content`. `cwick_tools_trailing_calls()` correctly did not fire
+  (no call to promote). The metric + one-shot log are the intended detection;
+  graph this counter beside the failure rate.
+
+**Fix: warmup polluted `generation_tokens_total`.** `generation_tokens_total`
+was 1070 while `request_generation_tokens_sum` was 1038 — exactly 32, the
+`--warmup 32` length. `serve_warmup()` goes through `cwick_engine_generate`,
+which adds generation tokens live; those tokens are never served to a client.
+Added `cwick_metrics_undo_internal_tokens()` (saturating atomic subtract) called
+after warmup, before the port opens. Prompt tokens need no rollback — only
+`request_finish` adds them, and warmup never reaches it; histograms likewise.
+Verified end to end: after restart, pre-client scrape gives
+`generation_tokens_total = 0` (`decode_steps_total = 31` — warmup compute stays
+in the work counter); after one 1-token request,
+`generation_tokens_total = request_generation_tokens_sum = 1`.
+
+**Observation, not fixed:** the first decode step of every request costs
+268–298 ms vs 45–49 ms for later steps (14/14), adding ~0.22 s to TTFT. It sits
+between `decode phase: thinking at token 1` and `forward 1`, not inside the
+timed `wemm_decode_forward`. Steady state and correctness are fine; optimizing
+needs a separate `CWICK_METAL_TIME` A/B, not a guess.
+
+## §198 (2026-12-12) Tool calls failed because the replay dropped their arguments — not because of a prefix snapshot
+
+An agent session against a resident 9B chat model failed its bash tool three
+times with `bash: missing or invalid argument(s) command; nothing was run.
+Received: {}`. The suspicion was a poisoned prefix snapshot. It was not:
+`cwick:prefix_tokens_reused_total` was **0** across 5 lookups in the whole run,
+so no snapshot was ever applied to any request — every prompt was prefilled
+from scratch. A snapshot cannot corrupt a state that was never restored.
+
+**Root cause.** `render_tool_calls()` in `src/q35_prompt.c` (and its twin copy
+in `src/wemm_prompt.c`) emitted `<parameter=...>` blocks only when
+`function.arguments` was already a `JSON_OBJECT`. The chat protocol defines
+`arguments` as a **JSON string** (`"{\"command\":\"ls -la\"}"`); only some
+clients pre-parse it. So every *replayed* assistant turn rendered as
+
+    <tool_call>
+    <function=bash>
+    </function>
+    </tool_call>
+
+The model then read its own history as a series of argument-free bash calls
+that had nevertheless returned real output, imitated that shape, and started
+emitting argument-free calls itself — which is exactly what the client
+rejected. The run shows the progression: turns 1-2 produced real calls
+(`ls -la`, a README read, both with genuine output), turn 3 onward produced
+empty ones and got `Received: {}` three times. `ik_prompt.c`, `mm_prompt.c`
+and `ds_prompt.c` already parsed the string form (the last one even unwraps a
+double-encoded string); these two copies were simply missing it.
+
+**Fix.** One shared helper, `cwick_json_args_object()` (`src/json.c`), returns
+the object unchanged when it already is one, otherwise a parsed copy (one
+extra unwrap for the double-encoded case), or NULL. Both renderers call it and
+free the copy. Because Qwen4 shares `wemm_prompt.c`, it inherits the fix.
+Regression test `test_q35_tool_call_replay` covers the string form, the object
+form, and `arguments: null`; `make test` -> RESULT: PASS.
+
+Verified end to end on a live server: a request whose `messages` carry an
+assistant `tool_calls` entry with string arguments now renders
+
+    <function=bash>
+    <parameter=command>
+    ls -la
+    </parameter>
+    <parameter=description>
+    List files
+    </parameter>
+
+with zero `<function=bash></function>` blocks in the prompt.
+
+**Second finding: the prefix cache cannot help this caller.** Snapshots are
+written correctly (9 files / 1.7 GiB; the entries reach the in-memory index
+under the same lock the lookup takes, and the lookup hashes exactly as the
+store does), and the miss is not a race: the twin for request N was on disk at
+15:06:36.290 and request N+1 looked it up at 15:06:36.337. It misses because
+the caller **rewrites its first non-system message every turn**: request 1
+carried `<context><environment>` there, requests 2+ carry
+`[harness] turn N | context … (cached 0) out … | … min elapsed` with different
+numbers each turn. The prompts therefore diverge at the head, so no suffix of
+the cached prompt is a prefix of the next one. Twin-at-boundary logic is
+correct and cannot compensate for a head that changes. Cost: request 4 was
+request 3 plus 178 tokens and still paid 84.9 s of prefill.
+
+**Also observed, not changed.** Prefill is 92% of generation wall time
+(201.8 s of 218.6 s across 4 completed requests; 86-89 tok/s) — the cache is
+where the leverage is, and it is the caller that has to hold the head still.
+The first decode step costs 268-280 ms inside the timed `forward` versus 45-49
+ms for later steps (4/4), i.e. ~0.22 s of TTFT; separate A/B needed. Request 6
+spent 88 s prefilling and then generated a single thinking token and stopped —
+`cwick:empty_answers_total` caught it, second occurrence across sessions.
+
+## §199 (2026-12-12) `unsupported field cache_control` on /v1/messages: a request-level hint, not a protocol field
+
+**Symptom.** `POST /v1/v1/messages?beta=true -> 400 in 0.4ms refused:
+unsupported field `cache_control``, three times in six minutes, 4849 bytes of
+body each, `auth=key:cwick_zqSyPqq`.
+
+**Where it came from (the client, not the server).** The Anthropic provider in
+FreeHand builds its body with a *top-level* `cache_control`
+(`providers.py: params = {..., "tools": …, "cache_control": {"type":
+"ephemeral"}}`) and sends it through `client.beta.messages.stream(**wire)`.
+That accounts for every byte of the path: the SDK appends `/v1/messages` to a
+base URL that already ends in `/v1` (hence `/v1/v1/messages`, collapsed by
+`path_only`), `beta` adds `?beta=true`, and the hint lands at the top of the
+body, where the Anthropic schema has no such field. Block-level
+`cache_control` — system blocks, text blocks, tool definitions — is and always
+was accepted; only the request-level form was refused.
+
+**Not a regression.** `git blame` puts the fail-closed allow-list at
+2026-11-10 (c7b072e) with the 2026-12-10 addition of
+`thinking`/`output_config`/`metadata`/`service_tier` (be19050) adding fields,
+never removing them; `git log -S'cache_control' -- src/server.c` is empty. What
+changed is the caller: the key was created at 11:38:51 today, the first time
+this provider pointed at cwick.
+
+**Fix.** `cache_control` joins the allow-list and is ignored. Cwick's prefix
+cache is automatic and content-addressed, so a breakpoint cannot be honoured
+anyway; refusing a hint we already implement only costs the turn. Anything
+that produces a new 4xx can now be captured verbatim with
+`CWICK_TRACE_REFUSED=1` (writes `./logs/refused-<pid>-<n>.json` before the
+response, off by default because the body holds the whole conversation).
+
+**Verified.** `tests/test_cwick.c` gained one case (request-level and
+block-level `cache_control` in the same body must succeed): `make test RESULT:
+PASS`. Live: the same shape — top-level hint plus system/text hints — now
+returns 200 in 0.3 ms.
+
+## §200 (2026-12-12) Parallel tool calls arrived at the client with an empty argument set: the closing chunk had no `index`
+
+**Symptom.** The agent client reported `bash: missing or invalid argument(s)
+command; nothing was run. Received: {}` while cwick's own trace showed a
+complete call (`tool calls emitted: 1`, arguments with `"command"`), and the
+serve log contained **no** empty `[req N > bash]` line at all. Its recorded
+transcript was the proof: one assistant turn carried three calls with argument
+lengths `[171, 0, 186]` — the middle one empty, and only when the model made
+more than one call in a reply.
+
+**Cause.** A chat stream announces call 0 in an opening frame (`index:0`, id,
+name, `arguments:""`), then streams its arguments in `index:0` deltas. When a
+reply has several calls, the closing chunk carries the rest —
+`tool_calls_json(calls, n, empty_first=true)` — but those entries had **no
+`index` field**. A client that merges deltas by position (`tc.get("index",
+len(calls))`, the same fallback the OpenAI SDKs use) therefore filed the
+closing chunk's first entry as a *new* slot: slot 0 kept the streamed call,
+slot 1 received call 0's id and name with empty arguments, slot 2 received call
+1's payload. Net effect: every parallel call invented one empty-argument call.
+
+**Fix.** `tool_calls_json()` takes `with_index`; the streaming paths pass true
+and the buffered body keeps the plain schema (non-streaming `tool_calls` has no
+`index`). `empty_first` still blanks call 0's arguments so a concatenating
+client does not see the streamed bytes twice.
+
+**Verified.** `curl -N` with a three-call prompt now emits
+`{"index":0,…}` then `{"index":0,"function":{"arguments":…}}` deltas, then a
+closing chunk with `index:0` (empty) and `index:1` (full payload);
+`make test RESULT: PASS`.
+
+**Observed alongside, not changed.** One turn ran to 2743 content tokens at
+18.2 tok/s (55 ms/step) against a 50000-token ceiling with no sign of
+converging — 45 minutes if it runs to the limit. That is the caller's budget,
+not a server clamp: `--max-tokens` only applies to requests that omit the
+field, and this one sets it.

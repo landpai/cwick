@@ -435,6 +435,25 @@ json_value *cwick_json_array_at(json_value *v, size_t i) {
     return v && v->kind == JSON_ARRAY && i < v->count ? v->items[i] : NULL;
 }
 
+json_value *cwick_json_args_object(json_value *args) {
+    if (!args) return NULL;
+    if (args->kind == JSON_OBJECT) return args;
+    json_value *parsed = NULL;
+    json_value *cur = args;
+    for (int depth = 0; depth < 2 && cur->kind == JSON_STRING; depth++) {
+        cwick_error e;
+        cwick_error_clear(&e);
+        json_value *p = cwick_json_parse(cur->string, strlen(cur->string), &e);
+        if (!p) break;
+        if (parsed) cwick_json_free(parsed);
+        parsed = p;
+        cur = p;
+    }
+    if (parsed && parsed->kind == JSON_OBJECT) return parsed;
+    cwick_json_free(parsed);
+    return NULL;
+}
+
 /* ------------------------------------------------------------------ */
 /* Serialization                                                       */
 /* ------------------------------------------------------------------ */

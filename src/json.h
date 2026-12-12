@@ -56,4 +56,18 @@ json_value *cwick_json_array_at(json_value *v, size_t i);
  * component that speaks JSON rather than a DOM. */
 char *cwick_json_write(const json_value *v);
 
+/* Normalize an OpenAI `function.arguments` payload to an object.
+ *
+ * The chat protocol defines it as a JSON *string* ("{\"command\":\"ls\"}"),
+ * while some clients and aggregators hand it over already parsed. A renderer
+ * that only accepts the object form silently drops every replayed tool call's
+ * parameters, and the model then learns from its own truncated history to
+ * emit argument-free calls. Returns `args` itself when it is already an
+ * object; otherwise a freshly parsed object the caller owns (free it with
+ * cwick_json_free() only when the result differs from `args`), or NULL.
+ * A double-encoded string — JSON text whose parse is another JSON string —
+ * is unwrapped once more, since an aggregator that forwards `arguments`
+ * verbatim produces exactly that. */
+json_value *cwick_json_args_object(json_value *args);
+
 #endif /* CWICK_JSON_H */

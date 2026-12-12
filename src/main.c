@@ -30,6 +30,7 @@
 
 #include "log.h"
 #include "logcap.h"
+#include "metrics.h"
 #include "mem.h"
 #include "util.h"
 #include "h3.h"
@@ -366,6 +367,10 @@ static void serve_warmup(cwick_engine *eng, int64_t warmup_tokens) {
               (ch + cm) ? 100.0 * (double)ch / (double)(ch + cm) : 0.0,
               (unsigned long long)ch, (unsigned long long)cm,
               cwick_gib(bs));
+    /* The engine counted these warmup tokens live into generation_total, but
+     * no client received them: roll them back so vLLM's counter matches the
+     * sum of served completions. Port opens only after this returns. */
+    cwick_metrics_undo_internal_tokens(res.n_tokens);
     cwick_gen_result_free(&res);
     free(ids);
     cwick_tokenizer_free(tok);

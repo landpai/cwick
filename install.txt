@@ -175,6 +175,52 @@ start.sh 服务 0.0.0.0:8001，默认密码 cwick-local（可用 CWICK_PASSWORD 
 【Web 控制台】浏览器打开 http://127.0.0.1:8001/ ，内置页面可选择四种接口方言、切换模型、管理应用与设置。
 
 ============================================================
+第 5 步：把 cwick 接进 Agent（以 opencode 为例）
+============================================================
+cwick 是 OpenAI 兼容的本地 API，可直接当 Agent 的模型后端。以 opencode（v2.2.5）为例，在 ~/.config/opencode/opencode.json 里注册一个 provider。若文件里已有其他 provider，把 cwick 这一项合并进去，不要覆盖：
+
+  {
+    "$schema": "https://opencode.ai/config.json",
+    "provider": {
+      "cwick": {
+        "npm": "@ai-sdk/openai-compatible",
+        "name": "cwick",
+        "options": {
+          "baseURL": "http://127.0.0.1:8001/v1",
+          "apiKey": "<第 3 步 login 返回的 token 值>"
+        },
+        "models": {
+          "Qwen4-35B-A3B-FP8": {
+            "name": "Qwen4-35B-A3B-FP8",
+            "tool_call": true,
+            "attachment": true,
+            "modalities": {
+              "input": ["text", "image", "video"],
+              "output": ["text"]
+            },
+            "limit": { "context": 1048576, "output": 50000 }
+          }
+        }
+      }
+    },
+    "model": "cwick/Qwen4-35B-A3B-FP8"
+  }
+
+要点：
+- npm 填 @ai-sdk/openai-compatible；baseURL 指到服务端口的 /v1（start.sh 是 8001，别用裸跑的 8000）。apiKey 填第 3 步 login 拿到的 token（opencode 会作为 Bearer 发出）；服务端若配有固定具名 key，填那个也行。
+- model 的 id 必须和 /v1/models 报的完全一致（如 Qwen4-35B-A3B-FP8），写错报 400。model 选择器用 providerID/modelID，即 cwick/<模型 id>。
+- limit.context 按需填窗口大小，例如 1M 写 1048576；它只是 Agent 侧的窗口声明，真正能否吃下这么长由服务端 --context 决定（start.sh 里 Qwen4 是 500000），超出服务端上限会被截断。output 对齐服务端 --max-tokens。
+
+【关键：多模态模型必须声明 modalities，否则 Agent 读不了截图】
+opencode 的 read 工具在把图片交给模型前，会检查该模型 modalities.input 是否含 "image"。若只写 ["text"]，Agent 会直接报 "this model does not support image input"，截图根本发不到 cwick——这不是 cwick 的问题：此时 cwick 侧 /v1/metrics 仍是零失败、请求全 200。配置方法：
+- 支持图像的模型（Qwen4-35B-A3B-FP8 / Inkling-2-Mini / WeMM-Video-35BA3B）在 modalities.input 里加 "image"；需要视频再加 "video"（Qwen4、WeMM 支持视频；Qwen4 没有音频塔，别加 audio；Inkling 只有图像）。
+- 一并加 "attachment": true 更稳妥。
+- 合法取值只有 text / audio / image / video / pdf，写错的值会被忽略。
+- 新版 opencode 用 capabilities.input 代替 modalities.input，语义相同。
+- 改完必须重启 opencode 才生效（进行中的请求沿用旧配置）。
+- 验证：让 Agent 读一张图片并描述；或按第 4 步的 image_url 例子 curl，确认服务端能正确识别图内容。
+
+============================================================
 排障要点（按这个顺序查）
 ============================================================
 1. 命令报错先看 exit code 和 stdout 原文；服务端每条诊断打到 stdout，一事件一行、带请求号，直接看启动 serve 的终端。
@@ -185,4 +231,5 @@ start.sh 服务 0.0.0.0:8001，默认密码 cwick-local（可用 CWICK_PASSWORD 
 6. 服务静默退出、无日志：多半是访问了包外/越界内存导致 SIGBUS，先看 ~/Library/Logs/DiagnosticReports/cwick-*.ips。
 7. 指标在 GET /metrics 和 /v1/metrics。看 host_swap_* 这类窗口增量，非零绝对值不代表违反 no-swap 设计。
 8. 同一时刻只跑一个 cwick 进程占用模型目录；不要为了并发起多个实例抢同一目录。
-9. 更细的参数、字段和事件清单看 docs/SERVER.md、docs/IMAGE.md、docs/REALTIME.md，完整实测看 docs/PERF.md。
+9. Agent（opencode）读图片报 "this model does not support image input"：这是客户端配置问题，不是 cwick 故障。在 opencode.json 里给该模型 modalities.input 加 "image"（并设 attachment:true），重启 opencode；详见第 5 步。
+10. 更细的参数、字段和事件清单看 docs/SERVER.md、docs/IMAGE.md、docs/REALTIME.md，完整实测看 docs/PERF.md。

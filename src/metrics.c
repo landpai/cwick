@@ -607,6 +607,21 @@ void cwick_metrics_add_prompt_tokens(int64_t n) {
 void cwick_metrics_add_generation_tokens(int64_t n) {
     counter_add(&m_generation_tokens, n > 0 ? (uint64_t)n : 0);
 }
+void cwick_metrics_undo_internal_tokens(int64_t gen_tokens) {
+    /* Startup warmup goes through cwick_engine_generate, the same live path
+     * as client traffic, so its tokens were added to generation_tokens_total.
+     * They are not served to any client and must not appear in vLLM's counter.
+     * Subtract exactly what was added, saturating at zero so a call with no
+     * matching add (or a second call) can never wrap the counter to ~2^64.
+     * Prompt tokens and histograms are untouched: warmup never reaches
+     * request_finish, which is the only place those are recorded. */
+    if (gen_tokens > 0) {
+        uint64_t v = (uint64_t)gen_tokens, old = atomic_load_explicit(&m_generation_tokens, memory_order_relaxed);
+        while (old > 0 && !atomic_compare_exchange_weak_explicit(
+                   &m_generation_tokens, &old, old > v ? old - v : 0,
+                   memory_order_relaxed, memory_order_relaxed)) {}
+    }
+}
 void cwick_metrics_add_decode_steps(int64_t n) {
     counter_add(&m_decode_steps, n > 0 ? (uint64_t)n : 0);
 }

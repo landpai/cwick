@@ -116,6 +116,13 @@ void cwick_metrics_empty_answer(void);
 void cwick_metrics_add_prompt_tokens(int64_t n);
 void cwick_metrics_add_generation_tokens(int64_t n);
 void cwick_metrics_add_decode_steps(int64_t n);
+/* Undo generation tokens from an internal, client-invisible generation
+ * (warmup). The engine adds generation tokens live, so a startup warmup lands
+ * in the same counter as real traffic; vLLM's generation_tokens_total must
+ * count only tokens served to clients. (Prompt tokens are added only by
+ * request_finish, which warmup never reaches, so they need no rollback.)
+ * Call with the warmup's res.n_tokens, before any client is admitted. */
+void cwick_metrics_undo_internal_tokens(int64_t gen_tokens);
 
 /* One decode step's wall time. This is the distribution that decides
  * tok/s: its mean is 1/throughput, and its tail is what a user feels. */
