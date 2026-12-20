@@ -30,11 +30,11 @@ static double q4_num(json_value *o, const char *k, double d) {
     return (v && (v->kind == JSON_NUMBER || v->kind == JSON_STRING))
                ? cwick_json_num(v, d) : d;
 }
-static const char *q4_str(json_value *o, const char *k) {
+static __attribute__((unused)) const char *q4_str(json_value *o, const char *k) {
     json_value *v = o ? cwick_json_get(o, k) : NULL;
     return (v && v->kind == JSON_STRING) ? cwick_json_str(v) : NULL;
 }
-static float q4_bf(const uint16_t *p) { return cwick_bf16_to_f32(*p); }
+static __attribute__((unused)) float q4_bf(const uint16_t *p) { return cwick_bf16_to_f32(*p); }
 static void *q4_calloc(size_t n, size_t sz) {
     void *p = cwick_xmalloc(n * sz);
     memset(p, 0, n * sz);
@@ -43,6 +43,7 @@ static void *q4_calloc(size_t n, size_t sz) {
 
 static float *q4_vec_from_bf16(const cwick_st_tensor *t, const char *name,
                                cwick_error *err) {
+    (void)name; (void)err;
     if (t->rows * t->cols <= 0) return NULL;
     int64_t n = t->rows * t->cols;
     float *out = (float *)cwick_xmalloc((size_t)n * sizeof(float));
@@ -840,7 +841,7 @@ void q4_model_close(q4_model *m) {
 /* ---- spec fill ----------------------------------------------------- */
 cwick_status q4_spec_fill(void *root, void *cfg, const char *dir,
                           cwick_model_spec *spec, cwick_error *err) {
-    (void)root; (void)dir;
+    (void)root; (void)dir; (void)err;
     json_value *o = (json_value *)cfg;
     memset(spec, 0, sizeof(*spec));
     snprintf(spec->model_type, sizeof(spec->model_type), "qwen4_moe");
@@ -998,6 +999,7 @@ int q4_prefix_apply(q4_model *m, const void *buf, size_t len, int64_t want,
      * bytes(0) = recurrence + PLE, so the KV region starts at fixed - ple. */
     const size_t fixed = q4_prefix_bytes(m, 0);
     const size_t kv_base = fixed - ple;
+    (void)kv_base;
     int n_full = 0;
     for (int l = 0; l < c->n_layers; l++) if (!c->is_linear[l]) n_full++;
     const size_t stride = 2 * row * (size_t)(n_full > 0 ? n_full : 1);

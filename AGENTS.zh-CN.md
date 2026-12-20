@@ -8,15 +8,16 @@
 
 ## 1. 项目是什么
 
-CWICK 在 Apple Silicon Mac 上实现了 **十二个 checkpoint**：七个文本/多模态模型
+CWICK 在 Apple Silicon Mac 上实现了 **十三个 checkpoint**：八个文本/多模态模型
 （GLM-5.3-flash、DeepSeek-V4.1-Flash-1017、MiniMax-M3.1-Flash、Qwen3.5-9B、
-Qwen4-35B-A3B-FP8、Inkling-2-Mini、WeMM-Video-35BA3B）和五条生成/语音管线（MiniMax-H3-Image、
+Qwen4-35B-A3B-FP8、Inkling-2-Mini、WeMM-Video-35BA3B、NemoChonk-Nano-95B-A7B-Uncensored）
+和五条生成/语音管线（MiniMax-H3-Image、
 MiniMax-H3、MiniMax-Music3、YuE2-3B、Sophon-Realtime-32B-Tag）。一个 C 二进制按发布原样读
 checkpoint，不在运行时转换、不剪枝，内置 OpenAI 兼容服务端、单页控制台、模型库和五个
 H5 应用。
 大型文本模型的权重留在 SSD 上流式读，稠密及较小的多模态模型整份常驻。
 
-**十二个 checkpoint 同一时刻只常驻一个模型。** 文本/多模态 checkpoint 整份运行：
+**十三个 checkpoint 同一时刻只常驻一个模型。** 文本/多模态 checkpoint 整份运行：
 不剪枝、不降 top-k、不降精度。常驻模型可通过 OpenAI 兼容 API 使用；启用 `--jev` 后还可
 调用 `POST /v1/systemone`，从一次 prefill 的分布里读出类型化决策，不做 decode。图像、
 视频、音乐和语音管线共用同一常驻槽位，加载前先释放前一个模型。
@@ -25,18 +26,22 @@ GLM / DeepSeek / MiniMax 的本机实测 decode 为 3.63 / 2.78 / 1.48 tok/s
 （`--backend metal`，走完整 API 请求）。Qwen4 的 GPU 单步路径实测 800 token 上
 34.34–34.97 tok/s、8000 token 上 33.93 tok/s，838 token 的应用侧 prefill 为
 105.4 tok/s。WeMM 等当前实测数据见 `docs/PERF.md`，WeMM 数据汇总在第 3 节。
+NemoChonk-Nano 流式读它的 MXFP4 专家：`--backend metal` 实测 decode ≈10–12 tok/s、
+prefill ≈34–45 tok/s（490 token 的 prompt ≈13.6 s），瓶颈是 CPU 上的 MXFP4 专家 decode
+（`docs/NEMOCHONK*.md`）。
 
 ## 2. 硬约束（动手前先读，这些不是建议）
 
-- **只用 C**。C11 + 七个 Objective-C 文件（`src/metal_objc.m`、`src/q35_gpu.m`、
-  `src/h3_gpu.m`、`src/h3v_gpu.m`、`src/h3v_mp4.m`、`src/wemm_decode.m`、`src/qr.m`），
+- **只用 C**。C11 + 九个 Objective-C 文件（`src/metal_objc.m`、`src/q35_gpu.m`、
+  `src/q4_gpu.m`、`src/h3_gpu.m`、`src/h3v_gpu.m`、`src/h3v_mp4.m`、`src/wemm_decode.m`、
+  `src/yue2_text.m`、`src/qr.m`），
   用于 Metal 桥、原生媒体解码和二维码。只链接 macOS 系统框架（Accelerate / Metal /
   Foundation / CoreImage / ImageIO / CoreGraphics / CoreVideo / CoreMedia /
   VideoToolbox / AudioToolbox / AVFoundation）与系统 `sqlite3` / `libcurl`
   （`Makefile:15-19`）。不引入第三方库、不用 Python、没有运行时权重转换步骤；
   Music3 使用预处理后的 checkpoint 布局。一次性验证工具也写纯 C（`tools/*.c`），
   shell 只负责驱动编译与运行。
-- **十二条 checkpoint 路径**：七个文本/多模态后端和五条生成/语音管线共享进程、采样器和
+- **十三条 checkpoint 路径**：八个文本/多模态后端和五条生成/语音管线共享进程、采样器和
   服务器。同一时刻只常驻一个 checkpoint 或管线；切换时先释放旧模型再加载新模型。
   各自持有加载器、前向路径及 prompt 或请求契约。加一个是「再加一条」，不是重写已有路径。
   - GLM-5.3-flash：`spine.c`（常驻权重/内存计划）、`engine.c`（请求→prefill/decode）、
@@ -106,10 +111,17 @@ GLM / DeepSeek / MiniMax 的本机实测 decode 为 3.63 / 2.78 / 1.48 tok/s
     256 experts top-8，另有 ViT、Whisper/Q-Former 音频塔和原生视频解码。文本/图像/音频/
     视频共用一条有序 prompt 路径，支持 Chat Completions、Responses、Anthropic Messages
     和 System One。
+  - NemoChonk-Nano-95B-A7B-Uncensored：`nc_model.c` / `nc_forward.c` / `nc_engine.c` /
+    `nc_vision.c` / `nc_prompt.c` / `nc_tok.c`（+ `nc*.h`）。Mistral 风格 95B-A7B MoE，
+    MXFP4 专家在 NEON 上原生解码、其余 BF16，另有支持文本+图像的视觉塔，所以它流式读
+    打包专家而不整份常驻（`docs/NEMOCHONK*.md`）。它的 device GPU 引擎
+    （`CWICK_NC_GPU_ENGINE`）**是 opt-in，生产必须关**：它自持的递推状态不会被分块
+    prefill 播种，开启后图像描述退化、长「思考」跑成编号标题加外语乱码。`start.sh nc`
+    绝不能设它。
   - 生成/语音：MiniMax-H3-Image（`h3*.c/.m`，`/v1/images/generations` 与
     `/v1/images/edits`）、MiniMax-H3（`h3v*.c/.m`，`/v1/videos`）、MiniMax-Music3
     （`music.c`，`/v1/generate`）、YuE2-3B（`yue2*.c/.m`，`/v1/generate`）、
-    Sophon-Realtime-32B-Tag（`rt_*.c`，`/v1/realtime`）。它们与七个文本/多模态后端
+    Sophon-Realtime-32B-Tag（`rt_*.c`，`/v1/realtime`）。它们与八个文本/多模态后端
     共用同一单常驻槽位。
   接一个新 checkpoint = 新加载器 + 所需反量化 + 新 prompt 或请求契约 + 新内核，
   **不是改一个 config**。
@@ -124,8 +136,9 @@ GLM / DeepSeek / MiniMax 的本机实测 decode 为 3.63 / 2.78 / 1.48 tok/s
 
 ### ✅ 已落地
 
-- 十二个 checkpoint 已端到端接通：七个文本/多模态后端（GLM、DeepSeek、MiniMax-M3.1、
-  Qwen3.5-9B、Qwen4-35B-A3B-FP8、Inkling-2-Mini、WeMM-Video-35BA3B）加 MiniMax-H3-Image、MiniMax-H3、
+- 十三个 checkpoint 已端到端接通：八个文本/多模态后端（GLM、DeepSeek、MiniMax-M3.1、
+  Qwen3.5-9B、Qwen4-35B-A3B-FP8、Inkling-2-Mini、WeMM-Video-35BA3B、
+  NemoChonk-Nano-95B-A7B-Uncensored）加 MiniMax-H3-Image、MiniMax-H3、
   MiniMax-Music3、YuE2-3B、Sophon-Realtime-32B-Tag。都走 `/v1/models` 和同一套校验后切换路径，
   同一时刻只常驻一个。DeepSeek 在已验证链路中逐位一致；GLM 走 `doctor` 结构校验
   （见 `docs/PRECISION*.md`）。
@@ -141,6 +154,13 @@ GLM / DeepSeek / MiniMax 的本机实测 decode 为 3.63 / 2.78 / 1.48 tok/s
   的文本/图像/音频/视频输入。`start.sh wemm` 使用 131072 上下文；GQA/DeltaNet
   状态 ≈5.06 GiB，128 GiB 机器实测 RSS ≈73.6 GiB。附件只收 inline base64/data URL，
   远程 URL fail closed。
+- NemoChonk-Nano-95B-A7B-Uncensored 经四条文本接口加 System One 跑通文本+图像
+  （`nc_*.c`）：95B-A7B Mistral 风格 MoE，MXFP4 专家在 NEON 上原生解码、其余 BF16，
+  从 SSD 流式读。`./start.sh nc`（8K 上下文；八个 DSA 层每位置保留 256 值的 f32 K/V 行）
+  wire ≈58.9 GiB、无 swap、约 21 s 起来。`--backend metal` 实测 prefill ≈34–45 tok/s
+  （490 token 约 13.6 s）、decode ≈10–12 tok/s（每 token 读 ~9.3 GB，对 ~110 GB/s 上限）。
+  device GPU 引擎与 GPU prefill GEMM 均为 opt-in、默认关——它们会破坏 logits（图像噪声、
+  思考退化）；正确路径是 CPU。数据、内核 A/B 与 Qwen4 对比见 `docs/NEMOCHONK*.md`。
 - Qwen4-35B-A3B-FP8 整份运行（原生 FP8 专家 + BF16 稠密，不剪枝、不重量化），
   走完四条文本接口加 System One。GPU 单步 decode——一个 command buffer、串行
   encoder、激活零拷贝——实测 800 token 上 34.34–34.97 tok/s、8000 token 上
@@ -224,8 +244,9 @@ GLM / DeepSeek / MiniMax 的本机实测 decode 为 3.63 / 2.78 / 1.48 tok/s
   真正见效的是抬高块上限（550 token：109.3 → 95.5 s）；把 prompt 均匀切两半反而慢 4%，
   那个变体留在 `CWICK_JEV_CHUNK_EVEN=1` 后面。
 - 上下文：`--context` 是 KV 容量，`serve` 默认 131072。`start.sh` 对 GLM/DeepSeek/
-  WeMM/Qwen4 用 500000，MiniMax/Inkling 用 32768，Qwen3.5 用 131072
-  （MiniMax/Inkling 的 KV 是 2.3 KiB/位置/层，500K 要 64 GiB）。Qwen4 接受 500000
+  WeMM/Qwen4 用 500000，MiniMax/Inkling 用 32768，Qwen3.5 用 131072，NemoChonk 用 8192
+  （MiniMax/Inkling 的 KV 是 2.3 KiB/位置/层，500K 要 64 GiB；NemoChonk 的八个 DSA 层
+  每位置保留 256 值 f32 K/V，8K 已是 64 MiB）。Qwen4 接受 500000
   的设置，但生效上限是 262144。
 - 思考强度：关/低/中/高/超高/极致 → 0/512/2048/8192/16384/32768，
   **上限由引擎自己执行**（到顶时把闭合标记写进输出和上下文）。
@@ -243,8 +264,9 @@ GLM / DeepSeek / MiniMax 的本机实测 decode 为 3.63 / 2.78 / 1.48 tok/s
   `MM_CHUNK` / `DS_CHUNK` = 1024，典型决策 prompt 就是**一块**，满块在 60 层上要
   140–200 s，所以必须按层打，否则单块 prompt 几分钟 0 行），decode 的每步行与
   定期进度行都分 `decode(thinking)` / `decode(content)` / `decode(tools)`。
-  阶段提示会推给全部七个文本/多模态后端（`engine.c`：DS / MiniMax / Qwen3.5 /
-  Qwen4 / GLM / Inkling / WeMM），切换行还带刚结束那一段的速率。Qwen3.5 的 prompt 以
+  阶段提示会推给全部七个 `engine.c` 托管的文本/多模态后端（`engine.c`：DS / MiniMax /
+  Qwen3.5 / Qwen4 / GLM / Inkling / WeMM）；NemoChonk 由 `nc_engine.c` 自己打
+  `decode: step=… phase=…`。切换行还带刚结束那一段的速率。Qwen3.5 的 prompt 以
   `<think>\n` 结尾，
   所以开标记要用 4 token 窗口找（§56）。Qwen4 自带 chat 模板（`encode_q4()`），
   与 Qwen3.5 的不同——两者不要互用（§179）。
@@ -316,7 +338,7 @@ src/
   moe.c            路由 + 专家 GEMV/GEMM
   sample.c         采样（t<=0 argmax；top_k → top_p → 抽样，HF 顺序）
   pfx.c            前缀缓存快照（磁盘 KV checkpoint）
-  models.c         十二个 checkpoint 的模型发现 + 对外别名
+  models.c         十三个 checkpoint 的模型发现 + 对外别名
   tokenizer.c      BPE；log.c 日志；logcap.c 环形缓冲（/v1/logs）
   mem.c / pool.c   内存与 NEON 线程池；prof.c 分相计时（CWICK_PROFILE=1）
   metal*.c/.m      Metal 内核与零拷贝 arena
@@ -326,6 +348,8 @@ src/
   q4_*.c/.h/.m     Qwen4 原生 FP8 MoE 后端、单 command buffer 的 GPU decode 与 shader
   ik_*.c           Inkling loop MoE、打包专家、prompt 与视觉塔
   wemm_*.c/.h/.m   WeMM Qwen3.5-MoE、prompt/media、ViT、Whisper/Q-Former、原生解码
+  nc_*.c/.h        NemoChonk-Nano-95B-A7B MoE：MXFP4 专家（NEON）、分块 prefill、
+                   视觉塔、prompt 与 Tekken tokenizer；device GPU 引擎 opt-in
   h3*.c/.m         MiniMax-H3-Image 管线
   h3v*.c/.m        MiniMax-H3 视频管线与 MP4 封装
   music.c/.h       MiniMax-Music3 global/depth LM、flow DiT 与 Flow-VAE
@@ -339,18 +363,22 @@ src/
 web/              控制台源码：index.html / app.js / app.css / login.html
 apps/             五个 H5 应用（tictactoe、kart、imagegen、teachme、music）+ manifest.json
 models/           在线下载的权重（gitignore，启动时扫描）
-docs/             架构、存储、性能、决策、服务端、精度、DeepSeek 移植、图像、实时语音
-                  （中英各一份）
+docs/             架构、存储、性能、决策、服务端、精度、DeepSeek 移植、图像、实时语音、
+                  NemoChonk（中英各一份）
 tests/test_cwick.c 完整回归套件
 tools/            独立 C 探针：内核基准、分层测试、模型运行器；
                  musicprobe（Music3）、wemmprobe 与 wemmmediaprobe（WeMM）
-start.sh          推荐入口：前缀缓存 + web + 局域网 + 七个文本/模型别名 + 四条管线目录
+start.sh          推荐入口：前缀缓存 + web + 局域网 + 八个文本/模型别名 + 四条管线目录
                   + 密码
 ```
 
 ## 5. 关键约定（Agent 必须遵守）
 
 - **判内核行为前先 `make cwick`**。被 stale 二进制骗过不止一次。
+- **保持构建零 warning**。`make` 必须**零** warning（以 `-Wall -Wextra` 编译）。新增
+  warning 是缺陷不是噪声：在同一次改动里修掉——未用参数 `(void)` 强转、删掉死变量/局部量、
+  给指针形参加 `const`、补全结构体初始化、把 `@available` 守卫写完整。绝不允许靠删
+  `-Wall`/`-Wextra` 或到处撒 `#pragma` 来消音，也不要提交会新增 warning 的代码。
 - 改 `web/` 或 `apps/` 之后必须 `make src/webui_embed.c && make cwick`，
   否则二进制里还是旧的静态资源（表现是 404 或页面没变）。
 - **一次只改一件事**，放在默认关闭的开关后面，让对照臂就是同一个二进制的另一侧。

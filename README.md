@@ -13,14 +13,15 @@ checkpoint as published and serves it through an OpenAI-compatible API.
 Serve `:8001` · `./cwick run` · [Architecture](docs/ARCHITECTURE.md) ·
 [Performance](docs/PERF.md) · [Decisions](docs/DECISIONS.md) ·
 [Server reference](docs/SERVER.md) · [Storage](docs/STORAGE.md) ·
+[NemoChonk port](docs/NEMOCHONK.md) ·
 [Development handoff](AGENTS.md)
 
 The name is the picture: a wick is the narrow thread that lets a large body of
 wax burn. Here the wax is an 18–475 GiB weight bank on the SSD, and the wick is
 the few gigabytes per token that actually cross the bus.
 
-Twelve checkpoints are supported end to end today — not by design a closed list,
-but each needs its own loader, quantizers, prompt renderer and kernels. Seven are
+Thirteen checkpoints are supported end to end today — not by design a closed list,
+but each needs its own loader, quantizers, prompt renderer and kernels. Eight are
 text/multimodal models; the other five are the image, video, two music and speech
 pipelines:
 
@@ -33,13 +34,14 @@ pipelines:
 | **Inkling-2-Mini** | ≈18.18 GiB, 1 shard | 24 stored layers, loop core run 3×, 128 experts top-8, NVFP4/MXFP8 + vision tower | complete text+image understanding with packed experts resident in 18.19 GiB |
 | **WeMM-Video-35BA3B** | ≈67.39 GiB, 17 shards, full BF16 | Qwen3.5-MoE text backbone: 40 layers (30 Gated DeltaNet + 10 GQA), 256 experts top-8; 27-layer ViT vision tower; Whisper + Q-Former audio tower; native video decode | text+image+audio+video understanding |
 | **Qwen4-35B-A3B-FP8** | ≈56 GiB, 33 shards, FP8 routed experts + BF16 dense | 40 layers: 30 linear-attention (Gated DeltaNet) + 10 full attention, 256 experts top-8, hyper-connections (count 4 / lowrank 256), PLE n-gram; the same Qwen-ViT tower as WeMM | text+image+video understanding; the native FP8 checkpoint, run whole |
+| **NemoChonk-Nano-95B-A7B-Uncensored** | ≈59 GiB, 4 shards, MXFP4 experts + BF16 dense | Mistral-style 95B-A7B MoE, packed MXFP4 experts decoded natively on NEON and BF16 elsewhere; 8 DSA layers (f32 K/V row of 256 per position); vision tower | text+image understanding; streams its packed experts from SSD (≈10–12 tok/s decode, ≈34–45 tok/s prefill on `--backend metal`) |
 | **MiniMax-H3-Image** | ≈190 GiB, two trees | Qwen3-VL conditioner → 50-layer DiT → tiled ViT VAE | text-to-image and image editing behind the OpenAI image API |
 | **MiniMax-H3** | ≈72 GiB resident (Ref2VA subset) | 50-layer DiT (hidden 5376, 24 video latents) → tiled video VAE + audio VAE → mp4 | text- and reference-image-to-video behind the async `/v1/videos` job API |
 | **MiniMax-Music3** | ≈27.01 GiB wired | Qwen3 global LM → RVQ depth decoder → flow DiT → Flow-VAE → 32 kHz stereo | text-to-music and reference-latent cover behind async `/v1/generate` |
 | **YuE2-3B** | ≈6.76 GiB BF16 + ≈0.49 GiB FP32 decoder | 28-layer Mixture-of-Transformers: ABC/codec AR → 64-channel flow-matching NAR → Oobleck VAE | lyrics/ABC-conditioned instrumental and vocal music at 48 kHz stereo |
 | **Sophon-Realtime-32B-Tag** | ≈42 GiB | 64-layer FP8 thinker → talker → flow + HiFT, 24 kHz | full-duplex speech over a WebSocket, hearing and speaking in the same turn |
 
-One model is resident at a time across **all twelve checkpoints**: the image, video,
+One model is resident at a time across **all thirteen checkpoints**: the image, video,
 music and speech pipelines are hot-switched through the same `/v1/models/switch`
 as the text/multimodal backends, and each releases the previous pipeline before
 loading. The quality rule is not negotiable and is enforced at load time for the
@@ -148,7 +150,8 @@ benchmark command — which is the actual point. A verdict is a file, not a feel
   compressor off the pages every token touches.
 * **Smaller Macs** work through the same path — SSD streaming is not a fallback
   mode, it is how every model larger than RAM runs.
-* **Metal** accelerates GLM, DeepSeek, Qwen3.5, Inkling-2-Mini, Qwen4 and WeMM
+* **Metal** accelerates GLM, DeepSeek, Qwen3.5, Inkling-2-Mini, Qwen4, WeMM and
+  NemoChonk
   (expert GEMV, batched projections, packed Inkling experts, Qwen4's batched
   experts and lm_head; on Qwen4 Metal is a measured parity, not a decode win)
   and is the default on Apple
@@ -179,6 +182,8 @@ client (curl / coding agent / desktop chat app / web console / WebSocket)
         │              ├── Qwen3.5-9B     : q35_model.c  q35_prompt.c  q35_gpu.c
         │              ├── Inkling-2-Mini : ik.c  ik_engine.c  ik_prompt.c  ik_vision.c
         │              ├── Qwen4-35B-A3B-FP8 : q4_model.c  q4_forward.c  q4_engine.c
+        │              ├── NemoChonk-Nano-95B-A7B : nc_model.c  nc_forward.c  nc_engine.c
+        │              │        └── nc_vision.c  nc_prompt.c  nc_tok.c  (MXFP4 experts on NEON)
         │              │        └── wemm_vision.c + wemm_media.c  (shared Qwen-ViT, image+video frames)
         │              └── WeMM-Video-35BA3B : wemm_model.c  wemm_engine.c  wemm_prompt.c
         │                       └── wemm_vision.c  wemm_audio.c  wemm_media.c  wemm_decode.m
@@ -216,7 +221,7 @@ state on this machine
 - **The web console is compiled in** (`src/webui_embed.c`), so `--web` needs no
   assets on disk and no second process; the apps are files under `apps/`, served
   by the same server and stored in sqlite.
-- **One model resident at a time across all twelve checkpoints.** That is a bandwidth
+- **One model resident at a time across all thirteen checkpoints.** That is a bandwidth
   decision, not a missing feature: two generations would halve each other's
   cache. Switching to the image, video, music or speech model releases the
   text/multimodal engine first, and switching back releases it again.
@@ -228,7 +233,8 @@ state on this machine
 - macOS on Apple Silicon, and `clang`. Nothing else — see
   [Supported hardware](#supported-hardware) for the memory design point.
 - A checkpoint: ~18 GiB (Qwen3.5 or Inkling-2-Mini), ~56 GiB (Qwen4),
-  ~67.39 GiB (WeMM), ~233 GiB (MiniMax), ~306 GiB (GLM) or ~475 GiB (DeepSeek)
+  ~59 GiB (NemoChonk), ~67.39 GiB (WeMM), ~233 GiB (MiniMax), ~306 GiB (GLM) or
+  ~475 GiB (DeepSeek)
   of SSD free for text/multimodal models; the image model needs ~190 GiB, the video model ~72 GiB
   resident (Ref2VA subset; the full root holds both partitions), MiniMax-Music3
   ~27.01 GiB wired, YuE2-3B ~6.76 GiB plus its ~0.49 GiB companion decoder,
@@ -288,6 +294,14 @@ For the full-BF16 text+image+audio+video model:
     --include '*.safetensors' '*.json' -j 2
 ```
 
+For the MXFP4 text+image model (Mistral-style MoE, streamed from SSD):
+
+```sh
+./download_model.sh OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored \
+    -o ./models/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored \
+    --include '*.safetensors' '*.json' 'tekken.json' -j 2
+```
+
 ### 3. Serve
 
 ```sh
@@ -297,6 +311,7 @@ sh ./start.sh minimax          # MiniMax-M3.1-Flash, 32K context (its KV is 2.3 
 sh ./start.sh qwen3.5-9b       # Qwen3.5-9B, 128K context (dense BF16, 18 GiB wired resident at load)
 sh ./start.sh wemm            # WeMM-Video-35BA3B, 131072 context, --backend metal
 sh ./start.sh qwen4           # Qwen4-35B-A3B-FP8, 500K context, --backend metal
+sh ./start.sh nc              # NemoChonk-Nano-95B-A7B, 8192 context, --backend metal (CPU forward)
 
 # Inkling-2-Mini has its own multimodal server configuration.
 ./cwick serve --root ./models/thinkingmachines/Inkling-2-Mini \
@@ -644,7 +659,8 @@ reports a layer instead, and its token count is marked `~` because it is an
 estimate derived from layers done rather than a count. A transition closes out
 the finished phase with its token count, elapsed time and rate
 (`decode phase: thinking -> content after 8 tokens (1.1s, 7.01 tok/s)`); the
-hint is pushed to all seven text/multimodal backends, so the label on every progress
+hint is pushed to all seven `engine.c`-hosted text/multimodal backends (NemoChonk logs
+its own `decode: step=… phase=…` from `nc_engine.c`), so the label on every progress
 line and the transition always agree (DECISIONS §56).
 
 `--verbose` adds per-step detail and the memory budget; `--trace` also prints the
@@ -1342,6 +1358,7 @@ first line:
 - [Decisions: what was tried, rejected, and why](docs/DECISIONS.md)
 - [OpenAI-compatible server reference](docs/SERVER.md) — API, auth, apps, storage
 - [The DeepSeek backend](docs/DEEPSEEK-PORT.md)
+- [The NemoChonk-Nano-95B-A7B port and its measurements](docs/NEMOCHONK.md)
 - [Precision and per-checkpoint quantization](docs/PRECISION.md)
 - [The verification suite](tests/test_cwick.c)
 

@@ -29,6 +29,7 @@
 #include "mm_prompt.h"
 #include "q35_prompt.h"
 #include "ik_prompt.h"
+#include "nc_prompt.h"
 #include "wemm_media.h"
 #include "wemm_prompt.h"
 #include "json.h"
@@ -1001,10 +1002,16 @@ static void srv_probe_think_ids(server_ctx *srv) {
      * unrelated control token, so a fixed pair would arm the wrong one). */
     static const char *glm_marks[2] = { "<think>", "</think>" };
     static const char *mm_marks[2] = { "<mm:think>", "</mm:think>" };
+    static const char *nc_marks[2] = { "[THINK]", "[/THINK]" };
     const cwick_model_spec *ms = srv->eng[0] ? cwick_engine_spec(srv->eng[0])
                                              : NULL;
     const bool is_mm = ms && strncmp(ms->model_type, "minimax_m3", 10) == 0;
-    const char **marks = is_mm ? mm_marks : glm_marks;
+    /* NemoChonk's Tekken checkpoint carries [THINK]/[/THINK] as single
+     * control tokens (ids 34/35) and its output parser splits on them. Using
+     * GLM's <think> pair here left every answer classified as reasoning with
+     * an empty content, because the generated [/THINK] was never recognised. */
+    const bool is_nc = ms && strncmp(ms->model_type, "nemochonk_nano", 14) == 0;
+    const char **marks = is_mm ? mm_marks : (is_nc ? nc_marks : glm_marks);
     srv->think_open_mk = marks[0];
     srv->think_close_mk = marks[1];
     int64_t *dst[2] = { &srv->think_open_id, &srv->think_close_id };
@@ -1019,9 +1026,9 @@ static void srv_probe_think_ids(server_ctx *srv) {
         free(ids);
     }
     const bool on = srv->think_open_id >= 0 && srv->think_close_id >= 0;
-    CWICK_VERB("init", "think markers: <think>=%lld </think>=%lld — thinking "
-               "budget %s", (long long)srv->think_open_id,
-               (long long)srv->think_close_id,
+    CWICK_VERB("init", "think markers: %s=%lld %s=%lld — thinking "
+               "budget %s", srv->think_open_mk, (long long)srv->think_open_id,
+               srv->think_close_mk, (long long)srv->think_close_id,
                on ? "armed (ceiling per effort level)"
                   : "off (markers are not single tokens)");
     /* Print the level table once. The two halves of a level are deliberately
@@ -1084,8 +1091,14 @@ static bool model_id_uses_q4(const char *id) {
     return id && strncasecmp(id, "qwen4_moe", 9) == 0;
 }
 
+static bool model_id_uses_nc_media(const char *id) {
+    return id && (strncasecmp(id, "nemochonk", 9) == 0 ||
+                  strstr(id, "NemoChonk") != NULL);
+}
+
 static bool model_id_supports_media(const char *id) {
-    return model_id_uses_ik(id) || model_id_uses_wemm(id) || model_id_uses_q4(id);
+    return model_id_uses_ik(id) || model_id_uses_wemm(id) ||
+           model_id_uses_q4(id) || model_id_uses_nc_media(id);
 }
 
 static int validate_body(json_value *root, gen_request *gr, char *errbuf,
@@ -5271,6 +5284,11 @@ static bool model_uses_ik_template(const cwick_engine *eng) {
     return spec && model_id_uses_ik(spec->model_type);
 }
 
+static bool model_uses_nc_template(const cwick_engine *eng) {
+    const cwick_model_spec *spec = eng ? cwick_engine_spec(eng) : NULL;
+    return spec && strncmp(spec->model_type, "nemochonk_nano", 14) == 0;
+}
+
 static bool model_uses_wemm_template(const cwick_engine *eng) {
     const cwick_model_spec *spec = eng ? cwick_engine_spec(eng) : NULL;
     return spec && (model_id_uses_wemm(spec->model_type) ||
@@ -5640,6 +5658,45 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
             cwick_image_batch_free(&batch);
         }
         ik_prompt_free_images(imgs, nimgs);
+    } else if (gr->is_chat && gr->messages_json && model_uses_nc_template(eng)) {
+        char **imgs = NULL;
+        size_t nimgs = 0;
+        st = nc_prompt_encode(srv->tok, gr->messages_json, gr->tools_block,
+                              gr->effort_level, &imgs, &nimgs, &ids, &nids, err);
+        if (st == CWICK_OK && nimgs) {
+            uint32_t image_id = 0, break_id = 0, end_id = 0;
+            cwick_image_batch batch;
+            memset(&batch, 0, sizeof(batch));
+            CWICK_INFO(req_tag(gr->rid), "vision: encoding %zu image(s) for NemoChonk",
+                       nimgs);
+            if (st == CWICK_OK)
+                st = cwick_engine_image_token_id(eng, srv->tok, &image_id, err);
+            cwick_engine_image_token_ids(eng, &image_id, &break_id, &end_id);
+            if (st == CWICK_OK)
+                st = cwick_engine_prepare_images(eng, (const char *const *)imgs,
+                                                 nimgs, &batch, err);
+            if (st == CWICK_OK) {
+                uint32_t *expanded = NULL;
+                int64_t n_expanded = 0;
+                st = cwick_expand_nc_image_placeholders(ids, nids, image_id,
+                                                         break_id, end_id,
+                                                         &batch, &expanded,
+                                                         &n_expanded, err);
+                if (st == CWICK_OK)
+                    st = cwick_engine_set_images(eng, batch.embeds, batch.n_tokens,
+                                                 batch.image_tokens, batch.n_images,
+                                                 err);
+                if (st == CWICK_OK) {
+                    free(ids);
+                    ids = expanded;
+                    nids = n_expanded;
+                } else {
+                    free(expanded);
+                }
+            }
+            cwick_image_batch_free(&batch);
+        }
+        nc_prompt_free_images(imgs, nimgs);
     } else if (gr->is_chat && gr->messages_json && model_uses_wemm_template(eng)) {
         st = wemm_chat_encode(eng, srv->tok, gr->messages_json, gr->tools_json,
                               gr->effort_level, gr, &ids, &nids, err);
@@ -5718,8 +5775,9 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
      * is a residency/product decision (--prefix-cache-gib), not a correctness
      * one. CWICK_PFX_Q4=1 turns it on. */
     const cwick_model_spec *pfx_spec = cwick_engine_spec(eng);
+    const char *pfxq = getenv("CWICK_PFX_Q4");
     const bool pfx_q4 = pfx_spec && model_id_uses_q4(pfx_spec->model_type) &&
-                        getenv("CWICK_PFX_Q4") != NULL;
+                        !(pfxq && pfxq[0] == '0' && pfxq[1] == '\0'); /* default on; =0 off */
     const bool pfx_eligible = !model_uses_ik_template(eng) &&
         (!model_uses_wemm_template(eng) || pfx_q4);
     if (srv->pfx && nids > 1 && pfx_eligible) {
@@ -7437,9 +7495,8 @@ static int srv_switch_model(server_ctx *srv, const cwick_model_entry *target,
         return 400;
     }
     char cfg[CWICK_MODEL_ROOT_MAX + 32];
-    if (snprintf(cfg, sizeof(cfg), "%s/config.json", target->root) >=
-        (int)sizeof(cfg)) {
-        snprintf(msg, msgcap, "cannot switch to %s: model root is too long",
+    if (!cwick_model_config_path(target->root, cfg, sizeof(cfg))) {
+        snprintf(msg, msgcap, "cannot switch to %s: no config.json or params.json",
                  served_name(target));
         return 400;
     }

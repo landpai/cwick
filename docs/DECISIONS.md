@@ -9411,9 +9411,9 @@ Every stage between the engine and the wire was checked offline, without a model
 | `cwick_tools_extract` on correct `<parameter=...>` text | `tools/toolprobe.c` | passes through unchanged |
 | history replay (`render_tool_calls` / `put_arg_value`) | read | copies `v->string`, no rewriting |
 | per-token decode vs whole-sequence decode | `tools/tokprobe.c` | identical for every id in the vocabulary |
-| decode of the ids the engine actually produced | `tools/refdecode.py` (independent Python decoder over `tiktoken.model`) | reproduces the same missing `)`, i.e. the ids themselves lack it |
+| decode of the ids the engine actually produced | independent offline decode over `tiktoken.model` | reproduces the same missing `)`, i.e. the ids themselves lack it |
 
-`refdecode.py` is the one that settles it: the model emitted ids whose bytes do
+The independent decode is what settles it: the model emitted ids whose bytes do
 not contain the bracket. It was never on the way out.
 
 The prompt is intact too. Asked "how many `)` are in this string", the model

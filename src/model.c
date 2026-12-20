@@ -21,6 +21,7 @@
 #include "cwick.h"
 #include "json.h"
 #include "models.h"
+#include "nc_tok.h"
 #include "q4.h"
 #include "util.h"
 
@@ -504,6 +505,213 @@ static cwick_status mm_spec_fill(json_value *root, json_value *cfg,
     return CWICK_OK;
 }
 
+/* ------------------------------------------------------------------ */
+/* NemoChonk-Nano-95B-A7B (Mistral Large 5 hybrid)                     */
+/*                                                                     */
+/* Unlike the HF models this checkpoint ships a flat params.json (no    */
+/* model_type, no text_config).  The on-disk weights are FP8 E4M3 for    */
+/* dense projections and MXFP4 for the routed experts, with per-block    */
+/* UE8M0 scales -- the storage stays quantized; the loader dequantizes   */
+/* a tile to bf16 only at compute time.  This fill records the geometry  */
+/* and fails closed if the quant contract or the hybrid pattern drifts. */
+/* ------------------------------------------------------------------ */
+static cwick_status nc_spec_fill(json_value *root, cwick_model_spec *spec,
+                                 cwick_error *err) {
+#define NCREQ(j, key, field) do { \
+    int64_t v_ = cwick_json_int(cwick_json_get(j, key), -1); \
+    if (v_ < 0) { \
+        cwick_error_set(err, CWICK_ERR_CONTRACT, \
+                        "NemoChonk params.json is missing/invalid %s", key); \
+        return CWICK_ERR_CONTRACT; \
+    } \
+    spec->field = v_; \
+} while (0)
+
+    NCREQ(root, "dim", hidden_size);
+    NCREQ(root, "n_layers", num_hidden_layers);
+    NCREQ(root, "hidden_dim", intermediate_size);
+    NCREQ(root, "n_heads", num_attention_heads);
+    NCREQ(root, "n_kv_heads", num_key_value_heads);
+    NCREQ(root, "head_dim", head_dim);
+    NCREQ(root, "vocab_size", vocab_size);
+    NCREQ(root, "max_position_embeddings", max_position_embeddings);
+
+    /* Attention/vision/GDP weights are released as BF16; only the routed
+     * experts are MXFP4 (U8 nibble + E8M0 scale, decoded in nc_model.c).
+     * Keep the plain contract like the other MXFP4-expert models: FP8 here
+     * would mis-set the default KV context and quantization path. */
+    spec->quant = CWICK_QUANT_BF16;
+    snprintf(spec->dtype, sizeof(spec->dtype), "bf16");
+    spec->rms_norm_eps_f = (float)cwick_json_num(
+        cwick_json_get(root, "norm_eps"), 1e-5);
+    spec->rms_norm_eps = (int64_t)spec->rms_norm_eps_f;
+    spec->qk_head_dim = spec->head_dim;
+
+    /* MoE block. */
+    json_value *moe = cwick_json_get(root, "moe");
+    if (!moe || moe->kind != JSON_OBJECT) {
+        cwick_error_set(err, CWICK_ERR_CONTRACT,
+                        "NemoChonk params.json is missing moe block");
+        return CWICK_ERR_CONTRACT;
+    }
+    NCREQ(moe, "num_experts", num_experts);
+    NCREQ(moe, "num_experts_per_tok", num_experts_per_token);
+    NCREQ(moe, "expert_hidden_dim", moe_intermediate_size);
+    NCREQ(moe, "expert_latent_dim", routed_expert_hidden_size);
+    spec->num_shared_experts =
+        cwick_json_int(cwick_json_get(moe, "num_shared_experts"), 0);
+    spec->num_expert_groups =
+        cwick_json_int(cwick_json_get(moe, "num_expert_groups"), 1);
+    spec->routed_scale = (float)cwick_json_num(
+        cwick_json_get(moe, "routed_scale"), 1.0);
+    spec->first_k_dense_replace = cwick_json_int(
+        cwick_json_get(moe, "first_k_dense_replace"), 0);
+    /* The released expert layout is MXFP4; anything else is a different
+     * kernel contract and must not be silently accepted. */
+    const char *fake = cwick_json_str(cwick_json_get(moe, "experts_fake_quant"));
+    if (!fake || strcmp(fake, "mxfp4") != 0) {
+        cwick_error_set(err, CWICK_ERR_CONTRACT,
+                        "NemoChonk expects mxfp4 routed experts, got %s",
+                        fake ? fake : "(none)");
+        return CWICK_ERR_CONTRACT;
+    }
+    const char *renorm = cwick_json_str(
+        cwick_json_get(moe, "renorm_strategy"));
+    spec->norm_topk_prob = renorm && strstr(renorm, "NORMALIZED") != NULL;
+    snprintf(spec->scoring_func, sizeof(spec->scoring_func), "sigmoid");
+    snprintf(spec->topk_method, sizeof(spec->topk_method), "noaux_tc");
+
+    /* DSA sparse full attention (the '*' mixers). */
+    json_value *dsa = cwick_json_get(root, "dsa");
+    if (dsa && dsa->kind == JSON_OBJECT) {
+        spec->index_topk = cwick_json_int(cwick_json_get(dsa, "topk"), 0);
+        spec->index_n_heads = cwick_json_int(cwick_json_get(dsa, "n_heads"), 0);
+        spec->index_head_dim = cwick_json_int(cwick_json_get(dsa, "head_dim"), 0);
+    }
+
+    /* GDP linear attention (the 'M' mixers). */
+    json_value *gdp = cwick_json_get(root, "gdp");
+    if (!gdp || gdp->kind != JSON_OBJECT) {
+        cwick_error_set(err, CWICK_ERR_CONTRACT,
+                        "NemoChonk params.json is missing gdp block");
+        return CWICK_ERR_CONTRACT;
+    }
+    spec->gdp_qk_heads = cwick_json_int(cwick_json_get(gdp, "n_qk_heads"), 0);
+    spec->gdp_v_heads = cwick_json_int(cwick_json_get(gdp, "n_v_heads"), 0);
+    spec->gdp_qk_head_dim = cwick_json_int(cwick_json_get(gdp, "qk_head_dim"), 0);
+    spec->gdp_v_head_dim = cwick_json_int(cwick_json_get(gdp, "v_head_dim"), 0);
+    spec->short_conv_kernel_size =
+        cwick_json_int(cwick_json_get(gdp, "conv_kernel_size"), 4);
+    spec->num_householder =
+        cwick_json_int(cwick_json_get(gdp, "num_householder"), 0);
+    spec->linear_num_heads = spec->gdp_v_heads;
+    spec->linear_head_dim = spec->gdp_v_head_dim;
+
+    /* Wide residual (three parallel streams with retention logits). */
+    json_value *res = cwick_json_get(root, "residual");
+    json_value *wide = res ? cwick_json_get(res, "wide_residual") : NULL;
+    if (!wide || wide->kind != JSON_OBJECT) {
+        cwick_error_set(err, CWICK_ERR_CONTRACT,
+                        "NemoChonk params.json is missing residual.wide_residual");
+        return CWICK_ERR_CONTRACT;
+    }
+    spec->num_residuals =
+        cwick_json_int(cwick_json_get(wide, "num_residuals"), 0);
+    json_value *ret = cwick_json_get(wide, "retention");
+    if (ret && ret->kind == JSON_OBJECT) {
+        spec->residual_max_forget = (float)cwick_json_num(
+            cwick_json_get(ret, "max_forget"), 0.1);
+    }
+    if (spec->num_residuals < 1 || spec->num_residuals > 8) {
+        cwick_error_set(err, CWICK_ERR_CONTRACT,
+                        "NemoChonk residual stream count %lld out of range",
+                        (long long)spec->num_residuals);
+        return CWICK_ERR_CONTRACT;
+    }
+
+    /* Vision tower (Pixtral-style patch merge). */
+    json_value *vis = cwick_json_get(root, "vision_encoder");
+    if (vis && vis->kind == JSON_OBJECT) {
+        spec->vision_image_size =
+            cwick_json_int(cwick_json_get(vis, "image_size"), 0);
+        spec->vision_patch_size =
+            cwick_json_int(cwick_json_get(vis, "patch_size"), 14);
+        spec->vision_layers =
+            cwick_json_int(cwick_json_get(vis, "num_hidden_layers"), 0);
+        spec->vision_hidden =
+            cwick_json_int(cwick_json_get(vis, "hidden_size"), 0);
+        spec->vision_inter =
+            cwick_json_int(cwick_json_get(vis, "intermediate_size"), 0);
+        spec->vision_heads =
+            cwick_json_int(cwick_json_get(vis, "num_attention_heads"), 0);
+        spec->vision_merge =
+            cwick_json_int(cwick_json_get(vis, "spatial_merge_size"), 2);
+        spec->vision_image_token_id =
+            cwick_json_int(cwick_json_get(vis, "image_token_id"), 10);
+    }
+
+    /* Hybrid layer pattern: exactly one character per decoder layer.  A
+     * mixer (M or *) opens a block; an FFN (-/E) attaches to the last mixer. */
+    json_value *pat = cwick_json_get(root, "hybrid_layer_pattern");
+    const char *pattern = pat ? cwick_json_str(pat) : NULL;
+    if (!pattern || (int64_t)strlen(pattern) != spec->num_hidden_layers) {
+        cwick_error_set(err, CWICK_ERR_CONTRACT,
+                        "NemoChonk hybrid_layer_pattern length %d != n_layers %lld",
+                        pattern ? (int)strlen(pattern) : -1,
+                        (long long)spec->num_hidden_layers);
+        return CWICK_ERR_CONTRACT;
+    }
+    spec->layer_pattern = cwick_strdup(pattern);
+    spec->layers = cwick_xmalloc((size_t)spec->num_hidden_layers *
+                                 sizeof(cwick_layer_kind));
+    spec->mlp_dense = cwick_xmalloc((size_t)spec->num_hidden_layers * sizeof(bool));
+    int64_t n_lin = 0, n_full = 0, n_moe = 0, n_dense = 0;
+    for (int64_t i = 0; i < spec->num_hidden_layers; i++) {
+        char c = pattern[i];
+        if (c == 'M') {
+            spec->layers[i] = CWICK_LAYER_KDA;   /* GDP linear attention */
+            spec->mlp_dense[i] = true;           /* filled by the next char */
+            n_lin++;
+        } else if (c == '*') {
+            spec->layers[i] = CWICK_LAYER_DSA;   /* sparse full attention */
+            spec->mlp_dense[i] = true;
+            n_full++;
+        } else if (c == '-') {
+            /* FFN sublayer: belongs to the previous mixer in vLLM's block
+             * model, but here it occupies its own layers.N slot. */
+            spec->layers[i] = CWICK_LAYER_MLA;   /* no mixer of its own */
+            spec->mlp_dense[i] = true;
+            n_dense++;
+        } else if (c == 'E') {
+            spec->layers[i] = CWICK_LAYER_MLA;
+            spec->mlp_dense[i] = false;          /* MoE FFN */
+            n_moe++;
+        } else {
+            cwick_error_set(err, CWICK_ERR_CONTRACT,
+                            "NemoChonk bad pattern char '%c' at layer %lld",
+                            c, (long long)i);
+            return CWICK_ERR_CONTRACT;
+        }
+    }
+    spec->kda_layers = n_lin;
+    spec->dsa_layers = n_full;
+    spec->mla_layers = n_dense + n_moe;   /* FFN-only slots, no KV cache */
+    spec->n_dense_layers = n_dense;
+    spec->n_sparse_layers = n_moe;
+    spec->num_nextn_predict_layers =
+        cwick_json_int(cwick_json_get(cwick_json_get(root, "mtp"), "n_layers"), 0);
+
+    /* Stop set: Tekken v15 uses </s> (id 2) and the <|end_of_turn|>-style
+     * control ids.  The renderer emits </s> to close an assistant turn. */
+    spec->eos_token_id = NC_TOK_EOS;
+    spec->bos_token_id = NC_TOK_BOS;
+    spec->pad_token_id = NC_TOK_PAD;
+    spec->n_eos = 1;
+    spec->eos_ids[0] = NC_TOK_EOS;
+#undef NCREQ
+    return CWICK_OK;
+}
+
 /* Qwen3.5 text geometry. Every field here is read because the loader and the
  * budget code need it; the layer mix is recorded so a caller can tell how many
  * layers keep a KV cache and how many keep a recurrence state instead. */
@@ -903,6 +1111,19 @@ cwick_status cwick_model_spec_load(const char *path, cwick_model_spec *spec,
     json_value *root = cwick_json_parse(text, len, err);
     free(text);
     if (!root) return CWICK_ERR_PARSE;
+
+    /* NemoChonk ships a flat params.json with no `model_type`.  Detect it by
+     * its three signature blocks before the generic model_type gate below,
+     * which would otherwise reject it as "missing model_type". */
+    if (cwick_json_get(root, "hybrid_layer_pattern") &&
+        cwick_json_get(root, "gdp") && cwick_json_get(root, "moe") &&
+        cwick_json_get(root, "vision_encoder")) {
+        snprintf(spec->model_type, sizeof(spec->model_type), "%s",
+                 "nemochonk_nano");
+        cwick_status st = nc_spec_fill(root, spec, err);
+        cwick_json_free(root);
+        return st;
+    }
 
     /* Unwrap a nested text_config if present (K3-style configs). */
     json_value *cfg = root;
@@ -1313,6 +1534,10 @@ void cwick_model_spec_free(cwick_model_spec *spec) {
     if (spec->mlp_dense) {
         free(spec->mlp_dense);
         spec->mlp_dense = NULL;
+    }
+    if (spec->layer_pattern) {
+        free(spec->layer_pattern);
+        spec->layer_pattern = NULL;
     }
 }
 

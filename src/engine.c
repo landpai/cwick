@@ -24,6 +24,7 @@
 #include "mem.h"
 #include "metrics.h"
 #include "util.h"
+#include "models.h"
 #include "pfx.h"
 #include "ds_engine.h"
 #include "mm_engine.h"
@@ -31,6 +32,7 @@
 #include "q4_engine.h"
 #include "ik_engine.h"
 #include "ik_prompt.h"
+#include "nc_engine.h"
 #include "wemm_engine.h"
 #include "wemm_media.h"
 #include "sample.h"
@@ -87,6 +89,9 @@ struct cwick_engine {
      * checkpoint is qwen4_moe. It carries its own mmap and recurrent state;
      * the vision tower is shared with WeMM through a compatible shim. */
     q4_engine *q4;
+    /* NemoChonk-Nano backend. Resident fused engine with no spine and no
+     * expert stream, much like `ik`; non-NULL exactly for nemochonk_nano. */
+    nc_engine *nc;
     wemm_engine *wemm;
     cwick_spine spine;
     /* `spine` is embedded, not allocated, so a second engine can share the
@@ -274,6 +279,7 @@ void cwick_engine_set_think_budget(cwick_engine *eng, int64_t budget,
         if (eng->q4) eng->q4->ctx.think_budget = -1;
         if (eng->ik) eng->ik->ctx.think_budget = -1;
         if (eng->wemm) eng->wemm->ctx.think_budget = -1;
+        if (eng->nc) eng->nc->ctx.think_budget = -1;
         return;
     }
     eng->think_budget = budget;
@@ -321,6 +327,12 @@ void cwick_engine_set_think_budget(cwick_engine *eng, int64_t budget,
         eng->wemm->ctx.think_close_id = close_id;
         eng->wemm->ctx.think_open_at_start = open_at_start;
     }
+    if (eng->nc) {
+        eng->nc->ctx.think_budget = budget;
+        eng->nc->ctx.think_open_id = open_id;
+        eng->nc->ctx.think_close_id = close_id;
+        eng->nc->ctx.think_open_at_start = open_at_start;
+    }
 }
 
 void cwick_engine_set_think_closed_at_start(cwick_engine *eng, bool closed) {
@@ -330,6 +342,7 @@ void cwick_engine_set_think_closed_at_start(cwick_engine *eng, bool closed) {
     if (eng->q4) eng->q4->ctx.think_closed_at_start = closed;
     if (eng->ik) eng->ik->ctx.think_closed_at_start = closed;
     if (eng->wemm) eng->wemm->ctx.think_closed_at_start = closed;
+    if (eng->nc) eng->nc->ctx.think_closed_at_start = closed;
 }
 
 cwick_status cwick_gen_window(int64_t pos, int64_t prompt_len,
@@ -422,6 +435,7 @@ void cwick_engine_set_decode_phase(cwick_engine *eng, const char *phase) {
     if (eng->q4) eng->q4->ctx.decode_phase = phase;
     if (eng->wemm) eng->wemm->ctx.decode_phase = phase;
     if (eng->ik) eng->ik->ctx.decode_phase = phase;
+    if (eng->nc) eng->nc->ctx.decode_phase = phase;
 }
 
 /* Wall clock helper: enough resolution to price a single decode step. */
@@ -526,6 +540,7 @@ void cwick_engine_set_stop(cwick_engine *eng, volatile int *stop) {
     if (eng->q4) eng->q4->ctx.stop = stop;
     if (eng->wemm) eng->wemm->ctx.stop = stop;
     if (eng->ik) eng->ik->ctx.stop = stop;
+    if (eng->nc) eng->nc->ctx.stop = stop;
 }
 
 void cwick_engine_set_abort_poll(cwick_engine *eng, bool (*poll)(void *),
@@ -557,6 +572,10 @@ void cwick_engine_set_abort_poll(cwick_engine *eng, bool (*poll)(void *),
         eng->ik->ctx.abort_poll = poll;
         eng->ik->ctx.abort_poll_user = user;
     }
+    if (eng->nc) {
+        eng->nc->ctx.abort_poll = poll;
+        eng->nc->ctx.abort_poll_user = user;
+    }
 }
 
 cwick_status cwick_engine_set_images(cwick_engine *eng, const float *embeds,
@@ -565,6 +584,9 @@ cwick_status cwick_engine_set_images(cwick_engine *eng, const float *embeds,
                                      cwick_error *err) {
     if (eng && eng->ik)
         return ik_engine_set_images(eng->ik, embeds, n_tokens,
+                                    image_tokens, n_images, err);
+    if (eng && eng->nc)
+        return nc_engine_set_images(eng->nc, embeds, n_tokens,
                                     image_tokens, n_images, err);
     cwick_error_set(err, CWICK_ERR_STATE, "this model has no vision tower");
     return CWICK_ERR_STATE;
@@ -575,6 +597,9 @@ int cwick_engine_vision_embed(cwick_engine *eng, const uint8_t *data, size_t len
                               int64_t *cols, cwick_error *err) {
     if (eng && eng->ik)
         return ik_engine_vision_embed(eng->ik, data, len, embeds, n_tokens,
+                                      rows, cols, err);
+    if (eng && eng->nc)
+        return nc_engine_vision_embed(eng->nc, data, len, embeds, n_tokens,
                                       rows, cols, err);
     cwick_error_set(err, CWICK_ERR_STATE, "this model has no vision tower");
     return -1;
@@ -587,7 +612,7 @@ cwick_status cwick_engine_prepare_images(cwick_engine *eng,
                                          cwick_error *err) {
     if (batch) memset(batch, 0, sizeof(*batch));
     cwick_error_clear(err);
-    if (!eng || !eng->ik || !batch || (n_images && !images) ||
+    if (!eng || (!eng->ik && !eng->nc) || !batch || (n_images && !images) ||
         n_images > IK_MAX_IMAGES || eng->spec.hidden_size <= 0) {
         cwick_error_set(err, n_images > IK_MAX_IMAGES ? CWICK_ERR_ARGUMENT
                                                      : CWICK_ERR_STATE,
@@ -599,7 +624,11 @@ cwick_status cwick_engine_prepare_images(cwick_engine *eng,
     }
     batch->image_tokens = (int64_t *)calloc(n_images ? n_images : 1,
                                             sizeof(int64_t));
-    if (!batch->image_tokens) abort();
+    batch->image_rows = (int64_t *)calloc(n_images ? n_images : 1,
+                                          sizeof(int64_t));
+    batch->image_cols = (int64_t *)calloc(n_images ? n_images : 1,
+                                          sizeof(int64_t));
+    if (!batch->image_tokens || !batch->image_rows || !batch->image_cols) abort();
     for (size_t i = 0; i < n_images; i++) {
         if (!images[i] || !*images[i]) {
             cwick_error_set(err, CWICK_ERR_ARGUMENT, "image %zu has no base64 data", i);
@@ -640,6 +669,8 @@ cwick_status cwick_engine_prepare_images(cwick_engine *eng,
         batch->embeds = all;
         batch->n_tokens += nt;
         batch->image_tokens[i] = nt;
+        batch->image_rows[i] = rows;
+        batch->image_cols[i] = cols;
     }
     batch->n_images = n_images;
     return CWICK_OK;
@@ -652,12 +683,18 @@ void cwick_image_batch_free(cwick_image_batch *batch) {
     if (!batch) return;
     free(batch->embeds);
     free(batch->image_tokens);
+    free(batch->image_rows);
+    free(batch->image_cols);
     memset(batch, 0, sizeof(*batch));
 }
 
 cwick_status cwick_engine_image_token_id(cwick_engine *eng,
                                          const cwick_tokenizer *tok,
                                          uint32_t *id_out, cwick_error *err) {
+    if (eng && eng->nc) {
+        nc_engine_image_ids(eng->nc, id_out, NULL, NULL);
+        return CWICK_OK;
+    }
     if (!eng || !eng->ik) {
         cwick_error_set(err, CWICK_ERR_STATE, "this model has no vision tower");
         return CWICK_ERR_STATE;
@@ -672,6 +709,20 @@ cwick_status cwick_engine_image_token_id(cwick_engine *eng,
         return CWICK_ERR_ARGUMENT;
     }
     return CWICK_OK;
+}
+
+void cwick_engine_image_token_ids(const cwick_engine *eng, uint32_t *image,
+                                  uint32_t *break_id, uint32_t *end_id) {
+    if (image) *image = 0;
+    if (break_id) *break_id = 0;
+    if (end_id) *end_id = 0;
+    if (eng && eng->nc) {
+        nc_engine_image_ids(eng->nc, image, break_id, end_id);
+        return;
+    }
+    /* Inkling uses one placeholder per image and no row markers. */
+    if (image && eng && eng->ik && eng->ik->m.c.image_token_id > 0)
+        *image = (uint32_t)eng->ik->m.c.image_token_id;
 }
 
 cwick_status cwick_expand_image_placeholders(const uint32_t *ids, int64_t n_ids,
@@ -732,6 +783,71 @@ cwick_status cwick_expand_image_placeholders(const uint32_t *ids, int64_t n_ids,
     return CWICK_OK;
 }
 
+cwick_status cwick_expand_nc_image_placeholders(const uint32_t *ids, int64_t n_ids,
+                                                uint32_t image_token_id,
+                                                uint32_t break_token_id,
+                                                uint32_t end_token_id,
+                                                const cwick_image_batch *batch,
+                                                uint32_t **out, int64_t *n_out,
+                                                cwick_error *err) {
+    if (out) *out = NULL;
+    if (n_out) *n_out = 0;
+    if (!ids || !batch || !out || !n_out || batch->n_images > IK_MAX_IMAGES) {
+        cwick_error_set(err, CWICK_ERR_ARGUMENT, "invalid NemoChonk image input");
+        return CWICK_ERR_ARGUMENT;
+    }
+    int64_t total = 0;
+    for (size_t i = 0; i < batch->n_images; i++) {
+        int64_t nt = batch->image_tokens ? batch->image_tokens[i] : 0;
+        int64_t rows = batch->image_rows ? batch->image_rows[i] : 0;
+        int64_t cols = batch->image_cols ? batch->image_cols[i] : 0;
+        if (nt <= 0 || nt > 16384) {
+            cwick_error_set(err, CWICK_ERR_ARGUMENT, "invalid image token span");
+            return CWICK_ERR_ARGUMENT;
+        }
+        if (rows <= 0 || cols <= 0) { rows = 1; cols = nt; }
+        if (rows * cols != nt || rows > nt) {
+            cwick_error_set(err, CWICK_ERR_ARGUMENT,
+                            "image token grid %lldx%lld does not match %lld embeddings",
+                            (long long)rows, (long long)cols, (long long)nt);
+            return CWICK_ERR_ARGUMENT;
+        }
+        total += nt + rows;
+    }
+    int64_t places = 0;
+    for (int64_t i = 0; i < n_ids; i++)
+        if (ids[i] == image_token_id) places++;
+    if ((size_t)places != batch->n_images) {
+        cwick_error_set(err, CWICK_ERR_ARGUMENT,
+                        "prompt has %lld image placeholders for %zu images",
+                        (long long)places, batch->n_images);
+        return CWICK_ERR_ARGUMENT;
+    }
+    uint32_t *expanded = (uint32_t *)malloc((size_t)(n_ids + total + 1) *
+                                            sizeof(uint32_t));
+    if (!expanded) abort();
+    int64_t w = 0, image = 0;
+    for (int64_t i = 0; i < n_ids; i++) {
+        if (ids[i] != image_token_id) {
+            expanded[w++] = ids[i];
+            continue;
+        }
+        int64_t nt = batch->image_tokens[image];
+        int64_t rows = batch->image_rows ? batch->image_rows[image] : 1;
+        int64_t cols = batch->image_cols ? batch->image_cols[image] : nt;
+        if (rows <= 0 || cols <= 0) { rows = 1; cols = nt; }
+        for (int64_t r = 0; r < rows; r++) {
+            for (int64_t c = 0; c < cols; c++) expanded[w++] = image_token_id;
+            expanded[w++] = (r == rows - 1) ? end_token_id : break_token_id;
+        }
+        (void)nt;
+        image++;
+    }
+    *out = expanded;
+    *n_out = w;
+    return CWICK_OK;
+}
+
 void cwick_engine_set_verbose(cwick_engine *eng, bool verbose) {
     if (eng) eng->verbose = verbose;
     if (eng && eng->ds) eng->ds->ctx.verbose = verbose;
@@ -740,6 +856,7 @@ void cwick_engine_set_verbose(cwick_engine *eng, bool verbose) {
     if (eng && eng->q4) eng->q4->ctx.verbose = verbose;
     if (eng && eng->ik) eng->ik->ctx.verbose = verbose;
     if (eng && eng->wemm) eng->wemm->ctx.verbose = verbose;
+    if (eng && eng->nc) eng->nc->ctx.verbose = verbose;
 }
 
 static bool engine_stopped(const cwick_engine *eng) {
@@ -2837,7 +2954,12 @@ cwick_status cwick_engine_new(const cwick_engine_options *opt, cwick_engine **ou
     eng->slot_id = opt->slot_id;
 
     char cfg[1152];
-    cwick_path_join(cfg, sizeof(cfg), opt->model_root, "config.json");
+    if (!cwick_model_config_path(opt->model_root, cfg, sizeof(cfg))) {
+        cwick_error_set(err, CWICK_ERR_IO, "no config.json or params.json in %s",
+                        opt->model_root);
+        cwick_engine_free(eng);
+        return CWICK_ERR_IO;
+    }
     cwick_status st = cwick_model_spec_load(cfg, &eng->spec, err);
     if (st != CWICK_OK) {
         cwick_engine_free(eng);
@@ -3091,6 +3213,40 @@ cwick_status cwick_engine_new(const cwick_engine_options *opt, cwick_engine **ou
                    (long long)eng->spec.num_experts_per_token,
                    (long long)eng->capacity,
                    cwick_gib(wemm_cache_bytes(&eng->wemm->m)));
+        *out = eng;
+        return CWICK_OK;
+    }
+
+    /* ---- NemoChonk-Nano: fully resident consolidated shards, 40 hybrid
+     * blocks. There is no spine, no expert stream and no separate vision
+     * engine here; nc_forward owns every scratch and cache buffer. */
+    if (strncmp(eng->spec.model_type, "nemochonk_nano", 14) == 0) {
+        int64_t want = opt->max_context > 0 ? opt->max_context
+                                            : next_capacity(&eng->spec, 0);
+        eng->nc = cwick_xmalloc(sizeof(nc_engine));
+        if (nc_engine_open(eng->nc, opt->model_root, &eng->spec, want, err) != 0) {
+            free(eng->nc);
+            eng->nc = NULL;
+            cwick_engine_free(eng);
+            return CWICK_ERR_STATE;
+        }
+        eng->capacity = eng->nc->capacity;
+        eng->nc->ctx.stop = opt->stop;
+        eng->nc->ctx.abort_poll = NULL;
+        eng->nc->ctx.abort_poll_user = NULL;
+        eng->nc->ctx.verbose = opt->verbose;
+        eng->nc->ctx.tag = eng->req_tag;
+        eng->nc->ctx.spec = &eng->spec;
+        eng->nc->smp = eng->smp;
+        eng->max_new = opt->max_new_tokens > 0 ? opt->max_new_tokens : 512;
+        CWICK_INFO("init", "NemoChonk-Nano engine ready: %s dim=%lld layers=%lld "
+                   "experts=%lld top-%lld context=%lld resident=%.2fGiB",
+                   eng->spec.model_type, (long long)eng->spec.hidden_size,
+                   (long long)eng->spec.num_hidden_layers,
+                   (long long)eng->spec.num_experts,
+                   (long long)eng->spec.num_experts_per_token,
+                   (long long)eng->capacity,
+                   cwick_gib((double)eng->nc->m.resident_bytes));
         *out = eng;
         return CWICK_OK;
     }
@@ -3576,6 +3732,7 @@ int64_t cwick_engine_pos(const cwick_engine *eng) {
     if (eng->q4) return eng->q4->pos;
     if (eng->wemm) return eng->wemm->pos;
     if (eng->ik) return eng->ik->pos;
+    if (eng->nc) return eng->nc->pos;
     return eng->pos;
 }
 
@@ -3616,6 +3773,11 @@ cwick_status cwick_engine_reset(cwick_engine *eng, cwick_error *err) {
     }
     if (eng->ik) {
         ik_engine_reset(eng->ik);
+        eng->pos = 0;
+        return CWICK_OK;
+    }
+    if (eng->nc) {
+        nc_engine_reset(eng->nc);
         eng->pos = 0;
         return CWICK_OK;
     }
@@ -3680,6 +3842,11 @@ void cwick_engine_free(cwick_engine *eng) {
         ik_engine_close(eng->ik);
         free(eng->ik);
         eng->ik = NULL;
+    }
+    if (eng->nc) {
+        nc_engine_close(eng->nc);
+        free(eng->nc);
+        eng->nc = NULL;
     }
     if (eng->q35) {
         q35_engine_close(eng->q35);
@@ -3784,6 +3951,7 @@ void cwick_engine_set_sampler(cwick_engine *eng, const cwick_sampler_cfg *cfg) {
     if (eng->mm) eng->mm->smp = eng->smp;
     if (eng->q4) eng->q4->smp = eng->smp;
     if (eng->ik) eng->ik->smp = eng->smp;
+    if (eng->nc) eng->nc->smp = eng->smp;
 }
 
 /* The seed for a generation. CWICK_SEED pins it (an A/B that wants the same
@@ -4351,6 +4519,7 @@ static cwick_status prefill_logits_at_impl(cwick_engine *eng,
         if (eng->q35) eng->q35->pos = start_pos;
         if (eng->q4) eng->q4->pos = start_pos;
         if (eng->ik) eng->ik->pos = start_pos;
+        if (eng->nc) eng->nc->pos = start_pos;
     }
 
     const bool report = eng->req_tag[0] != '\0';
@@ -4379,7 +4548,23 @@ static cwick_status prefill_logits_at_impl(cwick_engine *eng,
     }
 
     cwick_status st = CWICK_OK;
-    if (eng->mm) {
+    if (eng->nc) {
+        if (nc_engine_prefill(eng->nc, prompt, prompt_len, err) != CWICK_OK) {
+            st = CWICK_ERR_STATE;
+            goto done;
+        }
+        if (prompt_len == 0) {
+            uint32_t bos = (uint32_t)(eng->spec.bos_token_id >= 0
+                                          ? eng->spec.bos_token_id : 1);
+            if (nc_engine_step(eng->nc, bos, err) != CWICK_OK) {
+                st = CWICK_ERR_STATE;
+                goto done;
+            }
+        }
+        eng->pos = eng->nc->pos;
+        memcpy(logits_out, eng->nc->logits,
+               (size_t)eng->spec.vocab_size * sizeof(float));
+    } else if (eng->mm) {
         int32_t *ids = cwick_xmalloc((size_t)prompt_len * sizeof(int32_t));
         for (int64_t i = 0; i < prompt_len; i++) ids[i] = (int32_t)prompt[i];
         int64_t blocks = (prompt_len + MM_CHUNK - 1) / MM_CHUNK;
@@ -4545,7 +4730,7 @@ cwick_status cwick_engine_prefill_logits_with_images(
     cwick_engine *eng, const uint32_t *prompt, int64_t prompt_len,
     const cwick_image_batch *batch, float *logits_out, cwick_error *err) {
     cwick_error_clear(err);
-    if (!eng || !eng->ik || !batch || batch->n_images == 0 ||
+    if (!eng || (!eng->ik && !eng->nc) || !batch || batch->n_images == 0 ||
         !batch->embeds || batch->n_tokens <= 0) {
         cwick_error_set(err, CWICK_ERR_ARGUMENT,
                         "image prefill requires a resident model and non-empty image batch");
@@ -4558,11 +4743,18 @@ cwick_status cwick_engine_prefill_logits_with_images(
     if (st != CWICK_OK) return st;
     st = prefill_logits_at_impl(eng, prompt, prompt_len, 0, logits_out, false, err);
     if (st != CWICK_OK) return st;
-    if (eng->ik->m.img_used != eng->ik->m.img_tokens) {
+    if (eng->ik && eng->ik->m.img_used != eng->ik->m.img_tokens) {
         cwick_error_set(err, CWICK_ERR_ARGUMENT,
                         "prompt consumed %lld of %lld image embedding tokens",
                         (long long)eng->ik->m.img_used,
                         (long long)eng->ik->m.img_tokens);
+        return CWICK_ERR_ARGUMENT;
+    }
+    if (eng->nc && eng->nc->img_used != eng->nc->img_tokens) {
+        cwick_error_set(err, CWICK_ERR_ARGUMENT,
+                        "prompt consumed %lld of %lld image embedding tokens",
+                        (long long)eng->nc->img_used,
+                        (long long)eng->nc->img_tokens);
         return CWICK_ERR_ARGUMENT;
     }
     return CWICK_OK;
@@ -5085,6 +5277,9 @@ cwick_status cwick_engine_generate(cwick_engine *eng, const uint32_t *prompt,
     if (eng && eng->ik)
         return ik_engine_generate(eng->ik, prompt, prompt_len, max_new,
                                   keep_prompt, NULL, NULL, result, err);
+    if (eng && eng->nc)
+        return nc_engine_generate(eng->nc, prompt, prompt_len, max_new,
+                                  keep_prompt, NULL, NULL, result, err);
     return generate_impl(eng, prompt, prompt_len, max_new, keep_prompt,
                          NULL, NULL, result, err);
 }
@@ -5340,6 +5535,9 @@ cwick_status cwick_engine_generate_stream(cwick_engine *eng, const uint32_t *pro
                                     sink, user, result, err);
     if (eng && eng->ik)
         return ik_engine_generate(eng->ik, prompt, prompt_len, max_new, false,
+                                  sink, user, result, err);
+    if (eng && eng->nc)
+        return nc_engine_generate(eng->nc, prompt, prompt_len, max_new, false,
                                   sink, user, result, err);
     return generate_impl(eng, prompt, prompt_len, max_new, false,
                          sink, user, result, err);

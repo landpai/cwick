@@ -17,6 +17,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "nc_tok.h"
 #include "util.h"
 
 /* Wall clock in milliseconds (same helper the other modules keep locally). */
@@ -32,11 +33,18 @@ static cwick_status tokenizer_load_impl(const char *dir,
 
 void cwick_tokenizer_free(cwick_tokenizer *tok) {
     if (!tok) return;
-    for (size_t i = 0; i < tok->vocab_size; i++) free(tok->vocab[i].key);
+    /* The Tekken (NemoChonk) layout stores its whole vocabulary inside
+     * `tok->tekken` and sets vocab_size for reporting only: `vocab`, `merges`
+     * and the pair tables are never allocated. Guard every loop on the pointer
+     * so freeing a Tekken tokenizer does not walk a NULL array 262144 deep. */
+    if (tok->vocab)
+        for (size_t i = 0; i < tok->vocab_size; i++) free(tok->vocab[i].key);
     free(tok->vocab);
-    for (size_t i = 0; i < tok->merge_count; i++) free(tok->merges[i].pair);
+    if (tok->merges)
+        for (size_t i = 0; i < tok->merge_count; i++) free(tok->merges[i].pair);
     free(tok->merges);
-    for (size_t i = 0; i < tok->special_count; i++) free(tok->special[i].key);
+    if (tok->special)
+        for (size_t i = 0; i < tok->special_count; i++) free(tok->special[i].key);
     free(tok->special);
     free(tok->byte_to_id);
     free(tok->index);
@@ -44,6 +52,7 @@ void cwick_tokenizer_free(cwick_tokenizer *tok) {
     free(tok->pair_keys);
     free(tok->pair_rank);
     free(tok->pair_ab);
+    if (tok->tekken) nc_tok_free((nc_tok *)tok->tekken);
     free(tok);
 }
 
@@ -337,6 +346,19 @@ static cwick_status load_legacy_pair(cwick_tokenizer *tok, const char *dir,
 static cwick_status tokenizer_load_impl(const char *dir,
                                        const cwick_model_spec *spec,
                                        cwick_tokenizer *tok, cwick_error *err) {
+    /* NemoChonk ships a Tekken file (tekken.json) rather than a byte-level HF
+     * tokenizer; fail closed if it is missing instead of falling through to
+     * the byte fallback. */
+    if (spec && strncmp(spec->model_type, "nemochonk_nano", 14) == 0) {
+        nc_tok *t = nc_tok_load(dir, err);
+        if (!t) {
+            cwick_tokenizer_free(tok);
+            return err && err->status != CWICK_OK ? err->status : CWICK_ERR_IO;
+        }
+        tok->tekken = t;
+        tok->vocab_size = (size_t)nc_tok_vocab_size(t);
+        return CWICK_OK;
+    }
     char vpath[1152], mpath[1152];
     cwick_path_join(vpath, sizeof(vpath), dir, "tokenizer/vocab.json");
     cwick_path_join(mpath, sizeof(mpath), dir, "tokenizer/merges.txt");
@@ -928,6 +950,14 @@ cwick_status cwick_tokenizer_encode(const cwick_tokenizer *tok, const char *text
                                   uint32_t **ids_out, int64_t *n_out,
                                   cwick_error *err) {
     cwick_error_clear(err);
+    if (tok->tekken) {
+        uint32_t *ids = NULL;
+        int64_t n = 0;
+        nc_tok_encode_ext((const nc_tok *)tok->tekken, text, strlen(text), &ids, &n, 1);
+        *ids_out = ids;
+        *n_out = n;
+        return CWICK_OK;
+    }
     size_t len = strlen(text);
 
     if (tok->byte_fallback && tok->merge_count == 0) {
@@ -990,6 +1020,11 @@ static const char *piece_for_id(const cwick_tokenizer *tok, uint32_t id,
 cwick_status cwick_tokenizer_decode(const cwick_tokenizer *tok, const uint32_t *ids,
                                   int64_t n, char **out, cwick_error *err) {
     cwick_error_clear(err);
+    if (tok->tekken) {
+        size_t len = 0;
+        nc_tok_decode((const nc_tok *)tok->tekken, ids, n, out, &len);
+        return CWICK_OK;
+    }
     size_t cap = 256, len = 0;
     char *buf = cwick_xmalloc(cap + 1);
     for (int64_t i = 0; i < n; i++) {
@@ -1129,8 +1164,36 @@ static char *render_chat(const cwick_tokenizer *tok,
                          const cwick_chat_msg *msgs, size_t n,
                          const char *tools_block, const char *effort,
                          bool answer_at_once) {
-    (void)tok;
     strb b = {0};
+    if (tok && tok->tekken) {
+        /* Mistral Tekken v15: control tokens are real ids in tekken.json
+         * ([INST]=3, [/INST]=4, [SYSTEM_PROMPT]=17, ...), and the BPE might
+         * otherwise split their literal spelling into ordinary pieces.
+         * Render system content in its own block, then one [INST] turn per
+         * user message and the assistant's answer turns verbatim. */
+        strb_puts(&b, "<s>");
+        for (size_t i = 0; i < n; i++) {
+            const char *role = msgs[i].role ? msgs[i].role : "user";
+            if (strcmp(role, "system") == 0 || strcmp(role, "developer") == 0) {
+                strb_puts(&b, "[SYSTEM_PROMPT]");
+                strb_puts(&b, msgs[i].content ? msgs[i].content : "");
+                strb_puts(&b, "[/SYSTEM_PROMPT]");
+            } else if (strcmp(role, "assistant") == 0) {
+                strb_puts(&b, msgs[i].content ? msgs[i].content : "");
+                strb_puts(&b, "</s>");
+            } else if (strcmp(role, "tool") == 0) {
+                strb_puts(&b, "[TOOL_RESULTS]");
+                strb_puts(&b, msgs[i].content ? msgs[i].content : "");
+                strb_puts(&b, "[/TOOL_RESULTS]");
+            } else {
+                strb_puts(&b, "[INST]");
+                strb_puts(&b, msgs[i].content ? msgs[i].content : "");
+                strb_puts(&b, "[/INST]");
+            }
+        }
+        if (!b.p) b.p = cwick_xmalloc(1), b.p[0] = '\0';
+        return b.p;
+    }
     strb_puts(&b, "[gMASK]<sop>");
     strb_puts(&b, "<|system|>Reasoning Effort: ");
     strb_puts(&b, effort && *effort ? effort : "Max");

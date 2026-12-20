@@ -11,16 +11,17 @@ Deep documentation lives in `docs/`, where every page has an English `X.md` and 
 
 ## 1. What this is
 
-CWICK implements **twelve checkpoints** on Apple Silicon Macs: seven text/multimodal models
+CWICK implements **thirteen checkpoints** on Apple Silicon Macs: eight text/multimodal models
 (GLM-5.3-flash, DeepSeek-V4.1-Flash-1017, MiniMax-M3.1-Flash, Qwen3.5-9B,
-Qwen4-35B-A3B-FP8, Inkling-2-Mini and WeMM-Video-35BA3B) and five generation/speech pipelines
+Qwen4-35B-A3B-FP8, Inkling-2-Mini, WeMM-Video-35BA3B and
+NemoChonk-Nano-95B-A7B-Uncensored) and five generation/speech pipelines
 (MiniMax-H3-Image, MiniMax-H3, MiniMax-Music3, YuE2-3B and Sophon-Realtime-32B-Tag). One C
 binary reads its checkpoints without runtime conversion or pruning, with an
 OpenAI-compatible server, a single-page console, a model library and five H5 apps.
 The large text models keep their weights on the SSD and stream them; the dense and
 smaller multimodal models are resident.
 
-**One model is resident at a time across all twelve checkpoints.** Text/multimodal
+**One model is resident at a time across all thirteen checkpoints.** Text/multimodal
 checkpoints run whole: no pruning, no reduced top-k and no lowered precision. The
 resident model is reachable through the OpenAI-compatible APIs and, with `--jev`,
 `POST /v1/systemone`, which reads a typed decision from one prefill's distribution
@@ -31,12 +32,16 @@ Measured decode for GLM / DeepSeek / MiniMax is 3.63 / 2.78 / 1.48 tok/s
 (`--backend metal`, full API request). Qwen4's GPU single-step path measured
 34.34–34.97 tok/s over 800 tokens and 33.93 over 8000, with 838-token prefill at
 105.4 tok/s at the application boundary. WeMM and the other current measurements are
-recorded in `docs/PERF.md`; the WeMM figures are summarized in §3.
+recorded in `docs/PERF.md`; the WeMM figures are summarized in §3. NemoChonk-Nano streams
+its MXFP4 experts: on `--backend metal` it measures ~10–12 tok/s decode and ~34–45 tok/s
+prefill (a 490-token prompt in ≈13.6 s), with the CPU MXFP4 expert decode as the wall
+(`docs/NEMOCHONK*.md`).
 
 ## 2. Hard constraints (read before you touch anything — these are not suggestions)
 
-- **C only.** C11 plus seven Objective-C files (`src/metal_objc.m`, `src/q35_gpu.m`,
-  `src/h3_gpu.m`, `src/h3v_gpu.m`, `src/h3v_mp4.m`, `src/wemm_decode.m` and `src/qr.m`)
+- **C only.** C11 plus nine Objective-C files (`src/metal_objc.m`, `src/q35_gpu.m`,
+  `src/q4_gpu.m`, `src/h3_gpu.m`, `src/h3v_gpu.m`, `src/h3v_mp4.m`, `src/wemm_decode.m`,
+  `src/yue2_text.m` and `src/qr.m`)
   for Metal bridges, native media decode and QR codes. They link only macOS system
   frameworks (Accelerate / Metal / Foundation / CoreImage / ImageIO / CoreGraphics /
   CoreVideo / CoreMedia / VideoToolbox / AudioToolbox / AVFoundation) and system
@@ -44,7 +49,7 @@ recorded in `docs/PERF.md`; the WeMM figures are summarized in §3.
   runtime weight-conversion step; Music3 uses its prepared checkpoint layout. One-off
   verification tools are plain C too (`tools/*.c`); shell only drives the compiler and
   the runs.
-- **Twelve checkpoint paths**: seven text/multimodal backends and five generation/speech
+- **Thirteen checkpoint paths**: eight text/multimodal backends and five generation/speech
   pipelines share the process, sampler and server. Exactly one checkpoint or pipeline
   is resident; switching releases the old one before loading the new one. Each has its
   own loader, forward path and prompt or request contract. Adding one is another entry,
@@ -131,11 +136,19 @@ recorded in `docs/PERF.md`; the WeMM figures are summarized in §3.
     experts top-8, plus ViT and Whisper/Q-Former audio towers with native video decode.
     Text/image/audio/video share one ordered prompt path through Chat Completions,
     Responses, Anthropic Messages and System One.
+  - NemoChonk-Nano-95B-A7B-Uncensored: `nc_model.c` / `nc_forward.c` / `nc_engine.c` /
+    `nc_vision.c` / `nc_prompt.c` / `nc_tok.c` (+ `nc*.h`). Mistral-style 95B-A7B MoE with
+    MXFP4 experts decoded natively on NEON and BF16 elsewhere, plus a vision tower for
+    text+image, so it streams the packed experts instead of holding them resident
+    (`docs/NEMOCHONK*.md`). Its device GPU engine (`CWICK_NC_GPU_ENGINE`) is **opt-in and
+    must stay off** in production: it owns recurrent state the chunked prefill does not
+    seed, so enabling it makes image descriptions degrade and long "thinking" runs
+    degenerate into numbered headings plus foreign text. `start.sh nc` must not set it.
   - Generation/speech: MiniMax-H3-Image (`h3*.c/.m`, `/v1/images/generations` and
     `/v1/images/edits`), MiniMax-H3 (`h3v*.c/.m`, `/v1/videos`), MiniMax-Music3
     (`music.c`, `/v1/generate`), YuE2-3B (`yue2*.c/.m`, `/v1/generate`) and
     Sophon-Realtime-32B-Tag (`rt_*.c`, `/v1/realtime`). They occupy the same single
-    resident slot as the seven backends.
+    resident slot as the eight backends.
   Supporting a new checkpoint means a new loader + any required dequantisation + a
   new prompt or request contract + new kernels. **It is not a config change.**
 - **Quality rules are non-negotiable**: top-k comes from the checkpoint's own
@@ -152,8 +165,9 @@ recorded in `docs/PERF.md`; the WeMM figures are summarized in §3.
 
 ### ✅ Landed
 
-- Twelve checkpoints are wired end to end: seven text/multimodal backends (GLM, DeepSeek,
-  MiniMax-M3.1, Qwen3.5-9B, Qwen4-35B-A3B-FP8, Inkling-2-Mini and WeMM-Video-35BA3B) plus MiniMax-H3-Image,
+- Thirteen checkpoints are wired end to end: eight text/multimodal backends (GLM, DeepSeek,
+  MiniMax-M3.1, Qwen3.5-9B, Qwen4-35B-A3B-FP8, Inkling-2-Mini, WeMM-Video-35BA3B and
+  NemoChonk-Nano-95B-A7B-Uncensored) plus MiniMax-H3-Image,
   MiniMax-H3, MiniMax-Music3, YuE2-3B and Sophon-Realtime-32B-Tag. All use `/v1/models` and the
   same validated switch path; only one is resident at a time. DeepSeek is bit-exact
   across the verified chain; GLM gets a structural check from `doctor` (see
@@ -171,6 +185,15 @@ recorded in `docs/PERF.md`; the WeMM figures are summarized in §3.
   Completions, Responses, Anthropic Messages and System One. `start.sh wemm` selects
   131072 context; GQA/DeltaNet state is ≈5.06 GiB and measured RSS is ≈73.6 GiB on the
   128 GiB machine. Attachments are inline base64/data URLs; remote URLs fail closed.
+- NemoChonk-Nano-95B-A7B-Uncensored runs text+image through all four text interfaces plus
+  System One (`nc_*.c`): a 95B-A7B Mistral-style MoE with native MXFP4 experts on NEON and
+  BF16 elsewhere, streamed from SSD. `./start.sh nc` (8K context; the eight DSA layers keep
+  an f32 K/V row of 256 values per position) wires ≈58.9 GiB with no swap and comes up in
+  ≈21 s. Measured on `--backend metal`: prefill ≈34–45 tok/s (a 490-token prompt ≈13.6 s)
+  and decode ≈10–12 tok/s (~9.3 GB read per token against a ~110 GB/s ceiling). The device
+  GPU engine and GPU prefill GEMM are opt-in and OFF by default — they corrupt logits
+  (image noise, degenerate thinking); the CPU path is the correct one. Numbers, kernel A/B
+  and the Qwen4 comparison are in `docs/NEMOCHONK*.md`.
 - Qwen4-35B-A3B-FP8 runs whole (native FP8 experts + BF16 dense, no pruning or
   requantisation) through all four text interfaces plus System One. Its GPU
   single-step decode — one command buffer, serial encoder, zero-copy activations —
@@ -263,9 +286,11 @@ recorded in `docs/PERF.md`; the WeMM figures are summarized in §3.
   "will not serve it".
   Ten questions and 26 options are the deliberate differences (`docs/DECISIONS.md` §48).
 - Context: `--context` is KV capacity; `serve` defaults to 131072. `start.sh` uses
-  500000 for GLM, DeepSeek, WeMM and Qwen4, 32768 for MiniMax and Inkling, and 131072
-  for Qwen3.5 (MiniMax/Inkling KV is 2.3 KiB per position per layer, so 500K would be
-  64 GiB). Qwen4 accepts the 500000 setting but its effective ceiling is 262144.
+  500000 for GLM, DeepSeek, WeMM and Qwen4, 32768 for MiniMax and Inkling, 131072
+  for Qwen3.5, and 8192 for NemoChonk (MiniMax/Inkling KV is 2.3 KiB per position per
+  layer, so 500K would be 64 GiB; NemoChonk's eight DSA layers keep an f32 K/V row of 256
+  values per position, so 8K is 64 MiB). Qwen4 accepts the 500000 setting but its
+  effective ceiling is 262144.
 - Thinking depth: 关/低/中/高/超高/极致 → 0/512/2048/8192/16384/32768, and **the engine
   enforces the ceiling itself** (it writes the closing marker into both the output and the
   context when the budget is spent). **A request with no reasoning field defaults to 关**
@@ -288,9 +313,10 @@ recorded in `docs/PERF.md`; the WeMM figures are summarized in §3.
   checkpoint — per-layer is the only useful granularity, otherwise a single-block prompt
   prints nothing for minutes), decode reports `decode(thinking)` / `decode(content)` /
   `decode(tools)` separately on every per-step and periodic line. The phase hint is
-  pushed to all seven text/multimodal backends (`engine.c`: DS / MiniMax / Qwen3.5 /
-  Qwen4 / GLM / Inkling / WeMM), and the transition line also carries the finished phase's
-  rate. Qwen3.5's prompt ends with
+  pushed to all seven `engine.c`-hosted text/multimodal backends (`engine.c`: DS / MiniMax /
+  Qwen3.5 / Qwen4 / GLM / Inkling / WeMM); NemoChonk logs its own
+  `decode: step=… phase=…` line from `nc_engine.c`. The transition line also carries the
+  finished phase's rate. Qwen3.5's prompt ends with
   `<think>\n`, so its open marker is found in a 4-token window (§56). Qwen4 ships its
   own chat template (`encode_q4()`), distinct from Qwen3.5's — do not reuse one for
   the other (§179).
@@ -386,7 +412,7 @@ src/
   moe.c            routing + expert GEMV/GEMM
   sample.c         sampling (t<=0 argmax; top_k → top_p → draw, HF order)
   pfx.c            prefix-cache snapshots (KV checkpoints on disk)
-  models.c         model discovery + served aliases for all twelve checkpoints
+  models.c         model discovery + served aliases for all thirteen checkpoints
   tokenizer.c      BPE; log.c logging; logcap.c the ring behind /v1/logs
   mem.c / pool.c   memory and the NEON thread pool; prof.c phase timing (CWICK_PROFILE=1)
   metal*.c/.m      Metal kernels and the zero-copy arena
@@ -396,6 +422,8 @@ src/
   q4_*.c/.h/.m     Qwen4 native FP8 MoE backend, one-command-buffer GPU decode and shaders
   ik_*.c           Inkling loop MoE, packed experts, prompt and vision tower
   wemm_*.c/.h/.m   WeMM Qwen3.5-MoE, prompt/media, ViT, Whisper/Q-Former, native decode
+  nc_*.c/.h        NemoChonk-Nano-95B-A7B MoE: MXFP4 experts (NEON), chunked prefill,
+                   vision tower, prompt and Tekken tokenizer; device GPU engine opt-in
   h3*.c/.m         MiniMax-H3-Image pipeline
   h3v*.c/.m        MiniMax-H3 video pipeline and MP4 muxing
   music.c/.h       MiniMax-Music3 global/depth LM, flow DiT and Flow-VAE
@@ -411,11 +439,11 @@ web/              console source: index.html / app.js / app.css / login.html
 apps/             five H5 apps (tictactoe, kart, imagegen, teachme, music) + manifest.json
 models/           downloaded checkpoints (gitignored, scanned at startup)
 docs/             architecture, storage, performance, decisions, server, precision,
-                  DeepSeek port, image and realtime (each in English and Chinese)
+                  DeepSeek port, image, realtime and NemoChonk (each in English and Chinese)
 tests/test_cwick.c full regression suite
 tools/            standalone C probes: kernel benchmarks, layer tests, model runners;
                  musicprobe (Music3), wemmprobe and wemmmediaprobe (WeMM)
-start.sh          recommended entry point: prefix cache + web + LAN + seven text/model
+start.sh          recommended entry point: prefix cache + web + LAN + eight text/model
                   aliases + four pipeline dirs + password
 ```
 
@@ -423,6 +451,12 @@ start.sh          recommended entry point: prefix cache + web + LAN + seven text
 
 - **Run `make cwick` before judging a kernel's behaviour.** A stale binary has lied to this
   project more than once.
+- **Keep the build warning-free.** `make` must print **zero** warnings (it builds with
+  `-Wall -Wextra`). A new warning is a defect, not noise: fix it in the same change — cast
+  an unused parameter to `void`, drop dead variables/locals, make a pointer parameter
+  `const`, complete a struct initializer, or finish an `@available` guard. Never silence
+  it by deleting `-Wall`/`-Wextra` or by scattering `#pragma`s; do not land code that adds
+  warnings.
 - After touching `web/` or `apps/` you must run `make src/webui_embed.c && make cwick`,
   otherwise the binary still carries the old assets (404, or a page that never changes).
 - **One change at a time**, behind a flag that defaults off, so the comparison arm is the

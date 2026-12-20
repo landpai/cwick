@@ -347,7 +347,7 @@ static size_t g_tab_stride;      /* uint64s per (layer, table) */
  * at 2e4 instead of O(10). */
 static gb q4g_table(int layer, int which, const uint8_t *base,
                     const void *const *ptrs, int n, size_t unit) {
-    gb r = { g_tab_buf, 0 };
+    gb r = { g_tab_buf, 0, NULL, 0 };
     uint64_t *v = g_tab_host + ((size_t)layer * 6u + (size_t)which) *
                                g_tab_stride;
     for (int i = 0; i < n; i++)
@@ -865,7 +865,7 @@ static int enc_hc_mix(const q4g_layer *B, const gb *norm, const gb *down,
 /* One command-buffer boundary plus a weight check, for bisecting a write that
  * cannot happen on the host. Returns 0 when the flush or the reopen fails, so
  * callers can `if (!q4g_wcheck(...)) return 0;`. */
-static int q4g_wcheck(q4_model *m, const char *tag) {
+static int q4g_wcheck(const q4_model *m, const char *tag) {
     if (getenv("CWICK_Q4_GPU_REOPEN")) {
         /* Same points, encoder boundary instead of a command-buffer boundary. */
         if (!q35m_reopen()) return 0;

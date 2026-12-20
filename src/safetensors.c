@@ -355,6 +355,11 @@ cwick_status cwick_safetensors_open(const char *root, cwick_safetensors *saf,
         char alt[1152];
         cwick_path_join(alt, sizeof(alt), root,
                         "diffusion_pytorch_model.safetensors.index.json");
+        if (cwick_read_file(alt, &text, &len) != 0) {
+            /* Mistral-style sharded layout: consolidated-NNNNN-of-NNNNN. */
+            cwick_path_join(alt, sizeof(alt), root,
+                            "consolidated.safetensors.index.json");
+        }
         if (cwick_read_file(alt, &text, &len) == 0) {
             memcpy(idxpath, alt, sizeof(idxpath));
         } else {

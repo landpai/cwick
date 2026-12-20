@@ -32,6 +32,7 @@
 #include "pfx.h"
 #include "q35_prompt.h"
 #include "ik_prompt.h"
+#include "nc_prompt.h"
 #include "wemm_media.h"
 #include "wemm_prompt.h"
 #include "models.h"
@@ -496,7 +497,7 @@ static char *render_user(const jev_req *r, const jev_q *q) {
  * instead of being refused by this endpoint for a name it did not choose. */
 typedef enum {
     JEV_FAMILY_GLM = 0, JEV_FAMILY_DS = 1, JEV_FAMILY_MM = 2, JEV_FAMILY_Q35 = 3,
-    JEV_FAMILY_IK = 4, JEV_FAMILY_WEMM = 5
+    JEV_FAMILY_IK = 4, JEV_FAMILY_WEMM = 5, JEV_FAMILY_NC = 6
 } jev_family;
 
 static jev_family family_of(const cwick_model_spec *spec) {
@@ -505,6 +506,7 @@ static jev_family family_of(const cwick_model_spec *spec) {
     if (strncasecmp(t, "minimax", 7) == 0) return JEV_FAMILY_MM;
     if (strncasecmp(t, "qwen3_5", 7) == 0) return JEV_FAMILY_Q35;
     if (strncasecmp(t, "inkling2", 8) == 0) return JEV_FAMILY_IK;
+    if (strncasecmp(t, "nemochonk_nano", 14) == 0) return JEV_FAMILY_NC;
     /* Qwen4 shares WeMM's ChatML prompt and visual media pipeline. */
     if (strncasecmp(t, "wemm_qwen3_5_moe", 16) == 0 ||
         strncasecmp(t, "qwen4_moe", 9) == 0) return JEV_FAMILY_WEMM;
@@ -518,6 +520,7 @@ const char *jev_family_name(const cwick_model_spec *spec) {
     case JEV_FAMILY_Q35: return "qwen3_5";
     case JEV_FAMILY_IK: return "inkling2";
     case JEV_FAMILY_WEMM: return "wemm_qwen3_5_moe";
+    case JEV_FAMILY_NC: return "nemochonk_nano";
     default: return "glm";
     }
 }
@@ -551,6 +554,11 @@ void jev_adapter_default(const cwick_model_spec *spec, jev_adapter *out) {
         break;
     case JEV_FAMILY_WEMM:
         out->prompt = "wemm-chat-closed";
+        break;
+    case JEV_FAMILY_NC:
+        /* render_chat's Tekken branch closes [/INST] after the user turn; the
+         * next token is the answer slot the decision readout samples. */
+        out->prompt = "nemochonk-chat-closed";
         break;
     default:
         /* render_chat(..., answer_at_once=true): `<|assistant|><think></think>`. */
@@ -693,6 +701,34 @@ static cwick_status encode_prompt(const cwick_tokenizer *tok,
         cwick_status st = cwick_tokenizer_encode(tok, text, ids, n, err);
         free(text);
         return st;
+    }
+    case JEV_FAMILY_NC: {
+        json_value *msgs = messages_json(system, user, images, n_images,
+                                         audios, n_audios, videos, n_videos, err);
+        if (!msgs) return CWICK_ERR_PARSE;
+        char *nc_msgs = cwick_json_write(msgs);
+        cwick_json_free(msgs);
+        if (!nc_msgs) return CWICK_ERR_PARSE;
+        char **imgs = NULL;
+        size_t nimg = 0;
+        cwick_status st = nc_prompt_encode(tok, nc_msgs, NULL, NULL,
+                                           &imgs, &nimg, ids, n, err);
+        free(nc_msgs);
+        if (st != CWICK_OK) return st;
+        if (nimg != n_images) {
+            nc_prompt_free_images(imgs, nimg);
+            cwick_error_set(err, CWICK_ERR_ARGUMENT,
+                            "decision encoder returned %zu images for %zu inputs",
+                            nimg, n_images);
+            return CWICK_ERR_ARGUMENT;
+        }
+        if (encoded_images) {
+            *encoded_images = imgs;
+            if (n_encoded) *n_encoded = nimg;
+        } else {
+            nc_prompt_free_images(imgs, nimg);
+        }
+        return CWICK_OK;
     }
     default:
         return cwick_chat_encode_decision(tok, system, user, ids, n, err);
@@ -921,8 +957,10 @@ int jev_decide(cwick_engine *eng, const cwick_tokenizer *tok,
     }
 
     if ((req.n_images || req.n_audios || req.n_videos) &&
-        family_of(spec) != JEV_FAMILY_IK && family_of(spec) != JEV_FAMILY_WEMM) {
-        fail(err, errcap, "body media is supported only by Inkling-2-Mini or WeMM-Video-35BA3B");
+        family_of(spec) != JEV_FAMILY_IK && family_of(spec) != JEV_FAMILY_WEMM &&
+        family_of(spec) != JEV_FAMILY_NC) {
+        fail(err, errcap, "body media is supported only by Inkling-2-Mini, "
+                          "WeMM-Video-35BA3B or NemoChonk-Nano-95B-A7B");
         jev_req_free(&req);
         return -1;
     }
@@ -1101,12 +1139,22 @@ int jev_decide(cwick_engine *eng, const cwick_tokenizer *tok,
             fail(err, errcap, "cannot resolve image token: %s", cwick_error_message(&e));
             goto done;
         }
+        bool nc_grid = family_of(spec) == JEV_FAMILY_NC;
+        uint32_t nc_break = 0, nc_end = 0;
+        if (nc_grid) cwick_engine_image_token_ids(eng, &image_token_id,
+                                                  &nc_break, &nc_end);
         for (size_t qi = 0; qi < req.nq; qi++) {
             uint32_t *expanded = NULL;
             int64_t n_expanded = 0;
-            if (cwick_expand_image_placeholders(ids_all[qi], len_all[qi],
-                                                image_token_id, &image_batch,
-                                                &expanded, &n_expanded, &e) != CWICK_OK) {
+            cwick_status es = nc_grid
+                ? cwick_expand_nc_image_placeholders(ids_all[qi], len_all[qi],
+                                                     image_token_id, nc_break,
+                                                     nc_end, &image_batch,
+                                                     &expanded, &n_expanded, &e)
+                : cwick_expand_image_placeholders(ids_all[qi], len_all[qi],
+                                                  image_token_id, &image_batch,
+                                                  &expanded, &n_expanded, &e);
+            if (es != CWICK_OK) {
                 free(expanded);
                 fail(err, errcap, "question %s: %s", req.q[qi].name,
                      cwick_error_message(&e));

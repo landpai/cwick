@@ -788,6 +788,19 @@ static void test_auth_keys(void) {
     cwick_auth_free(a);
 }
 
+/* Poll the listener instead of sleeping a fixed time: on this machine the
+ * in-process server binds at ~1.3 s, past a 1 s sleep, which raced every HTTP
+ * case and made the suite flaky. */
+static int wait_server(int port) {
+    char buf[4096];
+    for (int i = 0; i < 120; i++) {
+        if (http_request(port, "GET", "/v1/models", NULL, buf, sizeof(buf)) == 0)
+            return 0;
+        usleep(80 * 1000);
+    }
+    return -1;
+}
+
 static void test_server(void) {
     char *root = make_tmpdir();
     cwick_error err;
@@ -812,7 +825,7 @@ static void test_server(void) {
     server_arg sa = { eng, port, NULL };
     pthread_t th;
     pthread_create(&th, NULL, server_thread, &sa);
-    usleep(1000 * 1000); /* let the listener come up */
+    wait_server(port);
 
     char out[65536];
     /* /v1/models */
@@ -1448,7 +1461,7 @@ static void test_store_per_app(void) {
     server_arg sa = { eng, port, dbdir };
     pthread_t th;
     pthread_create(&th, NULL, server_thread, &sa);
-    usleep(400 * 1000);
+    wait_server(port);
     CHECK(http_request(port, "PUT", "/v1/apps/alpha/state", put_a,
                        out, sizeof(out)) == 0 &&
           strstr(out, "200 OK") != NULL,
@@ -1489,7 +1502,7 @@ static void test_store_per_app(void) {
     server_arg sa2 = { eng, port, shared };
     pthread_t th2;
     pthread_create(&th2, NULL, server_thread, &sa2);
-    usleep(400 * 1000);
+    wait_server(port);
     CHECK(http_request(port, "PUT", "/v1/apps/alpha/state", put_a,
                        out, sizeof(out)) == 0,
           "per-app store: the shared layout still accepts writes");
@@ -2046,7 +2059,7 @@ static void test_server_control(void) {
     switch_arg sa = { eng, port, parent, &live };
     pthread_t th;
     pthread_create(&th, NULL, switch_server_thread, &sa);
-    usleep(400 * 1000);
+    wait_server(port);
 
     char out[65536];
     CHECK(http_request(port, "GET", "/v1/models", NULL, out, sizeof(out)) == 0,

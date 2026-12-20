@@ -44,6 +44,15 @@ static void cblas_sgemm_(int rows, int k, int cols, const float *a,
  * W is row-major [k, j] (torch linear layout).                        */
 /* ------------------------------------------------------------------ */
 
+void cwick_gemm_f32_nn(float *out, int64_t rows, int64_t k, int64_t cols,
+                      const float *a, const float *b) {
+    if (rows <= 0 || k <= 0 || cols <= 0) return;
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                (int)rows, (int)cols, (int)k,
+                1.0f, a, (int)k, b, (int)cols, 0.0f, out, (int)cols);
+}
+
+
 void cwick_gemm_f32(float *out, int64_t rows, int64_t k, int64_t cols,
                    const float *in, const float *w) {
     if (rows <= 0 || k <= 0 || cols <= 0) return;

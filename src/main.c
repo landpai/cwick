@@ -833,7 +833,9 @@ static int run_doctor(const char *root, bool verbose, bool deep,
     cwick_error err;
     cwick_error_clear(&err);
     char cfg[1152];
-    cwick_path_join(cfg, sizeof(cfg), root, "config.json");
+    if (!cwick_model_config_path(root, cfg, sizeof(cfg))) {
+        snprintf(cfg, sizeof(cfg), "%s/config.json", root);
+    }
     cwick_model_spec spec;
     cwick_status st = cwick_model_spec_load(cfg, &spec, &err);
     if (st != CWICK_OK) {

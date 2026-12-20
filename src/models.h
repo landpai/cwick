@@ -88,6 +88,14 @@ bool cwick_model_root_supported(const char *root, char *why, size_t whycap);
 bool cwick_model_music_manifest(const char *dir);
 bool cwick_model_music_complete(const char *dir);
 
+/* NemoChonk-style checkpoint: params.json + consolidated*.safetensors +
+ * tekken.json, with no HF config.json. True only when the whole layout is
+ * present (a half-downloaded directory is not advertised as loadable). */
+bool cwick_model_nc_root(const char *dir);
+/* The config file to load: <root>/config.json when present, else
+ * <root>/params.json when the directory is a complete nc checkpoint. */
+bool cwick_model_config_path(const char *root, char *out, size_t cap);
+
 /* Does `dir` look like a cwick checkpoint root? True when `config.json` sits
  * next to a converted `resident/tensors` tree or the released HF shards
  * (`model.safetensors.index.json` / `model.safetensors`). On success writes

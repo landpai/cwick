@@ -6,11 +6,11 @@
 
 **CWICK 在一台 Apple Silicon Mac 上跑完整、未剪枝的大模型。** 不是量化素描版，也不是蒸馏替身：整个 checkpoint，每个专家都在磁盘上，每个 token 都由模型自己决定。一个 C 二进制，没有第三方依赖，没有转换步骤，没有 Python——它按发布原样读取 checkpoint，并通过 OpenAI 兼容 API 提供服务。
 
-服务 `:8001` · `./cwick run` · [运行时架构](docs/ARCHITECTURE.zh-CN.md) · [逐相性能](docs/PERF.zh-CN.md) · [决策记录](docs/DECISIONS.zh-CN.md) · [服务端参考](docs/SERVER.zh-CN.md) · [存储分层](docs/STORAGE.zh-CN.md) · [开发交接](AGENTS.zh-CN.md)
+服务 `:8001` · `./cwick run` · [运行时架构](docs/ARCHITECTURE.zh-CN.md) · [逐相性能](docs/PERF.zh-CN.md) · [决策记录](docs/DECISIONS.zh-CN.md) · [服务端参考](docs/SERVER.zh-CN.md) · [存储分层](docs/STORAGE.zh-CN.md) · [NemoChonk 适配](docs/NEMOCHONK.zh-CN.md) · [开发交接](AGENTS.zh-CN.md)
 
 名字就是画面：灯芯是让一大块蜡持续燃烧的那根细线。这里的"蜡"是 SSD 上 18–475 GiB 的权重库，"灯芯"是每个 token 真正过总线的那几 GB。
 
-目前端到端支持十二个 checkpoint——不是一份设计上封闭的清单，但每一个都需要自己的加载器、反量化、模板渲染与内核。七个是文本/多模态模型，另外五个是图像、视频、两套音乐与语音管线：
+目前端到端支持十三个 checkpoint——不是一份设计上封闭的清单，但每一个都需要自己的加载器、反量化、模板渲染与内核。八个是文本/多模态模型，另外五个是图像、视频、两套音乐与语音管线：
 
 | 模型 | 磁盘占用 | 结构 | 为什么收它 |
 | --- | --- | --- | --- |
@@ -21,13 +21,14 @@
 | **Inkling-2-Mini** | ≈18.18 GiB，1 分片 | 24 个存储层，循环核心执行 3 轮，128 专家 top-8，NVFP4/MXFP8 + 视觉塔 | 完整文本+图像理解，打包专家以 18.19 GiB 常驻 |
 | **WeMM-Video-35BA3B** | ≈67.39 GiB，17 分片，完整 BF16 | Qwen3.5-MoE 文本骨干：40 层（30 层 Gated DeltaNet + 10 层 GQA），256 专家 top-8；27 层 ViT 视觉塔；Whisper + Q-Former 音频塔；原生视频解码 | 文本+图像+音频+视频理解 |
 | **Qwen4-35B-A3B-FP8** | ≈56 GiB，33 分片，路由专家 FP8 + 稠密部分 BF16 | 40 层：30 层线性注意力（Gated DeltaNet）+ 10 层全注意力，256 专家 top-8，超连接（count 4 / lowrank 256），PLE n-gram；视觉塔与 WeMM 共用同一份 Qwen-ViT | 文本+图像+视频理解；按发布原样整份运行原生 FP8 checkpoint |
+| **NemoChonk-Nano-95B-A7B-Uncensored** | ≈59 GiB，4 分片，专家 MXFP4 + 稠密 BF16 | Mistral 风格 95B-A7B MoE，打包 MXFP4 专家在 NEON 上原生解码、其余 BF16；8 层 DSA（每位置 256 值 f32 K/V 行）；视觉塔 | 文本+图像理解；打包专家从 SSD 流式读（`--backend metal` 实测 decode ≈10–12 tok/s、prefill ≈34–45 tok/s） |
 | **MiniMax-H3-Image** | ≈190 GiB，两棵树 | Qwen3-VL 条件器 → 50 层 DiT → 分块 ViT VAE | 文生图与图像编辑，走 OpenAI 图像接口 |
 | **MiniMax-H3** | ≈72 GiB 常驻（Ref2VA 子集） | 50 层 DiT（hidden 5376，24 个视频 latent）→ 分块视频 VAE + 音频 VAE → mp4 | 文生视频与参考图生视频，走异步 `/v1/videos` 任务接口 |
 | **MiniMax-Music3** | ≈27.01 GiB wired | Qwen3 global LM → RVQ depth decoder → flow DiT → Flow-VAE → 32 kHz stereo | 文生音乐与参考 latent 翻唱，走异步 `/v1/generate` 任务接口 |
 | **YuE2-3B** | ≈6.76 GiB BF16 + ≈0.49 GiB FP32 decoder | 28 层 Mixture-of-Transformers：ABC/codec AR → 64 通道 flow matching NAR → Oobleck VAE | 歌词/ABC 条件的纯音乐与带人声音乐，48 kHz stereo |
 | **Sophon-Realtime-32B-Tag** | ≈42 GiB | 64 层 FP8 thinker → talker → flow + HiFT，24 kHz | 全双工语音走 WebSocket，同一轮里边听边说 |
 
-十二个 checkpoint 共用一条铁律：**任何时刻只常驻一个模型**。图像、视频、音乐与语音管线和文本/多模态后端走同一个 `/v1/models/switch` 热切换，切换前先释放上一个管线。文本/多模态模型的质量铁律不可协商，且在加载期强制：**top-k 就是模型自己的 `num_experts_per_token`**（从不降低），专家从不剪枝，embedding 从不共享，分片缺失时直接失败，而不是悄悄跑一个小一点的模型。
+十三个 checkpoint 共用一条铁律：**任何时刻只常驻一个模型**。图像、视频、音乐与语音管线和文本/多模态后端走同一个 `/v1/models/switch` 热切换，切换前先释放上一个管线。文本/多模态模型的质量铁律不可协商，且在加载期强制：**top-k 就是模型自己的 `num_experts_per_token`**（从不降低），专家从不剪枝，embedding 从不共享，分片缺失时直接失败，而不是悄悄跑一个小一点的模型。
 
 # 目录
 
@@ -89,7 +90,7 @@
 
 - **Apple Silicon**，以 128 GiB 为设计点。规划器启动时读取本机内存，把上限设在它的 80%，常驻 spine 与 KV 缓存先从这里出，剩下的全给专家缓存，其余留在 SSD。稳态因此落在上限之下：`swap` 保持平，不会一路涨到几十 GB，压缩器也碰不到每个 token 都要访问的那些页。
 - **更小的 Mac** 走同一条路径——SSD 流式不是降级模式，它就是"模型比 RAM 大"时的运行方式。
-- **Metal** 加速 GLM、DeepSeek、Qwen3.5、Inkling-2-Mini、Qwen4 与 WeMM（专家 GEMV、批式投影、Inkling 打包专家、Qwen4 的批量专家与 lm_head；Qwen4 上 Metal 实测打平，不是 decode 收益），在 Apple Silicon 上就是默认后端，`--backend cpu` 强制走 CPU 路径。启动时它把 GPU 的 wired 内存上限提到 RAM 的 80%，并把推理状态（KV 缓存、索引器池、循环状态）锁成 wired——每个 token 都要碰的那些页既不被压缩也不被换出。住在 GPU arena 里的专家 blob 下一次 dispatch 直接绑定、不做拷贝，这正是统一内存在这里值得用的原因。H3 图像与视频 transformer 也用 Metal 张量核 GEMM；视频路径遇到不支持的形状可用 `CWICK_H3V_GPU=0` 逐次回退。MiniMax-M3.1 **文本**后端留在 CPU 线程池：它的内核在这些形状下实测**更慢**，数字在 [docs/DECISIONS.zh-CN.md](docs/DECISIONS.zh-CN.md)，而不是藏在一个开关后面。
+- **Metal** 加速 GLM、DeepSeek、Qwen3.5、Inkling-2-Mini、Qwen4、WeMM 与 NemoChonk（专家 GEMV、批式投影、Inkling 打包专家、Qwen4 的批量专家与 lm_head；Qwen4 上 Metal 实测打平，不是 decode 收益），在 Apple Silicon 上就是默认后端，`--backend cpu` 强制走 CPU 路径。启动时它把 GPU 的 wired 内存上限提到 RAM 的 80%，并把推理状态（KV 缓存、索引器池、循环状态）锁成 wired——每个 token 都要碰的那些页既不被压缩也不被换出。住在 GPU arena 里的专家 blob 下一次 dispatch 直接绑定、不做拷贝，这正是统一内存在这里值得用的原因。H3 图像与视频 transformer 也用 Metal 张量核 GEMM；视频路径遇到不支持的形状可用 `CWICK_H3V_GPU=0` 逐次回退。MiniMax-M3.1 **文本**后端留在 CPU 线程池：它的内核在这些形状下实测**更慢**，数字在 [docs/DECISIONS.zh-CN.md](docs/DECISIONS.zh-CN.md)，而不是藏在一个开关后面。
 - **不支持 NVIDIA 与 ROCm。** 这是为一类机器刻意做窄的引擎。
 
 ## 架构
@@ -105,6 +106,8 @@
         │              ├── Qwen3.5-9B     : q35_model.c  q35_prompt.c  q35_gpu.c
         │              ├── Inkling-2-Mini : ik.c  ik_engine.c  ik_prompt.c  ik_vision.c
         │              ├── Qwen4-35B-A3B-FP8 : q4_model.c  q4_forward.c  q4_engine.c
+        │              ├── NemoChonk-Nano-95B-A7B : nc_model.c  nc_forward.c  nc_engine.c
+        │              │        └── nc_vision.c  nc_prompt.c  nc_tok.c  (MXFP4 专家在 NEON)
         │              │        └── wemm_vision.c + wemm_media.c（共用 Qwen-ViT，图像+视频抽帧）
         │              └── WeMM-Video-35BA3B : wemm_model.c  wemm_engine.c  wemm_prompt.c
         │                       └── wemm_vision.c  wemm_audio.c  wemm_media.c  wemm_decode.m
@@ -132,14 +135,14 @@
 - **语言与依赖**：C11，外加几个 Objective-C 文件做 Metal 桥与原生媒体解码。链接的只有 macOS 系统框架——Accelerate、Metal、CoreImage、ImageIO、CoreGraphics、AVFoundation、AudioToolbox、CoreMedia、VideoToolbox——以及系统自带的 `sqlite3`。没有 Python，没有 BLAS，没有运行期转换步骤。语音的 `.pt` 张量由一个纯 C 的 zip/pickle 读取器（`rt_torch.c`）就地读取，任何 checkpoint 都不做格式转换。
 - **一个二进制，四个子命令**：`setup`（生成合成验证模型）、`run`（单条 prompt，或多条一起批解码）、`serve`（API 服务）、`doctor`（读一遍常驻字节并打印内存计划）。
 - **web 控制台是编译进去的**（`src/webui_embed.c`），所以 `--web` 不需要磁盘上的静态资源，也没有第二个进程；应用是 `apps/` 下的文件，由同一个服务端托管，状态进 sqlite。
-- **十二个 checkpoint 共用一条铁律：同一时刻只常驻一个模型。** 这是带宽决定，不是缺功能：两次生成会互相腰斩缓存。切到图像、视频、音乐或语音模型会先释放文本/多模态引擎，切回来再释放它。
+- **十三个 checkpoint 共用一条铁律：同一时刻只常驻一个模型。** 这是带宽决定，不是缺功能：两次生成会互相腰斩缓存。切到图像、视频、音乐或语音模型会先释放文本/多模态引擎，切回来再释放它。
 
 ## 快速开始
 
 ### 0. 前置条件
 
 - Apple Silicon 上的 macOS，以及 `clang`。别的都不要——内存设计点见[支持的硬件](#支持的硬件)。
-- 一个 checkpoint：文本/多模态模型要 ≈18 GiB（Qwen3.5 或 Inkling-2-Mini）、≈56 GiB（Qwen4）、≈67.39 GiB（WeMM）、≈233 GiB（MiniMax）、≈306 GiB（GLM）或 ≈475 GiB（DeepSeek）的空闲 SSD；图像模型 ≈190 GiB，视频模型常驻 ≈72 GiB（Ref2VA 子集，完整目录含两个分区），MiniMax-Music3 ≈27.01 GiB wired，YuE2-3B ≈6.76 GiB 加 ≈0.49 GiB 配套 decoder，语音模型 ≈42 GiB。全部按发布原样下载，没有转换步骤。
+- 一个 checkpoint：文本/多模态模型要 ≈18 GiB（Qwen3.5 或 Inkling-2-Mini）、≈56 GiB（Qwen4）、≈59 GiB（NemoChonk）、≈67.39 GiB（WeMM）、≈233 GiB（MiniMax）、≈306 GiB（GLM）或 ≈475 GiB（DeepSeek）的空闲 SSD；图像模型 ≈190 GiB，视频模型常驻 ≈72 GiB（Ref2VA 子集，完整目录含两个分区），MiniMax-Music3 ≈27.01 GiB wired，YuE2-3B ≈6.76 GiB 加 ≈0.49 GiB 配套 decoder，语音模型 ≈42 GiB。全部按发布原样下载，没有转换步骤。
 
 ### 1. 构建与测试
 
@@ -190,6 +193,14 @@ make test       # 验证套件：引擎、采样、前缀缓存、服务端、�
     --include '*.safetensors' '*.json' -j 2
 ```
 
+MXFP4 的文本+图像模型（Mistral 风格 MoE，从 SSD 流式读）可这样下载：
+
+```sh
+./download_model.sh OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored \
+    -o ./models/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored \
+    --include '*.safetensors' '*.json' 'tekken.json' -j 2
+```
+
 ### 3. 起服务
 
 ```sh
@@ -199,6 +210,7 @@ sh ./start.sh minimax          # MiniMax-M3.1-Flash，32K 上下文（KV 是 2.3
 sh ./start.sh qwen3.5-9b       # Qwen3.5-9B，128K 上下文（稠密 BF16，18 GiB 加载期即 wire 常驻）
 sh ./start.sh wemm            # WeMM-Video-35BA3B，131072 上下文，--backend metal
 sh ./start.sh qwen4           # Qwen4-35B-A3B-FP8，500K 上下文，--backend metal
+sh ./start.sh nc              # NemoChonk-Nano-95B-A7B，8192 上下文，--backend metal（CPU 前向）
 
 # Inkling-2-Mini 使用独立的多模态服务配置
 ./cwick serve --root ./models/thinkingmachines/Inkling-2-Mini \
@@ -453,7 +465,7 @@ cwick: 2026-10-29 21:53:15.215 [info +251.55s] [req 6] decode(content) 12/24 tok
 cwick: 2026-10-29 21:53:30.104 [info +266.44s] [req 6] POST /v1/chat/completions -> 200 in 12014.7ms prompt=201 completion=18 finish=stop think=12 tools=0 content=6
 ```
 
-decode 行会说明自己在数哪一段：`decode(thinking)`、`decode(content)` 或 `decode(tools)`。prefill 行没有这个区分，所以它报的是层号，token 数前面带 `~`——那是按完成的层数估出来的，不是数出来的。阶段切换会结算刚结束那一段的 token 数、耗时与速率（`decode phase: thinking -> content after 8 tokens (1.1s, 7.01 tok/s)`）；该状态会推给全部七个文本/多模态后端，所以进度行上的标签与切换行始终一致（DECISIONS §56）。
+decode 行会说明自己在数哪一段：`decode(thinking)`、`decode(content)` 或 `decode(tools)`。prefill 行没有这个区分，所以它报的是层号，token 数前面带 `~`——那是按完成的层数估出来的，不是数出来的。阶段切换会结算刚结束那一段的 token 数、耗时与速率（`decode phase: thinking -> content after 8 tokens (1.1s, 7.01 tok/s)`）；该状态会推给全部七个 `engine.c` 托管的文本/多模态后端（NemoChonk 由 `nc_engine.c` 自己打 `decode: step=… phase=…`），所以进度行上的标签与切换行始终一致（DECISIONS §56）。
 
 `--verbose` 增加每步细节和内存预算；`--trace` 还会打印渲染后的 prompt、输出和每次工具调用（默认关闭：它会把用户内容打到 stdout）。`Ctrl+C` 任何时候都能干净停下——生成中则在下一个 token 处中断，在飞请求得到 503，快照落盘，最后一行会说明。
 
@@ -862,6 +874,7 @@ Music3 的 condition encoder、DiT 与 vocoder 均和独立 PyTorch/MPS 参考�
 - [决策记录：试过什么、否决了什么、为什么](docs/DECISIONS.zh-CN.md)
 - [OpenAI 兼容服务端参考](docs/SERVER.zh-CN.md)——API、认证、应用、存储
 - [DeepSeek 后端](docs/DEEPSEEK-PORT.zh-CN.md)
+- [NemoChonk-Nano-95B-A7B 适配与实测](docs/NEMOCHONK.zh-CN.md)
 - [精度与各 checkpoint 的量化](docs/PRECISION.zh-CN.md)
 - [验证套件](tests/test_cwick.c)
 

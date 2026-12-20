@@ -157,6 +157,30 @@ typedef struct cwick_model_spec {
     bool *mlp_dense;                 /* per-layer: true=dense MLP, false=sparse MoE */
     int64_t n_dense_layers;
     int64_t n_sparse_layers;
+    /* NemoChonk-Nano (Mistral Large 5 hybrid): GDP linear attention (M),
+     * DSA sparse full attention (*), dense MLP (-) and routed MoE (E) blocks.
+     * The pattern has one character per decoder layer (length == n_layers):
+     * 'M'/'*' are mixers (linear / full), '-'/'E' are that mixer's FFN
+     * (dense / MoE). Wide residual keeps `num_residuals` parallel streams
+     * combined by per-stream read/write and retention logits. These slots
+     * are zero for every other architecture. */
+    char *layer_pattern;          /* length == num_hidden_layers */
+    int64_t num_residuals;        /* wide-residual stream count (3 here) */
+    float residual_max_forget;
+    int64_t num_householder;      /* GDP updates per token per key head */
+    int64_t gdp_qk_heads;
+    int64_t gdp_qk_head_dim;
+    int64_t gdp_v_heads;
+    int64_t gdp_v_head_dim;
+    int64_t vision_image_size;
+    int64_t vision_patch_size;
+    int64_t vision_layers;
+    int64_t vision_hidden;
+    int64_t vision_inter;
+    int64_t vision_heads;
+    int64_t vision_merge;
+    int64_t vision_image_token_id;
+    float routed_scale;          /* MoE output rescale (params.moe.routed_scale) */
 } cwick_model_spec;
 
 /* Parse + strictly validate config.json. Fails closed on any quality-
@@ -498,6 +522,9 @@ int cwick_metal_backend_active(void);
  * metrics `backend` label reports — "the device is up" and "the GPU is doing
  * the work" are different claims, and only the second one predicts tok/s. */
 int cwick_metal_gemv_on_gpu(void);
+/* True only for an explicit --backend metal (and Metal is usable). Lets a
+ * backend decide whether to repack its weights into GPU-aligned buffers. */
+int cwick_metal_explicit(void);
 int cwick_metal_gemv(const void *w_fp8, const float *scale_inv,
                     const float *x, float *out,
                     int64_t k, int64_t cols, int64_t ncb,
@@ -524,6 +551,74 @@ int cwick_metal_linear_bf16(const void *w_bf16, const float *x, float *out,
  * can differ from the CPU path in the last bits. */
 int cwick_metal_gemm_bf16(const void *w_bf16, const float *x, float *out,
                           uint32_t k, uint32_t n, uint32_t m);
+/* Batched BF16 MMA: land a sublayer's independent GEMMs in one command buffer.
+ * begin() returns NULL when Metal is off; an item the GPU cannot serve marks the
+ * batch bad; end() returns 0 (nothing written) so the caller redoes the group.
+ * add(): out[rows][cols] = x[rows][k] * w[cols][k]^T. */
+/* NemoChonk GPU engine Stage 1: causal conv1d on a device state buffer. Runs one
+ * conv step (shift, append x, K-tap dot, SiLU); updates `state_host` in place
+ * from the device buffer on return. 0 = unavailable (caller uses the CPU). */
+int cwick_metal_nc_conv_run(const void *w, float *state_host, const float *x,
+                            float *out, int64_t dim, int64_t K);
+/* Stage 1: one-token GDP delta recurrence on a device state buffer (ssm updated
+ * in place). 0 = unavailable. */
+int cwick_metal_nc_delta_run(float *ssm, float *acc, const float *q,
+                            const float *k, const float *v, const float *dec,
+                            const float *bet, const void *Alog, const void *dtb,
+                            int64_t nq, int64_t nv, int64_t HH, int64_t dk,
+                            int64_t dv);
+int cwick_metal_nc_gemv_run(const void *w, const float *x, float *out,
+                          int64_t k, int64_t cols);
+int cwick_metal_nc_dense_ffn(const void *w1, const void *w2, const float *x,
+                             float *out, int64_t H, int64_t I);
+int cwick_metal_nc_mxfp4_rows(const void *packed, const void *scale, const float *x,
+                              float *out, int64_t n, int64_t k);
+int cwick_metal_nc_router(const float *gate, const float *bias, int *ids,
+                          float *wts, int64_t E, int64_t topk, float rscale);
+int cwick_metal_nc_rmsnorm(const float *x, const void *w, float *out,
+                          int64_t nvec, int64_t H, float eps);
+int cwick_metal_nc_wide_read(const float *streams, int64_t nres, int64_t H,
+                             const float *rl, float *mix);
+int cwick_metal_nc_wide_write(float *streams, int64_t nres, int64_t H,
+                              const float *upd, const float *wl, const float *rtl, float mf);
+int cwick_metal_nc_moe_phaseA(const void *gate, const void *down, const void *sw1,
+                              const float *shortcut, const float *x,
+                              float *gate_host, float *lat_host,
+                              int64_t H, int64_t E, int64_t L, int64_t si);
+int cwick_metal_nc_moe_phaseB(const void *up, const void *sw2, const float *acc,
+                              float *out, int64_t H, int64_t L, int64_t si);
+/* Stage 5: persistent device engine + single-command-buffer GDP mixer. */
+typedef struct {
+    const void *wq, *wk, *wv, *wo, *wog, *wdec, *wbeta, *wqc, *wkc, *wvc;
+    const void *onorm, *Alog, *dtb;
+} cwick_nc_mixer_weights;
+void *cwick_metal_nc_engine_open(int64_t nblocks, int64_t H, int64_t qdim,
+                                 int64_t kdim, int64_t vdim, int64_t nq,
+                                 int64_t nv, int64_t HH, int64_t dk, int64_t dv);
+void cwick_metal_nc_engine_close(void *eng);
+void cwick_metal_nc_engine_reset(void *eng);
+int cwick_metal_nc_gdp_mixer(void *eng, int64_t blk,
+                             const cwick_nc_mixer_weights *w, float eps,
+                             float qscale, const float *x, float *out);
+/* Stage 2: whole GDP block (wide_read->rmsnorm->GDP->wide_write) in ONE command
+ * buffer, streams resident on device. read/attn/write/retention are the block's
+ * connection tensors (bf16). out_mo is the mixer output for compare/use. */
+int cwick_metal_nc_set_streams(void *eng, int64_t nres, const float *host);
+int cwick_metal_nc_get_streams(void *eng, float *host);
+int cwick_metal_nc_gdp_block(void *eng, int64_t blk, const cwick_nc_mixer_weights *w,
+                             const void *read_logit, const void *attn_norm,
+                             const void *write_logit, const void *retention,
+                             float eps, float qscale, float maxforget, float *out_mo);
+int cwick_metal_nc_l2norm_run(float *vec, int64_t heads, int64_t hd,
+                              float eps, float scale);
+int cwick_metal_nc_gate_run(float *t, const float *g, int64_t n);
+int cwick_metal_nc_grmsnorm_run(float *acc, const void *onorm, int64_t nv,
+                                int64_t dv, float eps);
+void *cwick_metal_gemm_bf16_batch_begin(void);
+int cwick_metal_gemm_bf16_batch_add(void *batch, const void *w_bf16,
+                                    const float *x, float *out,
+                                    int64_t k, int64_t cols, int64_t rows);
+int cwick_metal_gemm_bf16_batch_end(void *batch);
 
 /* Qwen4 full-attention prefill (flash-attention online softmax) for one layer.
  * qg is [n][2*H*HD] with q in the first HD slots of each head and its output
@@ -862,6 +957,9 @@ void cwick_gemm_int8(float *out, int64_t rows, int64_t k, int64_t cols,
                     const float *in, const int8_t *w, const uint16_t *scales);
 void cwick_gemm_f32(float *out, int64_t rows, int64_t k, int64_t cols,
                    const float *in, const float *w);
+/* out[rows][cols] = a[rows][k] @ b[k][cols]  (no transposes; b is [k][cols]). */
+void cwick_gemm_f32_nn(float *out, int64_t rows, int64_t k, int64_t cols,
+                      const float *a, const float *b);
 void cwick_gemm_fp8(float *out, int64_t rows, int64_t k, int64_t cols,
                    const float *in, const void *w_fp8, const float *scale_inv,
                    int64_t nrb, int64_t ncb);
@@ -1254,6 +1352,10 @@ typedef struct cwick_image_batch {
     float *embeds;
     int64_t n_tokens;
     int64_t *image_tokens;
+    /* Optional token grid per image, used by towers whose prompt needs row
+     * break / end markers (NemoChonk). Zero for models without a grid. */
+    int64_t *image_rows;
+    int64_t *image_cols;
     size_t n_images;
 } cwick_image_batch;
 
@@ -1268,12 +1370,25 @@ void cwick_image_batch_free(cwick_image_batch *batch);
 cwick_status cwick_engine_image_token_id(cwick_engine *eng,
                                          const cwick_tokenizer *tok,
                                          uint32_t *id_out, cwick_error *err);
+/* Image / row-break / row-end token ids for towers using a token grid. */
+void cwick_engine_image_token_ids(const cwick_engine *eng, uint32_t *image,
+                                  uint32_t *break_id, uint32_t *end_id);
 /* Replace each placeholder with its image's span of identical token IDs. */
 cwick_status cwick_expand_image_placeholders(const uint32_t *ids, int64_t n_ids,
                                              uint32_t image_token_id,
                                              const cwick_image_batch *batch,
                                              uint32_t **out, int64_t *n_out,
                                              cwick_error *err);
+/* NemoChonk's grid placeholder: each image row is `cols` image tokens plus a
+ * break token, and the last break is an end token. Embeddings stay packed in
+ * raster order, one per image token. */
+cwick_status cwick_expand_nc_image_placeholders(const uint32_t *ids, int64_t n_ids,
+                                                uint32_t image_token_id,
+                                                uint32_t break_token_id,
+                                                uint32_t end_token_id,
+                                                const cwick_image_batch *batch,
+                                                uint32_t **out, int64_t *n_out,
+                                                cwick_error *err);
 
 /* Ask the engine to snapshot the state right after its next prefill into
  * `out` (see pfx.h). `out == NULL` cancels. One capture per request: the
@@ -1469,6 +1584,7 @@ typedef struct cwick_tokenizer {
     int64_t *pair_ab;
     size_t pair_count;
     size_t pair_mask;
+    void *tekken;        /* nc_tok* for the Mistral Tekken layout, else NULL */
 } cwick_tokenizer;
 
 cwick_status cwick_tokenizer_load(const char *dir, const cwick_model_spec *spec,

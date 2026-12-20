@@ -87,6 +87,8 @@ bool cwick_model_served_alias(const char *root, char *out, size_t cap) {
         {"Inkling-2-Mini", "Inkling-2-Mini"},
         {"Qwen4-35B-A3B-FP8", "Qwen4-35B-A3B-FP8"},
         {"WeMM-Video-35BA3B", "WeMM-Video-35BA3B"},
+        {"NemoChonk-Nano-95B-A7B-Uncensored",
+         "NemoChonk-Nano-95B-A7B-Uncensored"},
         /* The Qwen3.5 hybrid's config.json carries a training-run artifact as
          * its inner model_type ("qwen3_5_text") — that string is the kernel
          * selector, not a name any client should have to guess. Its release
@@ -267,6 +269,56 @@ bool cwick_model_music_manifest(const char *dir) {
     return model_config_type_is(dir, "yue2");
 }
 
+/* NemoChonk layout: the checkpoint ships params.json, a consolidated
+ * safetensors index and its shards, and tekken.json at the root. Requiring
+ * all three keeps a partial download from being advertised as loadable. */
+bool cwick_model_nc_root(const char *dir) {
+    if (!dir || !*dir) return false;
+    char p[MAX_PATH];
+    if (snprintf(p, sizeof(p), "%s/params.json", dir) >= (int)sizeof(p) ||
+        !file_readable(p)) return false;
+    if (snprintf(p, sizeof(p), "%s/tekken.json", dir) >= (int)sizeof(p) ||
+        !file_readable(p)) return false;
+    if (snprintf(p, sizeof(p), "%s/consolidated.safetensors.index.json", dir) >=
+            (int)sizeof(p) || !file_readable(p)) return false;
+    /* Every shard named in the index must exist: a missing download is not a
+     * model that can be served. */
+    char *text = read_small_file(p, 32u << 20);
+    if (!text) return false;
+    bool ok = true, saw = false;
+    const char *cur = text;
+    while ((cur = strstr(cur, "\"consolidated-")) != NULL) {
+        cur++;
+        const char *end = strchr(cur, '"');
+        if (!end || (size_t)(end - cur) >= 256) { ok = false; break; }
+        char shard[256];
+        memcpy(shard, cur, (size_t)(end - cur));
+        shard[end - cur] = '\0';
+        char sp[MAX_PATH];
+        if (snprintf(sp, sizeof(sp), "%s/%s", dir, shard) >= (int)sizeof(sp) ||
+            !file_readable(sp)) { ok = false; break; }
+        saw = true;
+        cur = end + 1;
+    }
+    free(text);
+    return ok && saw;
+}
+
+bool cwick_model_config_path(const char *root, char *out, size_t cap) {
+    char p[MAX_PATH];
+    if (!root || !*root || !out || cap == 0) return false;
+    if (snprintf(p, sizeof(p), "%s/config.json", root) < (int)sizeof(p) &&
+        file_readable(p)) {
+        snprintf(out, cap, "%s/config.json", root);
+        return true;
+    }
+    if (cwick_model_nc_root(root)) {
+        snprintf(out, cap, "%s/params.json", root);
+        return true;
+    }
+    return false;
+}
+
 bool cwick_model_music_complete(const char *dir) {
     if (!cwick_model_music_manifest(dir)) return false;
     if (model_config_type_is(dir, "yue2")) {
@@ -310,7 +362,10 @@ bool cwick_model_dir_probe(const char *dir, char *id_out, size_t id_cap) {
     char cfg[MAX_PATH];
     if (snprintf(cfg, sizeof(cfg), "%s/config.json", dir) >= (int)sizeof(cfg))
         return false;
-    if (!file_readable(cfg)) return false;
+    const bool nc = !file_readable(cfg) && cwick_model_nc_root(dir);
+    if (!file_readable(cfg) && !nc) return false;
+    if (nc && id_out && id_cap) basename_of(dir, id_out, id_cap);
+    if (nc) return true;
 
     /* Weights: the converted tree, or the released HF shards. */
     char probe[MAX_PATH];
@@ -387,6 +442,10 @@ bool cwick_model_type_supported(const char *mt) {
     if (TYPE_HAS_PREFIX(mt, "inkling2")) return true;
     /* Qwen4-MoE-FP8 hybrid: Gated DeltaNet + QSA + hyper-connections + PLE. */
     if (TYPE_HAS_PREFIX(mt, "qwen4_moe")) return true;
+    /* NemoChonk-Nano: linear-attention (GDP) + sparse-attention hybrid MoE
+     * with a 3-stream wide residual and a Pixtral-style vision tower. */
+    if (strcmp(mt, "nemochonk_nano") == 0 ||
+        TYPE_HAS_PREFIX(mt, "nemochonk_nano")) return true;
     if (strcmp(mt, "glm5_next") == 0 ||
         strcmp(mt, "glm-5.3-flash") == 0) return true;
     /* Full-duplex speech: a listening decoder plus a speaking stack, driven by
@@ -412,6 +471,9 @@ bool cwick_model_root_supported(const char *root, char *why, size_t whycap) {
     }
     char *text = read_small_file(cfg, 1u << 20);
     if (!text) {
+        /* NemoChonk-style checkpoint: no config.json; the layout probe is the
+         * whole test and the build implements its architecture. */
+        if (cwick_model_nc_root(root)) return true;
         if (why && whycap) snprintf(why, whycap, "cannot read %s", cfg);
         return false;
     }

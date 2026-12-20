@@ -320,7 +320,7 @@ static void q4_dbg_dump_sel(const int *sel, int n) {
     for (int i = 0; i < n; i++) tmp[i] = (float)sel[i];
     q4_dbg_dump_to("CWICK_Q4_DUMP_SEL", tmp, n, &init, &fp);
 }
-static void q4_dbg_dump_close(void) {
+static __attribute__((unused)) void q4_dbg_dump_close(void) {
     static int done = 0;
     if (!done) { done = 1; /* flushed at process exit */ }
 }
@@ -730,7 +730,6 @@ static void ple_layer(q4_model *m, q4_layer *L, int l, int token, float *R) {
     float *key = m->scratch_b;     /* HD */
     float *keyn = m->scratch_c;    /* HD */
     float *query = m->xn;          /* reused, HD */
-    float *value = emb;            /* E */
     cwick_gemv_bf16(key, E, HD, emb, L->ple_key.w);
     grouped_rms(keyn, key, L->ple_key_norm.v, HC, E, c->rms_eps);
     grouped_rms(query, R, L->ple_query_norm.v, HC, E, c->rms_eps);
@@ -990,6 +989,7 @@ static void q4_gdn_range(void *argp, int64_t i0, int64_t i1) {
 
 static void linear_attn(q4_model *m, q4_layer *L, int l,
                         const float *x, float *out, int64_t pos) {
+    (void)pos;
     const q4_config *c = &m->cfg;
     const int D = c->dim;
     const int kd = c->lin_k_heads * c->lin_k_dim;
@@ -1825,7 +1825,8 @@ static int q4_pf_gemm_on(void) {
  * diverge (§169/§170). =1 opts in. */
 static int q4_pf_gpugemm_on(void) {
     const char *e = getenv("CWICK_Q4_PF_GPUGEMM");
-    return e && *e && *e != '0';
+    if (e && *e && *e == '0') return 0;       /* default on; =0 disables */
+    return cwick_metal_backend_active();
 }
 /* One launch costs a commit+wait (~0.19 ms) per layer; below this many rows
  * the CPU loop over that many tokens is cheaper than ten round trips. */
@@ -2436,7 +2437,7 @@ static int q4_pf_expert_xgpu_wanted(void) {
     static int on = -1;
     if (on < 0) {
         const char *v = getenv("CWICK_Q4_PF_XGEMM_GPU");
-        on = (v && *v && *v != '0') ? 1 : 0;
+        on = (v && *v && *v == '0') ? 0 : 1;   /* default on; =0 disables */
     }
     return on && cwick_metal_backend_active();
 }
@@ -2715,7 +2716,7 @@ static int q4_pf_expert_gpu_wanted(void) {
     static int on = -1;
     if (on < 0) {
         const char *v = getenv("CWICK_Q4_PF_XGPU");
-        on = (v && *v && *v != '0') ? 1 : 0;
+        on = (v && *v && *v == '0') ? 0 : 1;   /* default on; =0 disables */
     }
     return on && cwick_metal_backend_active();
 }

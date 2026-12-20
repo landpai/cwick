@@ -309,7 +309,10 @@ h3_model *h3_model_open(const char *root, cwick_error *err) {
      * weight page costs an SSD round trip inside the sampling loop. The text
      * encoder is read once per request and is deliberately left reclaimable:
      * wiring both checkpoints would ask for 124 GiB on a 128 GiB machine. */
-    if (cwick_env_true("CWICK_H3_WIRE")) {
+    /* Default ON; CWICK_H3_WIRE=0 (or false/off) disables. */
+    bool h3_wire = cwick_env_true("CWICK_H3_WIRE");
+    if (!getenv("CWICK_H3_WIRE")) h3_wire = true;
+    if (h3_wire) {
         uint64_t t0 = cwick_prof_ns();
         uint64_t got = cwick_safetensors_make_resident(&m->dit, NULL, 1);
         double ms = (double)(cwick_prof_ns() - t0) / 1e6;

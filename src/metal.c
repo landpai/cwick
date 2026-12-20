@@ -61,6 +61,9 @@ int cwick_metal_ik_packed_batch_add_bridge(void *batch, const void *packed,
                                           uint32_t k, uint32_t cols,
                                           uint32_t half, uint32_t format);
 int cwick_metal_ik_packed_batch_end_bridge(void *batch);
+void *cwick_metal_gemm_bf16_batch_begin_bridge(void);
+int cwick_metal_gemm_bf16_batch_add_bridge(void *vb, const void *w, const float *x, float *out, uint32_t k, uint32_t n, uint32_t m);
+int cwick_metal_gemm_bf16_batch_end_bridge(void *vb);
 void *cwick_metal_ik_pair_batch_begin_bridge(int slot);
 int cwick_metal_ik_pair_batch_add_bridge(void *batch,
         const void *w13, const void *s13, float g13,
@@ -157,6 +160,12 @@ int cwick_metal_gemv_on_gpu(void) {
     if (!metal_probe()) return 0;
     if (g_metal_selected == 1) return 1;
     return g_metal_wins == 1;   /* -1 = not timed yet: not yet on the GPU */
+}
+
+/* True only for an explicit `--backend metal`: the caller can use it to decide
+ * whether it is worth repacking weights into GPU-aligned resident buffers. */
+int cwick_metal_explicit(void) {
+    return g_metal_selected == 1 && metal_probe();
 }
 
 /* ------------------------------------------------------------------ */
@@ -506,6 +515,122 @@ int cwick_metal_bf16_batch_end(void *batch) {
 
 /* Wrap a resident mapping once so all tensors carved from it share one cached
  * no-copy view. The packed-expert batch refuses copied weights. */
+void *cwick_metal_gemm_bf16_batch_begin(void) {
+    if (!metal_probe()) return NULL;
+    return cwick_metal_gemm_bf16_batch_begin_bridge();
+}
+int cwick_metal_gemm_bf16_batch_add(void *vb, const void *w, const float *x,
+                                    float *out, int64_t k, int64_t cols,
+                                    int64_t rows) {
+    if (!vb || !w || !x || !out || k <= 0 || cols <= 0 || rows <= 0 ||
+        k > 0x7FFFFFFFl || cols > 0x7FFFFFFFl || rows > 0x7FFFFFFFl)
+        return 0;
+    return cwick_metal_gemm_bf16_batch_add_bridge(vb, w, x, out,
+                                                  (uint32_t)k, (uint32_t)cols,
+                                                  (uint32_t)rows);
+}
+int cwick_metal_gemm_bf16_batch_end(void *vb) {
+    return vb ? cwick_metal_gemm_bf16_batch_end_bridge(vb) : 0;
+}
+
+int cwick_metal_nc_dense_ffn_bridge(const void *w1, const void *w2,
+        const float *x, float *out, int64_t H, int64_t I);
+int cwick_metal_nc_dense_ffn(const void *w1, const void *w2, const float *x,
+                             float *out, int64_t H, int64_t I) {
+    if (!metal_probe()) return 0;
+    return cwick_metal_nc_dense_ffn_bridge(w1, w2, x, out, H, I);
+}
+int cwick_metal_nc_mxfp4_run(const void *pak, const void *scl, const float *x, float *out, int64_t n, int64_t k);
+int cwick_metal_nc_router_run(const float *gate, const float *bias, int *ids, float *wts, int64_t E, int64_t topk, float rscale);
+int cwick_metal_nc_wide_read_run(const float *streams, int64_t nres, int64_t H, const float *rl, float *mix);
+int cwick_metal_nc_rmsnorm_run(const float *x, const void *w, float *out, int64_t nvec, int64_t H, float eps);
+int cwick_metal_nc_rmsnorm(const float *x, const void *w, float *out, int64_t nvec, int64_t H, float eps) {
+    if (!metal_probe()) return 0; return cwick_metal_nc_rmsnorm_run(x, w, out, nvec, H, eps);
+}
+int cwick_metal_nc_wide_write_run(float *streams, int64_t nres, int64_t H, const float *upd, const float *wl, const float *rtl, float mf);
+int cwick_metal_nc_wide_read(const float *streams, int64_t nres, int64_t H, const float *rl, float *mix) {
+    if (!metal_probe()) return 0; return cwick_metal_nc_wide_read_run(streams, nres, H, rl, mix);
+}
+int cwick_metal_nc_wide_write(float *streams, int64_t nres, int64_t H, const float *upd, const float *wl, const float *rtl, float mf) {
+    if (!metal_probe()) return 0; return cwick_metal_nc_wide_write_run(streams, nres, H, upd, wl, rtl, mf);
+}
+int cwick_metal_nc_router(const float *gate, const float *bias, int *ids, float *wts, int64_t E, int64_t topk, float rscale) {
+    if (!metal_probe()) return 0;
+    return cwick_metal_nc_router_run(gate, bias, ids, wts, E, topk, rscale);
+}
+int cwick_metal_nc_mxfp4_rows(const void *packed, const void *scale, const float *x,
+                              float *out, int64_t n, int64_t k) {
+    if (!metal_probe()) return 0;
+    return cwick_metal_nc_mxfp4_run(packed, scale, x, out, n, k);
+}
+
+int cwick_metal_nc_moe_phaseA_bridge(const void *gate, const void *down, const void *sw1,
+        const float *shortcut, const float *x, float *gate_host, float *lat_host,
+        int64_t H, int64_t E, int64_t L, int64_t si);
+int cwick_metal_nc_moe_phaseB_bridge(const void *up, const void *sw2, const float *acc,
+        float *out, int64_t H, int64_t L, int64_t si);
+int cwick_metal_nc_moe_phaseA(const void *gate, const void *down, const void *sw1,
+        const float *shortcut, const float *x, float *gate_host, float *lat_host,
+        int64_t H, int64_t E, int64_t L, int64_t si) {
+    if (!metal_probe()) return 0;
+    return cwick_metal_nc_moe_phaseA_bridge(gate, down, sw1, shortcut, x, gate_host, lat_host, H, E, L, si);
+}
+int cwick_metal_nc_moe_phaseB(const void *up, const void *sw2, const float *acc,
+        float *out, int64_t H, int64_t L, int64_t si) {
+    if (!metal_probe()) return 0;
+    return cwick_metal_nc_moe_phaseB_bridge(up, sw2, acc, out, H, L, si);
+}
+
+int cwick_metal_nc_set_streams_bridge(void *eng, int64_t nres, const float *host);
+int cwick_metal_nc_get_streams_bridge(void *eng, float *host);
+int cwick_metal_nc_gdp_block_bridge(void *eng, int64_t blk, const void *wq,
+        const void *wk, const void *wv, const void *wo, const void *wog,
+        const void *wdec, const void *wbeta, const void *wqc, const void *wkc,
+        const void *wvc, const void *onorm, const void *Alog, const void *dtb,
+        const void *read_logit, const void *attn_norm, const void *write_logit,
+        const void *retention, float eps, float qscale, float maxforget, float *out_mo);
+int cwick_metal_nc_set_streams(void *eng, int64_t nres, const float *host) {
+    if (!metal_probe()) return 0; return cwick_metal_nc_set_streams_bridge(eng, nres, host);
+}
+int cwick_metal_nc_get_streams(void *eng, float *host) {
+    if (!metal_probe()) return 0; return cwick_metal_nc_get_streams_bridge(eng, host);
+}
+int cwick_metal_nc_gdp_block(void *eng, int64_t blk, const cwick_nc_mixer_weights *w,
+        const void *read_logit, const void *attn_norm, const void *write_logit,
+        const void *retention, float eps, float qscale, float maxforget, float *out_mo) {
+    if (!metal_probe() || !w) return 0;
+    return cwick_metal_nc_gdp_block_bridge(eng, blk, w->wq, w->wk, w->wv, w->wo,
+        w->wog, w->wdec, w->wbeta, w->wqc, w->wkc, w->wvc, w->onorm, w->Alog,
+        w->dtb, read_logit, attn_norm, write_logit, retention, eps, qscale, maxforget, out_mo);
+}
+
+void *cwick_metal_nc_engine_open_bridge(int64_t nblocks, int64_t H, int64_t qdim,
+        int64_t kdim, int64_t vdim, int64_t nq, int64_t nv, int64_t HH,
+        int64_t dk, int64_t dv);
+void cwick_metal_nc_engine_close_bridge(void *eng);
+int cwick_metal_nc_gdp_mixer_bridge(void *eng, int64_t blk, const void *wq,
+        const void *wk, const void *wv, const void *wo, const void *wog,
+        const void *wdec, const void *wbeta, const void *wqc, const void *wkc,
+        const void *wvc, const void *onorm, const void *Alog, const void *dtb,
+        float eps, float qscale, const float *x, float *out);
+
+void *cwick_metal_nc_engine_open(int64_t nblocks, int64_t H, int64_t qdim,
+        int64_t kdim, int64_t vdim, int64_t nq, int64_t nv, int64_t HH,
+        int64_t dk, int64_t dv) {
+    if (!metal_probe()) return NULL;
+    return cwick_metal_nc_engine_open_bridge(nblocks, H, qdim, kdim, vdim, nq, nv, HH, dk, dv);
+}
+void cwick_metal_nc_engine_close(void *eng) { cwick_metal_nc_engine_close_bridge(eng); }
+void cwick_metal_nc_engine_reset_bridge(void *eng);
+void cwick_metal_nc_engine_reset(void *eng) { if (eng) cwick_metal_nc_engine_reset_bridge(eng); }
+int cwick_metal_nc_gdp_mixer(void *eng, int64_t blk, const cwick_nc_mixer_weights *w,
+        float eps, float qscale, const float *x, float *out) {
+    if (!eng || !w) return 0;
+    return cwick_metal_nc_gdp_mixer_bridge(eng, blk, w->wq, w->wk, w->wv, w->wo,
+        w->wog, w->wdec, w->wbeta, w->wqc, w->wkc, w->wvc, w->onorm, w->Alog,
+        w->dtb, eps, qscale, x, out);
+}
+
 void cwick_metal_adopt(const void *base, size_t len) {
     if (base && len && metal_probe()) cwick_metal_adopt_bridge(base, len);
 }
@@ -528,7 +653,7 @@ int cwick_metal_ik_packed_batch_add(void *batch, const void *packed,
         half < 0 || half > cols || (k & 63) != 0 ||
         k > 0x7FFFFFFFl || cols > 0x7FFFFFFFl || half > 0x7FFFFFFFl)
         return 0;
-    if ((format != 1 && format != 2) ||
+    if ((format != 1 && format != 2 && format != 3) ||
         (format == 1 && half > 0 && (cols & 1) != 0))
         return 0;
     return cwick_metal_ik_packed_batch_add_bridge(

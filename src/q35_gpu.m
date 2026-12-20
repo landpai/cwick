@@ -181,7 +181,9 @@ int q35m_init(void) {
     /* Opt out with CWICK_MTL_NO_RESIDENCY=1 to re-measure the cost this
      * removes: without it the step still works, just an order of magnitude
      * slower as soon as it is split across command buffers. */
-    if (!getenv("CWICK_MTL_NO_RESIDENCY") && @available(macOS 15.0, *)) {
+    int res_ok = 0;
+    if (@available(macOS 15.0, *)) res_ok = 1;
+    if (!getenv("CWICK_MTL_NO_RESIDENCY") && res_ok) {
         MTLResidencySetDescriptor *rd =
             [[MTLResidencySetDescriptor alloc] init];
         rd.initialCapacity = 2048;

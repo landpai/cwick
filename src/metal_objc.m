@@ -97,6 +97,20 @@ static id<MTLComputePipelineState>  g_pso_v4;   // v3 slicing + arithmetic decod
 static id<MTLComputePipelineState>  g_pso_bf16; // resident BF16 linear GEMV
 static id<MTLComputePipelineState>  g_pso_ik_nvfp4;
 static id<MTLComputePipelineState>  g_pso_ik_mxfp8;
+static id<MTLComputePipelineState>  g_pso_ik_mxfp4;
+static id<MTLComputePipelineState>  g_pso_nc_conv;
+static id<MTLComputePipelineState>  g_pso_nc_delta;
+static id<MTLComputePipelineState>  g_pso_nc_l2norm;
+static id<MTLComputePipelineState>  g_pso_nc_gate;
+static id<MTLComputePipelineState>  g_pso_nc_grmsnorm;
+static id<MTLComputePipelineState>  g_pso_nc_gemv;
+static id<MTLComputePipelineState>  g_pso_nc_relu2;
+static id<MTLComputePipelineState>  g_pso_nc_add;
+static id<MTLComputePipelineState>  g_pso_nc_mxfp4;
+static id<MTLComputePipelineState>  g_pso_nc_router;
+static id<MTLComputePipelineState>  g_pso_nc_wide_read;
+static id<MTLComputePipelineState>  g_pso_nc_wide_write;
+static id<MTLComputePipelineState>  g_pso_nc_rmsnorm;
 static id<MTLComputePipelineState>  g_pso_ik_situ;
 /* DeepSeek's two weight formats: e2m1 with a 32-element e8m0 scale (routed and
  * shared experts) and bf16 with the same block scale (every dense projection).
@@ -433,6 +447,38 @@ static int cwick_metal_compile(void) {
         id<MTLFunction> ikmx_fn = [lib newFunctionWithName:@"kernel_cwick_ik_mxfp8_gemv"];
         if (ikmx_fn)
             g_pso_ik_mxfp8 = [g_dev newComputePipelineStateWithFunction:ikmx_fn error:&err];
+        id<MTLFunction> ikm4_fn = [lib newFunctionWithName:@"kernel_cwick_ik_mxfp4_gemv"];
+        if (ikm4_fn)
+            g_pso_ik_mxfp4 = [g_dev newComputePipelineStateWithFunction:ikm4_fn error:&err];
+        id<MTLFunction> nccv_fn = [lib newFunctionWithName:@"kernel_cwick_nc_conv"];
+        if (nccv_fn)
+            g_pso_nc_conv = [g_dev newComputePipelineStateWithFunction:nccv_fn error:&err];
+        id<MTLFunction> ncdl_fn = [lib newFunctionWithName:@"kernel_cwick_nc_delta"];
+        if (ncdl_fn)
+            g_pso_nc_delta = [g_dev newComputePipelineStateWithFunction:ncdl_fn error:&err];
+        id<MTLFunction> ncl2_fn = [lib newFunctionWithName:@"kernel_cwick_nc_l2norm"];
+        if (ncl2_fn) g_pso_nc_l2norm = [g_dev newComputePipelineStateWithFunction:ncl2_fn error:&err];
+        id<MTLFunction> ncg_fn = [lib newFunctionWithName:@"kernel_cwick_nc_gate"];
+        if (ncg_fn) g_pso_nc_gate = [g_dev newComputePipelineStateWithFunction:ncg_fn error:&err];
+        id<MTLFunction> ncgr_fn = [lib newFunctionWithName:@"kernel_cwick_nc_grmsnorm"];
+        if (ncgr_fn) g_pso_nc_grmsnorm = [g_dev newComputePipelineStateWithFunction:ncgr_fn error:&err];
+        id<MTLFunction> ncgv_fn = [lib newFunctionWithName:@"kernel_cwick_nc_gemv"];
+        if (ncgv_fn) g_pso_nc_gemv = [g_dev newComputePipelineStateWithFunction:ncgv_fn error:&err];
+        id<MTLFunction> ncrl_fn = [lib newFunctionWithName:@"kernel_cwick_nc_relu2"];
+        if (ncrl_fn) g_pso_nc_relu2 = [g_dev newComputePipelineStateWithFunction:ncrl_fn error:&err];
+        id<MTLFunction> ncad_fn = [lib newFunctionWithName:@"kernel_cwick_nc_add"];
+        if (ncad_fn) g_pso_nc_add = [g_dev newComputePipelineStateWithFunction:ncad_fn error:&err];
+        id<MTLFunction> ncm4_fn = [lib newFunctionWithName:@"kernel_cwick_nc_mxfp4"];
+        if (ncm4_fn) g_pso_nc_mxfp4 = [g_dev newComputePipelineStateWithFunction:ncm4_fn error:&err];
+        id<MTLFunction> ncr_fn = [lib newFunctionWithName:@"kernel_cwick_nc_router"];
+        if (ncr_fn) g_pso_nc_router = [g_dev newComputePipelineStateWithFunction:ncr_fn error:&err];
+        id<MTLFunction> ncwr_fn = [lib newFunctionWithName:@"kernel_cwick_nc_wide_read"];
+        if (ncwr_fn) g_pso_nc_wide_read = [g_dev newComputePipelineStateWithFunction:ncwr_fn error:&err];
+        id<MTLFunction> ncww_fn = [lib newFunctionWithName:@"kernel_cwick_nc_wide_write"];
+        if (ncww_fn) g_pso_nc_wide_write = [g_dev newComputePipelineStateWithFunction:ncww_fn error:&err];
+        id<MTLFunction> ncrn_fn = [lib newFunctionWithName:@"kernel_cwick_nc_rmsnorm"];
+        if (ncrn_fn) g_pso_nc_rmsnorm = [g_dev newComputePipelineStateWithFunction:ncrn_fn error:&err];
+
         id<MTLFunction> iksitu_fn = [lib newFunctionWithName:@"kernel_cwick_ik_situ"];
         if (iksitu_fn)
             g_pso_ik_situ = [g_dev newComputePipelineStateWithFunction:iksitu_fn error:&err];
@@ -1822,6 +1868,856 @@ static int bf16_gemm_mma_run(const void *w_bf16, const float *x, float *out,
     return 1;
 }
 
+/* ---- batched BF16 MMA ------------------------------------------------
+ * Land a sublayer's independent GEMMs in ONE command buffer: one commit+wait
+ * for the group instead of one per projection. Same MMA kernel and eligibility
+ * as cwick_metal_gemm_bf16; any item that cannot be served marks the batch bad
+ * and the caller redoes the group on the CPU. */
+typedef struct {
+    __unsafe_unretained id<MTLBuffer> wb;
+    size_t woff, xoff, ooff;
+    float *out;
+    size_t obytes;
+    uint32_t k, n, m;
+} gb_item;
+typedef struct {
+    size_t bx_cap, bo_cap, bx_used, bo_used;
+    int n, bad;
+    gb_item it[64];
+} gb_batch;
+static gb_batch g_gb;
+/* Strong globals: a buffer stored in a C struct field would be released when the
+ * local that created it goes out of scope (ARC does not retain id fields). */
+static id<MTLBuffer> g_gb_bx = nil, g_gb_bo = nil;
+
+static int gb_grow(id<MTLBuffer> __strong *buf, size_t *cap, size_t need,
+                   size_t keep) {
+    if (*buf && *cap >= need) return 1;
+    size_t want = *cap ? *cap : (1u << 20);
+    while (want < need) want *= 2;
+    id<MTLBuffer> nb = [g_dev newBufferWithLength:want
+                                         options:MTLResourceStorageModeShared];
+    if (!nb) return 0;
+    if (*buf && keep) memcpy(nb.contents, (*buf).contents, keep);
+    *buf = nb; *cap = want;
+    return 1;
+}
+
+void *cwick_metal_gemm_bf16_batch_begin_bridge(void) {
+    if (!g_pso_bf16_mma) return NULL;
+    g_gb.bx_used = g_gb.bo_used = 0;
+    g_gb.n = 0; g_gb.bad = 0;
+    return &g_gb;
+}
+
+int cwick_metal_gemm_bf16_batch_add_bridge(void *vb, const void *w,
+                                           const float *x, float *out,
+                                           uint32_t k, uint32_t n, uint32_t m) {
+    gb_batch *b = (gb_batch *)vb;
+    if (!b || b->bad || !w || !x || !out) return 0;
+    if (!g_pso_bf16_mma || (n % 64u) || m < 16u ||
+        ((uintptr_t)w & 7u) || ((uintptr_t)x & 15u) || b->n >= 64) {
+        b->bad = 1; return 0;
+    }
+    const size_t wbytes = (size_t)n * k * 2, xbytes = (size_t)m * k * 4;
+    const size_t obytes = (size_t)m * n * 4;
+    id<MTLBuffer> wbuf = nil; size_t woff = 0;
+    if (!arena_view(w, wbytes, &wbuf, &woff) &&
+        !view_of(w, wbytes, &wbuf, &woff)) { b->bad = 1; return 0; }
+    size_t xoff = (b->bx_used + 63u) & ~(size_t)63u;
+    size_t ooff = (b->bo_used + 63u) & ~(size_t)63u;
+    if (!gb_grow(&g_gb_bx, &b->bx_cap, xoff + xbytes, b->bx_used) ||
+        !gb_grow(&g_gb_bo, &b->bo_cap, ooff + obytes, b->bo_used)) {
+        b->bad = 1; return 0;
+    }
+    memcpy((char *)g_gb_bx.contents + xoff, x, xbytes);
+    gb_item *it = &b->it[b->n++];
+    it->wb = wbuf; it->woff = woff; it->xoff = xoff; it->ooff = ooff;
+    it->out = out; it->obytes = obytes; it->k = k; it->n = n; it->m = m;
+    b->bx_used = xoff + xbytes; b->bo_used = ooff + obytes;
+    return 1;
+}
+
+int cwick_metal_gemm_bf16_batch_end_bridge(void *vb) {
+    gb_batch *b = (gb_batch *)vb;
+    if (!b) return 0;
+    if (b->bad) return 0;
+    if (b->n == 0) return 1;
+    id<MTLCommandBuffer> cb = [g_queue commandBuffer];
+    if (!cb) return 0;
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (!enc) return 0;
+    [enc setComputePipelineState:g_pso_bf16_mma];
+    for (int i = 0; i < b->n; i++) {
+        gb_item *it = &b->it[i];
+        struct { uint32_t k, n, m, stride; } args = { it->k, it->n, it->m, it->k };
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        [enc setBuffer:it->wb offset:it->woff atIndex:1];
+        [enc setBuffer:g_gb_bx offset:it->xoff atIndex:2];
+        [enc setBuffer:g_gb_bo offset:it->ooff atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((it->n + 63u) / 64u,
+                                              ((NSUInteger)it->m + 63u) / 64u, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted || cb.error) return 0;
+    for (int i = 0; i < b->n; i++)
+        memcpy(b->it[i].out, (char *)g_gb_bo.contents + b->it[i].ooff,
+               b->it[i].obytes);
+    return 1;
+}
+
+int cwick_metal_nc_gemv_run(const void *w, const float *x, float *out,
+                          int64_t k, int64_t cols) {
+    if (!g_pso_nc_gemv || k <= 0 || cols <= 0) return 0;
+    @autoreleasepool {
+        size_t wb = (size_t)k * cols * 2, xb = (size_t)k * 4, ob = (size_t)cols * 4;
+        id<MTLBuffer> bw = [g_dev newBufferWithBytes:w length:wb options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bx = [g_dev newBufferWithBytes:x length:xb options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bo = [g_dev newBufferWithLength:ob options:MTLResourceStorageModeShared];
+        if (!bw || !bx || !bo) return 0;
+        id<MTLCommandBuffer> cb = [g_queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (!enc) return 0;
+        [enc setComputePipelineState:g_pso_nc_gemv];
+        [enc setBuffer:bw offset:0 atIndex:0];
+        [enc setBuffer:bx offset:0 atIndex:1];
+        [enc setBuffer:bo offset:0 atIndex:2];
+        uint32_t kv = (uint32_t)k, cv = (uint32_t)cols;
+        [enc setBytes:&kv length:4 atIndex:3];
+        [enc setBytes:&cv length:4 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)cols, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error) return 0;
+        memcpy(out, bo.contents, ob);
+    }
+    return 1;
+}
+
+/* ================= NemoChonk GPU engine context (Stage 5) =================
+ * Persistent device buffers for one-token scratch and per-block conv/ssm state;
+ * the whole GDP mixer is encoded into ONE command buffer with zero-copy weight
+ * binding. One commit+wait per block. */
+#define NC_MAXBLK 80
+typedef struct {
+    int64_t H, qdim, kdim, vdim, nq, nv, HH, dk, dv, nblocks;
+    id<MTLBuffer> xb, qb, kb, vb, decb, betb, gaccb, accb, ob;
+    id<MTLBuffer> convq[NC_MAXBLK], convk[NC_MAXBLK], convv[NC_MAXBLK], ssm[NC_MAXBLK];
+    id<MTLBuffer> streamsb; int64_t nres;
+} nc_engine_ctx;
+
+static int nc_bindw(const void *p, size_t bytes, id<MTLBuffer> __strong *buf, size_t *off) {
+    if (!p || !bytes) return 0;
+    return arena_view(p, bytes, buf, off) || view_of(p, bytes, buf, off);
+}
+static __attribute__((unused)) id<MTLBuffer> nc_scratch(id<MTLBuffer> __strong *b, size_t bytes) {
+    if (!*b || (*b).length < bytes) {
+        *b = [g_dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    }
+    return *b;
+}
+
+void *cwick_metal_nc_engine_open_bridge(int64_t nblocks, int64_t H, int64_t qdim,
+        int64_t kdim, int64_t vdim, int64_t nq, int64_t nv, int64_t HH,
+        int64_t dk, int64_t dv) {
+    if (!g_dev || !g_pso_nc_gemv || !g_pso_nc_conv || !g_pso_nc_delta) return NULL;
+    nc_engine_ctx *e = (nc_engine_ctx *)calloc(1, sizeof(nc_engine_ctx));
+    if (!e) return NULL;
+    e->H=H; e->qdim=qdim; e->kdim=kdim; e->vdim=vdim; e->nq=nq; e->nv=nv;
+    e->HH=HH; e->dk=dk; e->dv=dv; e->nblocks=nblocks>NC_MAXBLK?NC_MAXBLK:nblocks;
+    @autoreleasepool {
+        e->xb=[g_dev newBufferWithLength:H*4 options:MTLResourceStorageModeShared];
+        e->qb=[g_dev newBufferWithLength:qdim*4 options:MTLResourceStorageModeShared];
+        e->kb=[g_dev newBufferWithLength:kdim*4 options:MTLResourceStorageModeShared];
+        e->vb=[g_dev newBufferWithLength:vdim*4 options:MTLResourceStorageModeShared];
+        e->decb=[g_dev newBufferWithLength:nq*4 options:MTLResourceStorageModeShared];
+        e->betb=[g_dev newBufferWithLength:nq*HH*4 options:MTLResourceStorageModeShared];
+        e->gaccb=[g_dev newBufferWithLength:nv*dv*4 options:MTLResourceStorageModeShared];
+        e->accb=[g_dev newBufferWithLength:nv*dv*4 options:MTLResourceStorageModeShared];
+        e->ob=[g_dev newBufferWithLength:H*4 options:MTLResourceStorageModeShared];
+        for (int b=0;b<e->nblocks;b++){
+            e->convq[b]=[g_dev newBufferWithLength:(NSUInteger)(4*qdim)*4 options:MTLResourceStorageModeShared];
+            e->convk[b]=[g_dev newBufferWithLength:(NSUInteger)(4*kdim)*4 options:MTLResourceStorageModeShared];
+            e->convv[b]=[g_dev newBufferWithLength:(NSUInteger)(4*vdim)*4 options:MTLResourceStorageModeShared];
+            e->ssm[b]=[g_dev newBufferWithLength:(NSUInteger)(nv*dv*dk)*4 options:MTLResourceStorageModeShared];
+            memset(e->convq[b].contents,0,(size_t)4*qdim*4);
+            memset(e->convk[b].contents,0,(size_t)4*kdim*4);
+            memset(e->convv[b].contents,0,(size_t)4*vdim*4);
+            memset(e->ssm[b].contents,0,(size_t)nv*dv*dk*4);
+        }
+    }
+    return e;
+}
+void cwick_metal_nc_engine_close_bridge(void *eng) { if (eng) free(eng); }
+void cwick_metal_nc_engine_reset_bridge(void *eng) {
+    nc_engine_ctx *e=(nc_engine_ctx*)eng; if(!e) return;
+    for(int b=0;b<e->nblocks;b++){
+        memset(e->convq[b].contents,0,(size_t)4*e->qdim*4);
+        memset(e->convk[b].contents,0,(size_t)4*e->kdim*4);
+        memset(e->convv[b].contents,0,(size_t)4*e->vdim*4);
+        memset(e->ssm[b].contents,0,(size_t)e->nv*e->dv*e->dk*4);
+    }
+}
+
+/* encode the GDP mixer for block `blk` into one command buffer. Returns 1 if the
+ * GPU produced out (host array), 0 on any unmet precondition. Weights are BF16
+ * pointers bound zero-copy; wqc/wkc/wvc/onorm/Alog/dtb may be NULL. */
+int cwick_metal_nc_gdp_mixer_bridge(void *eng, int64_t blk, const void *wq,
+        const void *wk, const void *wv, const void *wo, const void *wog,
+        const void *wdec, const void *wbeta, const void *wqc, const void *wkc,
+        const void *wvc, const void *onorm, const void *Alog, const void *dtb,
+        float eps, float qscale, const float *x, float *out) {
+    nc_engine_ctx *e=(nc_engine_ctx*)eng;
+    if(!e||blk<0||blk>=e->nblocks||!wq||!wk||!wv||!wo) return 0;
+    @autoreleasepool {
+        id<MTLBuffer> bwq,bwk,bwv,bwo,bwog,bwdec,bwbeta,bwqc,bwkc,bwvc,bo_,bal,bdt;
+        size_t oq,ok,ov,oo,oog,odec,obeta,oqc,okc,ovc,oon,oal,odt;
+        if(!nc_bindw(wq,(size_t)e->qdim*e->H*2,&bwq,&oq)) return 0;
+        if(!nc_bindw(wk,(size_t)e->kdim*e->H*2,&bwk,&ok)) return 0;
+        if(!nc_bindw(wv,(size_t)e->vdim*e->H*2,&bwv,&ov)) return 0;
+        if(!nc_bindw(wo,(size_t)e->H*e->nv*e->dv*2,&bwo,&oo)) return 0;
+        bool hog = wog && nc_bindw(wog,(size_t)e->nv*e->dv*e->H*2,&bwog,&oog);
+        bool hdec = wdec && nc_bindw(wdec,(size_t)e->nq*e->H*2,&bwdec,&odec);
+        bool hbeta = wbeta && nc_bindw(wbeta,(size_t)e->nq*e->HH*e->H*2,&bwbeta,&obeta);
+        bool hqc = wqc && nc_bindw(wqc,(size_t)e->qdim*4*2,&bwqc,&oqc);
+        bool hkc = wkc && nc_bindw(wkc,(size_t)e->kdim*4*2,&bwkc,&okc);
+        bool hvc = wvc && nc_bindw(wvc,(size_t)e->vdim*4*2,&bwvc,&ovc);
+        if(!nc_bindw(onorm,(size_t)e->nv*e->dv*2,&bo_,&oon)) return 0;
+        if(!Alog||!dtb) return 0;
+        if(!nc_bindw(Alog,(size_t)e->nv*2,&bal,&oal)) return 0;
+        if(!nc_bindw(dtb,(size_t)e->nv*2,&bdt,&odt)) return 0;
+        memcpy(e->xb.contents,x,(size_t)e->H*4);
+        id<MTLCommandBuffer> cb=[g_queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc=[cb computeCommandEncoder];
+        if(!enc) return 0;
+        uint32_t kv=(uint32_t)e->H, qd=(uint32_t)e->qdim, kd=(uint32_t)e->kdim, vd=(uint32_t)e->vdim;
+        uint32_t nqv=(uint32_t)e->nq, nvv=(uint32_t)e->nv, hhv=(uint32_t)e->HH;
+        uint32_t dkv=(uint32_t)e->dk, dvv=(uint32_t)e->dv;
+        /* generic single gemv: out[cols]=W[cols][k] x */
+        void(^gemv)(id<MTLBuffer>,size_t,id<MTLBuffer>,id<MTLBuffer>,uint32_t,uint32_t)=
+          ^(id<MTLBuffer> W,size_t woF,id<MTLBuffer> X,id<MTLBuffer> O,uint32_t k,uint32_t cols){
+            [enc setComputePipelineState:g_pso_nc_gemv];
+            [enc setBuffer:W offset:woF atIndex:0]; [enc setBuffer:X offset:0 atIndex:1];
+            [enc setBuffer:O offset:0 atIndex:2];
+            [enc setBytes:&k length:4 atIndex:3]; [enc setBytes:&cols length:4 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(cols,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        };
+        /* conv: state, x, out, w ; K=4 */
+        void(^conv)(id<MTLBuffer>,size_t,id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,uint32_t)=
+          ^(id<MTLBuffer> W,size_t woF,id<MTLBuffer> S,id<MTLBuffer> X,id<MTLBuffer> O,uint32_t dim){
+            uint32_t K4=4;
+            [enc setComputePipelineState:g_pso_nc_conv];
+            [enc setBuffer:S offset:0 atIndex:0]; [enc setBuffer:X offset:0 atIndex:1];
+            [enc setBuffer:O offset:0 atIndex:2]; [enc setBuffer:W offset:woF atIndex:3];
+            [enc setBytes:&dim length:4 atIndex:4]; [enc setBytes:&K4 length:4 atIndex:5];
+            [enc dispatchThreads:MTLSizeMake(dim,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        };
+        void(^l2)(id<MTLBuffer>,uint32_t,uint32_t,float,float)=
+          ^(id<MTLBuffer> V,uint32_t heads,uint32_t hd,float ep,float sc){
+            [enc setComputePipelineState:g_pso_nc_l2norm];
+            [enc setBuffer:V offset:0 atIndex:0];
+            [enc setBytes:&ep length:4 atIndex:1]; [enc setBytes:&sc length:4 atIndex:2];
+            [enc setBytes:&hd length:4 atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(heads,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        };
+        gemv(bwq,oq,e->xb,e->qb,kv,qd);
+        if(hqc) conv(bwqc,oqc,e->convq[blk],e->qb,e->qb,qd);
+        gemv(bwk,ok,e->xb,e->kb,kv,kd);
+        if(hkc) conv(bwkc,okc,e->convk[blk],e->kb,e->kb,kd);
+        gemv(bwv,ov,e->xb,e->vb,kv,vd);
+        if(hvc) conv(bwvc,ovc,e->convv[blk],e->vb,e->vb,vd);
+        if(hdec) gemv(bwdec,odec,e->xb,e->decb,kv,nqv); else memset(e->decb.contents,0,e->nq*4);
+        if(hbeta) gemv(bwbeta,obeta,e->xb,e->betb,kv,nqv*hhv); else memset(e->betb.contents,0,(size_t)e->nq*e->HH*4);
+        l2(e->qb,nqv,dkv,eps,qscale);
+        l2(e->kb,nvv*hhv,dkv,eps,1.0f);
+        if(hog) gemv(bwog,oog,e->xb,e->gaccb,kv,nvv*dvv);
+        /* delta */
+        { struct{uint32_t nq,nv,HH,dk,dv;} a={nqv,nvv,hhv,dkv,dvv};
+          [enc setComputePipelineState:g_pso_nc_delta];
+          [enc setBuffer:e->ssm[blk] offset:0 atIndex:0]; [enc setBuffer:e->accb offset:0 atIndex:1];
+          [enc setBuffer:e->qb offset:0 atIndex:2]; [enc setBuffer:e->kb offset:0 atIndex:3];
+          [enc setBuffer:e->vb offset:0 atIndex:4]; [enc setBuffer:e->decb offset:0 atIndex:5];
+          [enc setBuffer:e->betb offset:0 atIndex:6]; [enc setBuffer:bal offset:oal atIndex:7];
+          [enc setBuffer:bdt offset:odt atIndex:8];
+          [enc setBytes:&a length:sizeof(a) atIndex:9];
+          [enc dispatchThreads:MTLSizeMake(nvv*dvv,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+          [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+        if(hog){ uint32_t ng=nvv*dvv;
+          [enc setComputePipelineState:g_pso_nc_gate];
+          [enc setBuffer:e->accb offset:0 atIndex:0]; [enc setBuffer:e->gaccb offset:0 atIndex:1];
+          [enc setBytes:&ng length:4 atIndex:2];
+          [enc dispatchThreads:MTLSizeMake(ng,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+          [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+        { float ep=eps;
+          [enc setComputePipelineState:g_pso_nc_grmsnorm];
+          [enc setBuffer:e->accb offset:0 atIndex:0]; [enc setBuffer:bo_ offset:oon atIndex:1];
+          [enc setBytes:&ep length:4 atIndex:2]; [enc setBytes:&dvv length:4 atIndex:3];
+          [enc dispatchThreads:MTLSizeMake(nvv,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+          [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+        gemv(bwo,oo,e->accb,e->ob,nvv*dvv,(uint32_t)e->H);
+        [enc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        if(cb.status!=MTLCommandBufferStatusCompleted||cb.error) return 0;
+        memcpy(out,e->ob.contents,(size_t)e->H*4);
+    }
+    return 1;
+}
+
+int cwick_metal_nc_set_streams_bridge(void *eng, int64_t nres, const float *host) {
+    nc_engine_ctx *e=(nc_engine_ctx*)eng; if(!e||nres<=0||!host){return 0;}
+    size_t bytes=(size_t)nres*e->H*4;
+    if(!e->streamsb || e->streamsb.length<bytes) e->streamsb=[g_dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    if(!e->streamsb) return 0;
+    memcpy(e->streamsb.contents,host,bytes); e->nres=nres; return 1;
+}
+int cwick_metal_nc_get_streams_bridge(void *eng, float *host) {
+    nc_engine_ctx *e=(nc_engine_ctx*)eng; if(!e||!e->streamsb||!host) return 0;
+    memcpy(host,e->streamsb.contents,(size_t)e->nres*e->H*4); return 1;
+}
+/* GDP block, whole block in ONE command buffer: wide_read->rmsnorm->GDP->wide_write,
+ * streams resident on device (e->streamsb). Weights zero-copy. out_mo is the mixer
+ * output (before the write) for the caller to compare/use. */
+static inline float nc_bf2f(uint16_t h){ uint32_t u=(uint32_t)h<<16u; float f; __builtin_memcpy(&f,&u,4); return f; }
+int cwick_metal_nc_gdp_block_bridge(void *eng, int64_t blk, const void *wq,
+        const void *wk, const void *wv, const void *wo, const void *wog,
+        const void *wdec, const void *wbeta, const void *wqc, const void *wkc,
+        const void *wvc, const void *onorm, const void *Alog, const void *dtb,
+        const void *read_logit, const void *attn_norm, const void *write_logit,
+        const void *retention, float eps, float qscale, float maxforget, float *out_mo) {
+    nc_engine_ctx *e=(nc_engine_ctx*)eng;
+    if(!e||blk<0||blk>=e->nblocks||!wq||!wk||!wv||!wo||!e->streamsb||e->nres<=0) return 0;
+    @autoreleasepool {
+        id<MTLBuffer> bwq,bwk,bwv,bwo,bwog,bwdec,bwbeta,bwqc,bwkc,bwvc,bo_,bal,bdt;
+        size_t oq,ok,ov,oo,oog,odec,obeta,oqc,okc,ovc,oon,oal,odt;
+        if(!nc_bindw(wq,(size_t)e->qdim*e->H*2,&bwq,&oq)) return 0;
+        if(!nc_bindw(wk,(size_t)e->kdim*e->H*2,&bwk,&ok)) return 0;
+        if(!nc_bindw(wv,(size_t)e->vdim*e->H*2,&bwv,&ov)) return 0;
+        if(!nc_bindw(wo,(size_t)e->H*e->nv*e->dv*2,&bwo,&oo)) return 0;
+        bool hog = wog && nc_bindw(wog,(size_t)e->nv*e->dv*e->H*2,&bwog,&oog);
+        bool hdec = wdec && nc_bindw(wdec,(size_t)e->nq*e->H*2,&bwdec,&odec);
+        bool hbeta = wbeta && nc_bindw(wbeta,(size_t)e->nq*e->HH*e->H*2,&bwbeta,&obeta);
+        bool hqc = wqc && nc_bindw(wqc,(size_t)e->qdim*4*2,&bwqc,&oqc);
+        bool hkc = wkc && nc_bindw(wkc,(size_t)e->kdim*4*2,&bwkc,&okc);
+        bool hvc = wvc && nc_bindw(wvc,(size_t)e->vdim*4*2,&bwvc,&ovc);
+        if(!nc_bindw(onorm,(size_t)e->nv*e->dv*2,&bo_,&oon)) return 0;
+        if(!Alog||!dtb) return 0;
+        if(!nc_bindw(Alog,(size_t)e->nv*2,&bal,&oal)) return 0;
+        if(!nc_bindw(dtb,(size_t)e->nv*2,&bdt,&odt)) return 0;
+        id<MTLBuffer> banom=nil; size_t oan=0;
+        if(!attn_norm || !nc_bindw(attn_norm,(size_t)e->H*2,&banom,&oan)) return 0;
+        /* small per-vector arrays for wide read/write */
+        int64_t nres=e->nres;
+        id<MTLBuffer> brl=[g_dev newBufferWithLength:(NSUInteger)nres*4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bwl=[g_dev newBufferWithLength:(NSUInteger)nres*4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> brt=[g_dev newBufferWithLength:(NSUInteger)nres*4 options:MTLResourceStorageModeShared];
+        if(!brl||!bwl||!brt) return 0;
+        for(int64_t i=0;i<nres;i++){
+            ((float*)brl.contents)[i]= read_logit?nc_bf2f(((const uint16_t*)read_logit)[i]):0.f;
+            ((float*)bwl.contents)[i]= write_logit?nc_bf2f(((const uint16_t*)write_logit)[i]):0.f;
+            ((float*)brt.contents)[i]= retention?nc_bf2f(((const uint16_t*)retention)[i]):0.f;
+        }
+        id<MTLCommandBuffer> cb=[g_queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc=[cb computeCommandEncoder];
+        if(!enc) return 0;
+        uint32_t kv=(uint32_t)e->H, qd=(uint32_t)e->qdim, kd=(uint32_t)e->kdim, vd=(uint32_t)e->vdim;
+        uint32_t nqv=(uint32_t)e->nq, nvv=(uint32_t)e->nv, hhv=(uint32_t)e->HH;
+        uint32_t dkv=(uint32_t)e->dk, dvv=(uint32_t)e->dv, nrv=(uint32_t)nres;
+        float mf=maxforget;
+        /* wide_read -> e->xb */
+        [enc setComputePipelineState:g_pso_nc_wide_read];
+        [enc setBuffer:e->streamsb offset:0 atIndex:0]; [enc setBuffer:brl offset:0 atIndex:1];
+        [enc setBytes:&nrv length:4 atIndex:2]; [enc setBytes:&kv length:4 atIndex:3];
+        [enc setBuffer:e->xb offset:0 atIndex:4];
+        [enc dispatchThreads:MTLSizeMake(kv,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        /* rmsnorm(e->xb, attn_norm) in place */
+        { float ep=eps;
+          [enc setComputePipelineState:g_pso_nc_rmsnorm];
+          [enc setBuffer:e->xb offset:0 atIndex:0]; [enc setBuffer:banom offset:oan atIndex:1];
+          [enc setBuffer:e->xb offset:0 atIndex:2]; [enc setBytes:&ep length:4 atIndex:3]; [enc setBytes:&kv length:4 atIndex:4];
+          [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+          [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+        void(^gemv)(id<MTLBuffer>,size_t,id<MTLBuffer>,id<MTLBuffer>,uint32_t,uint32_t)=
+          ^(id<MTLBuffer> W,size_t woF,id<MTLBuffer> X,id<MTLBuffer> O,uint32_t k,uint32_t cols){
+            [enc setComputePipelineState:g_pso_nc_gemv];
+            [enc setBuffer:W offset:woF atIndex:0]; [enc setBuffer:X offset:0 atIndex:1]; [enc setBuffer:O offset:0 atIndex:2];
+            [enc setBytes:&k length:4 atIndex:3]; [enc setBytes:&cols length:4 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(cols,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        };
+        void(^conv)(id<MTLBuffer>,size_t,id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,uint32_t)=
+          ^(id<MTLBuffer> W,size_t woF,id<MTLBuffer> S,id<MTLBuffer> X,id<MTLBuffer> O,uint32_t dim){
+            uint32_t K4=4;
+            [enc setComputePipelineState:g_pso_nc_conv];
+            [enc setBuffer:S offset:0 atIndex:0]; [enc setBuffer:X offset:0 atIndex:1]; [enc setBuffer:O offset:0 atIndex:2]; [enc setBuffer:W offset:woF atIndex:3];
+            [enc setBytes:&dim length:4 atIndex:4]; [enc setBytes:&K4 length:4 atIndex:5];
+            [enc dispatchThreads:MTLSizeMake(dim,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        };
+        void(^l2)(id<MTLBuffer>,uint32_t,uint32_t,float,float)=
+          ^(id<MTLBuffer> V,uint32_t heads,uint32_t hd,float ep,float sc){
+            [enc setComputePipelineState:g_pso_nc_l2norm];
+            [enc setBuffer:V offset:0 atIndex:0];
+            [enc setBytes:&ep length:4 atIndex:1]; [enc setBytes:&sc length:4 atIndex:2]; [enc setBytes:&hd length:4 atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(heads,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        };
+        gemv(bwq,oq,e->xb,e->qb,kv,qd);
+        if(hqc) conv(bwqc,oqc,e->convq[blk],e->qb,e->qb,qd);
+        gemv(bwk,ok,e->xb,e->kb,kv,kd);
+        if(hkc) conv(bwkc,okc,e->convk[blk],e->kb,e->kb,kd);
+        gemv(bwv,ov,e->xb,e->vb,kv,vd);
+        if(hvc) conv(bwvc,ovc,e->convv[blk],e->vb,e->vb,vd);
+        if(hdec) gemv(bwdec,odec,e->xb,e->decb,kv,nqv); else memset(e->decb.contents,0,e->nq*4);
+        if(hbeta) gemv(bwbeta,obeta,e->xb,e->betb,kv,nqv*hhv); else memset(e->betb.contents,0,(size_t)e->nq*e->HH*4);
+        l2(e->qb,nqv,dkv,eps,qscale);
+        l2(e->kb,nvv*hhv,dkv,eps,1.0f);
+        if(hog) gemv(bwog,oog,e->xb,e->gaccb,kv,nvv*dvv);
+        { struct{uint32_t nq,nv,HH,dk,dv;} a={nqv,nvv,hhv,dkv,dvv};
+          [enc setComputePipelineState:g_pso_nc_delta];
+          [enc setBuffer:e->ssm[blk] offset:0 atIndex:0]; [enc setBuffer:e->accb offset:0 atIndex:1];
+          [enc setBuffer:e->qb offset:0 atIndex:2]; [enc setBuffer:e->kb offset:0 atIndex:3]; [enc setBuffer:e->vb offset:0 atIndex:4];
+          [enc setBuffer:e->decb offset:0 atIndex:5]; [enc setBuffer:e->betb offset:0 atIndex:6];
+          [enc setBuffer:bal offset:oal atIndex:7]; [enc setBuffer:bdt offset:odt atIndex:8];
+          [enc setBytes:&a length:sizeof(a) atIndex:9];
+          [enc dispatchThreads:MTLSizeMake(nvv*dvv,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+          [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+        if(hog){ uint32_t ng=nvv*dvv;
+          [enc setComputePipelineState:g_pso_nc_gate];
+          [enc setBuffer:e->accb offset:0 atIndex:0]; [enc setBuffer:e->gaccb offset:0 atIndex:1]; [enc setBytes:&ng length:4 atIndex:2];
+          [enc dispatchThreads:MTLSizeMake(ng,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+          [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+        { float ep=eps;
+          [enc setComputePipelineState:g_pso_nc_grmsnorm];
+          [enc setBuffer:e->accb offset:0 atIndex:0]; [enc setBuffer:bo_ offset:oon atIndex:1];
+          [enc setBytes:&ep length:4 atIndex:2]; [enc setBytes:&dvv length:4 atIndex:3];
+          [enc dispatchThreads:MTLSizeMake(nvv,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+          [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+        gemv(bwo,oo,e->accb,e->ob,nvv*dvv,(uint32_t)e->H);
+        /* wide_write(streams, e->ob) */
+        [enc setComputePipelineState:g_pso_nc_wide_write];
+        [enc setBuffer:e->streamsb offset:0 atIndex:0]; [enc setBuffer:e->ob offset:0 atIndex:1];
+        [enc setBuffer:bwl offset:0 atIndex:2]; [enc setBuffer:brt offset:0 atIndex:3];
+        [enc setBytes:&nrv length:4 atIndex:4]; [enc setBytes:&kv length:4 atIndex:5]; [enc setBytes:&mf length:4 atIndex:6];
+        [enc dispatchThreads:MTLSizeMake(kv,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+        [enc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        if(cb.status!=MTLCommandBufferStatusCompleted||cb.error) return 0;
+        if(out_mo) memcpy(out_mo,e->ob.contents,(size_t)e->H*4);
+    }
+    return 1;
+}
+
+static id<MTLBuffer> fb_gate, fb_lat, fb_b, fb_xb, fb_scb, fb_accb, fb_u, fb_sh;
+static id<MTLBuffer> fbbuf(id<MTLBuffer> __strong *b, int64_t n) {
+    size_t bytes = (size_t)n * 4;
+    if (!*b || (*b).length < bytes) *b = [g_dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    return *b;
+}
+/* MoE FFN phase A on device: gate+down+shared-w1 (relu2) from shortcut/x into
+ * gate/lat (host) and a device shared buffer; one command buffer. */
+int cwick_metal_nc_moe_phaseA_bridge(const void *gate, const void *down,
+        const void *sw1, const float *shortcut, const float *x,
+        float *gate_host, float *lat_host, int64_t H, int64_t E, int64_t L,
+        int64_t si) {
+    if (!g_pso_nc_gemv || !gate || !down || !shortcut || !x || !gate_host || !lat_host) return 0;
+    @autoreleasepool {
+        id<MTLBuffer> bg, bd; size_t og, od;
+        if (!nc_bindw(gate, (size_t)E * H * 2, &bg, &og)) return 0;
+        if (!nc_bindw(down, (size_t)L * H * 2, &bd, &od)) return 0;
+        id<MTLBuffer> bsw1=nil; size_t osw1=0;
+        bool hs = sw1 && nc_bindw(sw1, (size_t)si * H * 2, &bsw1, &osw1);
+        id<MTLBuffer> gb=fbbuf(&fb_gate,E), lb=fbbuf(&fb_lat,L);
+        id<MTLBuffer> xb=fbbuf(&fb_xb,H), scb=fbbuf(&fb_scb,H);
+        id<MTLBuffer> bb=fbbuf(&fb_b,si);
+        if (!gb||!lb||!xb||!scb) return 0;
+        memcpy(scb.contents, shortcut, (size_t)H*4);
+        memcpy(xb.contents, x, (size_t)H*4);
+        id<MTLCommandBuffer> cb=[g_queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc=[cb computeCommandEncoder];
+        if (!enc) return 0;
+        uint32_t Hv=(uint32_t)H, Ev=(uint32_t)E, Lv=(uint32_t)L, Sv=(uint32_t)si; float lim=16.0f;
+        [enc setComputePipelineState:g_pso_nc_gemv];
+        [enc setBuffer:bg offset:og atIndex:0]; [enc setBuffer:scb offset:0 atIndex:1]; [enc setBuffer:gb offset:0 atIndex:2];
+        [enc setBytes:&Hv length:4 atIndex:3]; [enc setBytes:&Ev length:4 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(Ev,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setBuffer:bd offset:od atIndex:0]; [enc setBuffer:scb offset:0 atIndex:1]; [enc setBuffer:lb offset:0 atIndex:2];
+        [enc setBytes:&Hv length:4 atIndex:3]; [enc setBytes:&Lv length:4 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(Lv,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        if (hs && bb) {
+            [enc setBuffer:bsw1 offset:osw1 atIndex:0]; [enc setBuffer:xb offset:0 atIndex:1]; [enc setBuffer:bb offset:0 atIndex:2];
+            [enc setBytes:&Hv length:4 atIndex:3]; [enc setBytes:&Sv length:4 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(Sv,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc setComputePipelineState:g_pso_nc_relu2];
+            [enc setBuffer:bb offset:0 atIndex:0]; [enc setBytes:&Sv length:4 atIndex:1]; [enc setBytes:&lim length:4 atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(Sv,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error) return 0;
+        memcpy(gate_host, gb.contents, (size_t)E*4);
+        memcpy(lat_host, lb.contents, (size_t)L*4);
+    }
+    return 1;
+}
+/* MoE FFN phase B: up(acc) + shared-w2(device relu'd b), summed into out. */
+int cwick_metal_nc_moe_phaseB_bridge(const void *up, const void *sw2,
+        const float *acc, float *out, int64_t H, int64_t L, int64_t si) {
+    if (!g_pso_nc_gemv || !up || !acc || !out) return 0;
+    @autoreleasepool {
+        id<MTLBuffer> bu; size_t ou;
+        if (!nc_bindw(up, (size_t)H * L * 2, &bu, &ou)) return 0;
+        id<MTLBuffer> bsw2=nil; size_t osw2=0;
+        bool hs = sw2 && nc_bindw(sw2, (size_t)H * si * 2, &bsw2, &osw2);
+        id<MTLBuffer> accb=fbbuf(&fb_accb,L), ub=fbbuf(&fb_u,H), shb=fbbuf(&fb_sh,H);
+        id<MTLBuffer> bb=fb_b;
+        if (!accb||!ub) return 0;
+        if (hs && !bb) hs=false;
+        memcpy(accb.contents, acc, (size_t)L*4);
+        id<MTLCommandBuffer> cb=[g_queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc=[cb computeCommandEncoder];
+        if (!enc) return 0;
+        uint32_t Hv=(uint32_t)H, Lv=(uint32_t)L, Sv=(uint32_t)si;
+        [enc setComputePipelineState:g_pso_nc_gemv];
+        [enc setBuffer:bu offset:ou atIndex:0]; [enc setBuffer:accb offset:0 atIndex:1]; [enc setBuffer:ub offset:0 atIndex:2];
+        [enc setBytes:&Lv length:4 atIndex:3]; [enc setBytes:&Hv length:4 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(Hv,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        if (hs) {
+            [enc setBuffer:bsw2 offset:osw2 atIndex:0]; [enc setBuffer:bb offset:0 atIndex:1]; [enc setBuffer:shb offset:0 atIndex:2];
+            [enc setBytes:&Sv length:4 atIndex:3]; [enc setBytes:&Hv length:4 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(Hv,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc setComputePipelineState:g_pso_nc_add];
+            [enc setBuffer:ub offset:0 atIndex:0]; [enc setBuffer:shb offset:0 atIndex:1]; [enc setBytes:&Hv length:4 atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(Hv,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+        }
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error) return 0;
+        memcpy(out, ub.contents, (size_t)H*4);
+    }
+    return 1;
+}
+
+int cwick_metal_nc_rmsnorm_run(const float *x, const void *w, float *out,
+                              int64_t nvec, int64_t H, float eps) {
+    if (!g_pso_nc_rmsnorm || nvec <= 0 || H <= 0) return 0;
+    @autoreleasepool {
+        id<MTLBuffer> bx=[g_dev newBufferWithBytes:x length:(NSUInteger)(nvec*H)*4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bw=[g_dev newBufferWithBytes:w length:(NSUInteger)H*2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bo=[g_dev newBufferWithLength:(NSUInteger)(nvec*H)*4 options:MTLResourceStorageModeShared];
+        if(!bx||!bw||!bo) return 0;
+        id<MTLCommandBuffer> cb=[g_queue commandBuffer]; id<MTLComputeCommandEncoder> enc=[cb computeCommandEncoder];
+        if(!enc) return 0; uint32_t Hv=(uint32_t)H;
+        [enc setComputePipelineState:g_pso_nc_rmsnorm];
+        [enc setBuffer:bx offset:0 atIndex:0]; [enc setBuffer:bw offset:0 atIndex:1]; [enc setBuffer:bo offset:0 atIndex:2];
+        [enc setBytes:&eps length:4 atIndex:3]; [enc setBytes:&Hv length:4 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nvec,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if(cb.status!=MTLCommandBufferStatusCompleted||cb.error) return 0;
+        memcpy(out,bo.contents,(size_t)(nvec*H)*4);
+    }
+    return 1;
+}
+
+int cwick_metal_nc_wide_read_run(const float *streams, int64_t nres, int64_t H,
+                                const float *rl, float *mix) {
+    if (!g_pso_nc_wide_read || nres <= 0 || H <= 0) return 0;
+    @autoreleasepool {
+        id<MTLBuffer> bs=[g_dev newBufferWithBytes:streams length:(NSUInteger)(nres*H)*4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> br=[g_dev newBufferWithBytes:rl length:(NSUInteger)nres*4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bo=[g_dev newBufferWithLength:(NSUInteger)H*4 options:MTLResourceStorageModeShared];
+        if(!bs||!br||!bo) return 0;
+        id<MTLCommandBuffer> cb=[g_queue commandBuffer]; id<MTLComputeCommandEncoder> enc=[cb computeCommandEncoder];
+        if(!enc) return 0; uint32_t nrv=(uint32_t)nres, Hv=(uint32_t)H;
+        [enc setComputePipelineState:g_pso_nc_wide_read];
+        [enc setBuffer:bs offset:0 atIndex:0]; [enc setBuffer:br offset:0 atIndex:1];
+        [enc setBytes:&nrv length:4 atIndex:2]; [enc setBytes:&Hv length:4 atIndex:3];
+        [enc setBuffer:bo offset:0 atIndex:4];
+        [enc dispatchThreads:MTLSizeMake(Hv,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if(cb.status!=MTLCommandBufferStatusCompleted||cb.error) return 0;
+        memcpy(mix,bo.contents,(size_t)H*4);
+    }
+    return 1;
+}
+int cwick_metal_nc_wide_write_run(float *streams, int64_t nres, int64_t H,
+                                 const float *upd, const float *wl, const float *rtl,
+                                 float mf) {
+    if (!g_pso_nc_wide_write || nres <= 0 || H <= 0) return 0;
+    @autoreleasepool {
+        id<MTLBuffer> bs=[g_dev newBufferWithBytes:streams length:(NSUInteger)(nres*H)*4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bu=[g_dev newBufferWithBytes:upd length:(NSUInteger)H*4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bw=[g_dev newBufferWithBytes:wl length:(NSUInteger)nres*4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> brt=[g_dev newBufferWithBytes:rtl length:(NSUInteger)nres*4 options:MTLResourceStorageModeShared];
+        if(!bs||!bu||!bw||!brt) return 0;
+        id<MTLCommandBuffer> cb=[g_queue commandBuffer]; id<MTLComputeCommandEncoder> enc=[cb computeCommandEncoder];
+        if(!enc) return 0; uint32_t nrv=(uint32_t)nres, Hv=(uint32_t)H;
+        [enc setComputePipelineState:g_pso_nc_wide_write];
+        [enc setBuffer:bs offset:0 atIndex:0]; [enc setBuffer:bu offset:0 atIndex:1];
+        [enc setBuffer:bw offset:0 atIndex:2]; [enc setBuffer:brt offset:0 atIndex:3];
+        [enc setBytes:&nrv length:4 atIndex:4]; [enc setBytes:&Hv length:4 atIndex:5]; [enc setBytes:&mf length:4 atIndex:6];
+        [enc dispatchThreads:MTLSizeMake(Hv,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if(cb.status!=MTLCommandBufferStatusCompleted||cb.error) return 0;
+        memcpy(streams,bs.contents,(size_t)(nres*H)*4);
+    }
+    return 1;
+}
+
+int cwick_metal_nc_router_run(const float *gate, const float *bias, int *ids,
+                             float *wts, int64_t E, int64_t topk, float rscale) {
+    if (!g_pso_nc_router || !gate || !bias || !ids || !wts) return 0;
+    @autoreleasepool {
+        id<MTLBuffer> bg = [g_dev newBufferWithBytes:gate length:(NSUInteger)E*4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bb = [g_dev newBufferWithBytes:bias length:(NSUInteger)E*4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bi = [g_dev newBufferWithLength:(NSUInteger)topk*4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bw = [g_dev newBufferWithLength:(NSUInteger)topk*4 options:MTLResourceStorageModeShared];
+        if (!bg || !bb || !bi || !bw) return 0;
+        id<MTLCommandBuffer> cb=[g_queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc=[cb computeCommandEncoder];
+        if (!enc) return 0;
+        uint32_t Ev=(uint32_t)E, Tv=(uint32_t)topk;
+        [enc setComputePipelineState:g_pso_nc_router];
+        [enc setBuffer:bg offset:0 atIndex:0]; [enc setBuffer:bb offset:0 atIndex:1];
+        [enc setBuffer:bi offset:0 atIndex:2]; [enc setBuffer:bw offset:0 atIndex:3];
+        [enc setBytes:&Ev length:4 atIndex:4]; [enc setBytes:&Tv length:4 atIndex:5]; [enc setBytes:&rscale length:4 atIndex:6];
+        [enc dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error) return 0;
+        memcpy(ids, bi.contents, (size_t)topk*4);
+        memcpy(wts, bw.contents, (size_t)topk*4);
+    }
+    return 1;
+}
+
+int cwick_metal_nc_mxfp4_run(const void *pak, const void *scl, const float *x,
+                            float *out, int64_t n, int64_t k) {
+    if (!g_pso_nc_mxfp4 || !pak || !scl || !x || !out || n <= 0 || k <= 0) return 0;
+    @autoreleasepool {
+        id<MTLBuffer> bp, bs; size_t op, os;
+        if (!nc_bindw(pak, (size_t)n * (k >> 1), &bp, &op)) return 0;
+        if (!nc_bindw(scl, (size_t)n * (k >> 5), &bs, &os)) return 0;
+        id<MTLBuffer> bx = [g_dev newBufferWithBytes:x length:(NSUInteger)k*4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bo = [g_dev newBufferWithLength:(NSUInteger)n*4 options:MTLResourceStorageModeShared];
+        if (!bx || !bo) return 0;
+        id<MTLCommandBuffer> cb=[g_queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc=[cb computeCommandEncoder];
+        if (!enc) return 0;
+        uint32_t kv=(uint32_t)k, nv=(uint32_t)n;
+        [enc setComputePipelineState:g_pso_nc_mxfp4];
+        [enc setBuffer:bp offset:op atIndex:0]; [enc setBuffer:bs offset:os atIndex:1];
+        [enc setBuffer:bx offset:0 atIndex:2]; [enc setBuffer:bo offset:0 atIndex:3];
+        [enc setBytes:&kv length:4 atIndex:4]; [enc setBytes:&nv length:4 atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(nv,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error) return 0;
+        memcpy(out, bo.contents, (size_t)n*4);
+    }
+    return 1;
+}
+
+int cwick_metal_nc_dense_ffn_bridge(const void *w1, const void *w2,
+        const float *x, float *out, int64_t H, int64_t I) {
+    if (!g_pso_nc_gemv || !g_pso_nc_relu2 || !w1 || !w2 || !x || !out) return 0;
+    @autoreleasepool {
+        id<MTLBuffer> bw1, bw2; size_t o1, o2;
+        if (!nc_bindw(w1, (size_t)I * H * 2, &bw1, &o1)) return 0;
+        if (!nc_bindw(w2, (size_t)H * I * 2, &bw2, &o2)) return 0;
+        id<MTLBuffer> bx = [g_dev newBufferWithBytes:x length:(NSUInteger)H*4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bb = [g_dev newBufferWithLength:(NSUInteger)I*4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bo = [g_dev newBufferWithLength:(NSUInteger)H*4 options:MTLResourceStorageModeShared];
+        if (!bx || !bb || !bo) return 0;
+        id<MTLCommandBuffer> cb = [g_queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (!enc) return 0;
+        uint32_t Hv=(uint32_t)H, Iv=(uint32_t)I; float lim=16.0f;
+        [enc setComputePipelineState:g_pso_nc_gemv];
+        [enc setBuffer:bw1 offset:o1 atIndex:0]; [enc setBuffer:bx offset:0 atIndex:1]; [enc setBuffer:bb offset:0 atIndex:2];
+        [enc setBytes:&Hv length:4 atIndex:3]; [enc setBytes:&Iv length:4 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(Iv,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setComputePipelineState:g_pso_nc_relu2];
+        [enc setBuffer:bb offset:0 atIndex:0]; [enc setBytes:&Iv length:4 atIndex:1]; [enc setBytes:&lim length:4 atIndex:2];
+        [enc dispatchThreads:MTLSizeMake(Iv,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setComputePipelineState:g_pso_nc_gemv];
+        [enc setBuffer:bw2 offset:o2 atIndex:0]; [enc setBuffer:bb offset:0 atIndex:1]; [enc setBuffer:bo offset:0 atIndex:2];
+        [enc setBytes:&Iv length:4 atIndex:3]; [enc setBytes:&Hv length:4 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(Hv,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error) return 0;
+        memcpy(out, bo.contents, (size_t)H*4);
+    }
+    return 1;
+}
+
+int cwick_metal_nc_l2norm_run(float *vec, int64_t heads, int64_t hd,
+                              float eps, float scale) {
+    if (!g_pso_nc_l2norm || heads <= 0 || hd <= 0) return 0;
+    @autoreleasepool {
+        size_t b = (size_t)heads * hd * 4;
+        id<MTLBuffer> bv = [g_dev newBufferWithBytes:vec length:b options:MTLResourceStorageModeShared];
+        if (!bv) return 0;
+        id<MTLCommandBuffer> cb = [g_queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (!enc) return 0;
+        [enc setComputePipelineState:g_pso_nc_l2norm];
+        [enc setBuffer:bv offset:0 atIndex:0];
+        [enc setBytes:&eps length:4 atIndex:1];
+        [enc setBytes:&scale length:4 atIndex:2];
+        uint32_t hdv = (uint32_t)hd; [enc setBytes:&hdv length:4 atIndex:3];
+        [enc dispatchThreads:MTLSizeMake((NSUInteger)heads, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error) return 0;
+        memcpy(vec, bv.contents, b);
+    }
+    return 1;
+}
+int cwick_metal_nc_gate_run(float *t, const float *g, int64_t n) {
+    if (!g_pso_nc_gate || n <= 0) return 0;
+    @autoreleasepool {
+        size_t b = (size_t)n * 4;
+        id<MTLBuffer> bt = [g_dev newBufferWithBytes:t length:b options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bg = [g_dev newBufferWithBytes:g length:b options:MTLResourceStorageModeShared];
+        if (!bt || !bg) return 0;
+        id<MTLCommandBuffer> cb = [g_queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (!enc) return 0;
+        [enc setComputePipelineState:g_pso_nc_gate];
+        [enc setBuffer:bt offset:0 atIndex:0];
+        [enc setBuffer:bg offset:0 atIndex:1];
+        uint32_t nv = (uint32_t)n; [enc setBytes:&nv length:4 atIndex:2];
+        [enc dispatchThreads:MTLSizeMake((NSUInteger)n, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error) return 0;
+        memcpy(t, bt.contents, b);
+    }
+    return 1;
+}
+int cwick_metal_nc_grmsnorm_run(float *acc, const void *onorm, int64_t nv,
+                                int64_t dv, float eps) {
+    if (!g_pso_nc_grmsnorm || nv <= 0 || dv <= 0) return 0;
+    @autoreleasepool {
+        size_t ab = (size_t)nv * dv * 4, ob = (size_t)nv * dv * 2;
+        id<MTLBuffer> ba = [g_dev newBufferWithBytes:acc length:ab options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bo = [g_dev newBufferWithBytes:onorm length:ob options:MTLResourceStorageModeShared];
+        if (!ba || !bo) return 0;
+        id<MTLCommandBuffer> cb = [g_queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (!enc) return 0;
+        [enc setComputePipelineState:g_pso_nc_grmsnorm];
+        [enc setBuffer:ba offset:0 atIndex:0];
+        [enc setBuffer:bo offset:0 atIndex:1];
+        [enc setBytes:&eps length:4 atIndex:2];
+        uint32_t dvv = (uint32_t)dv; [enc setBytes:&dvv length:4 atIndex:3];
+        [enc dispatchThreads:MTLSizeMake((NSUInteger)nv, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error) return 0;
+        memcpy(acc, ba.contents, ab);
+    }
+    return 1;
+}
+
+int cwick_metal_nc_delta_run(float *ssm, float *acc, const float *q,
+                            const float *k, const float *v, const float *dec,
+                            const float *bet, const void *Alog, const void *dtb,
+                            int64_t nq, int64_t nv, int64_t HH, int64_t dk,
+                            int64_t dv) {
+    if (!g_pso_nc_delta) return 0;
+    @autoreleasepool {
+        struct { uint32_t nq, nv, HH, dk, dv; } a = {
+            (uint32_t)nq, (uint32_t)nv, (uint32_t)HH, (uint32_t)dk, (uint32_t)dv };
+        const size_t ssmb = (size_t)nv * dv * dk * 4, accb = (size_t)nv * dv * 4;
+        const size_t qb = (size_t)nq * dk * 4, kb = (size_t)nv * HH * dk * 4;
+        const size_t vb = (size_t)nv * HH * dv * 4, decb = (size_t)nq * 4;
+        const size_t betb = (size_t)nq * HH * 4, alb = (size_t)nv * 2;
+        id<MTLBuffer> bssm = [g_dev newBufferWithBytes:ssm length:ssmb options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bacc = [g_dev newBufferWithLength:accb options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bq = [g_dev newBufferWithBytes:q length:qb options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bk = [g_dev newBufferWithBytes:k length:kb options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bv = [g_dev newBufferWithBytes:v length:vb options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bdec = [g_dev newBufferWithBytes:dec length:decb options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bbet = [g_dev newBufferWithBytes:bet length:betb options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bal = [g_dev newBufferWithBytes:Alog length:alb options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bdt = [g_dev newBufferWithBytes:dtb length:alb options:MTLResourceStorageModeShared];
+        if (!bssm || !bacc || !bq || !bk || !bv || !bdec || !bbet || !bal || !bdt) return 0;
+        id<MTLCommandBuffer> cb = [g_queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (!enc) return 0;
+        [enc setComputePipelineState:g_pso_nc_delta];
+        [enc setBuffer:bssm offset:0 atIndex:0];
+        [enc setBuffer:bacc offset:0 atIndex:1];
+        [enc setBuffer:bq offset:0 atIndex:2];
+        [enc setBuffer:bk offset:0 atIndex:3];
+        [enc setBuffer:bv offset:0 atIndex:4];
+        [enc setBuffer:bdec offset:0 atIndex:5];
+        [enc setBuffer:bbet offset:0 atIndex:6];
+        [enc setBuffer:bal offset:0 atIndex:7];
+        [enc setBuffer:bdt offset:0 atIndex:8];
+        [enc setBytes:&a length:sizeof(a) atIndex:9];
+        NSUInteger total = (NSUInteger)(nv * dv);
+        [enc dispatchThreads:MTLSizeMake(total, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error) return 0;
+        memcpy(ssm, bssm.contents, ssmb);
+        memcpy(acc, bacc.contents, accb);
+    }
+    return 1;
+}
+
+int cwick_metal_nc_conv_run(const void *w, float *state_host, const float *x,
+                            float *out, int64_t dim, int64_t K) {
+    if (!g_pso_nc_conv || dim <= 0 || K <= 0 || !w || !state_host || !x || !out)
+        return 0;
+    @autoreleasepool {
+        const size_t wb = (size_t)dim * K * 2, sb = (size_t)K * dim * 4;
+        const size_t xb = (size_t)dim * 4, ob = xb;
+        id<MTLBuffer> bw = [g_dev newBufferWithBytes:w length:wb options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bs = [g_dev newBufferWithBytes:state_host length:sb options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bx = [g_dev newBufferWithBytes:x length:xb options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bo = [g_dev newBufferWithLength:ob options:MTLResourceStorageModeShared];
+        if (!bw || !bs || !bx || !bo) return 0;
+        id<MTLCommandBuffer> cb = [g_queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (!enc) return 0;
+        [enc setComputePipelineState:g_pso_nc_conv];
+        [enc setBuffer:bs offset:0 atIndex:0];
+        [enc setBuffer:bx offset:0 atIndex:1];
+        [enc setBuffer:bo offset:0 atIndex:2];
+        [enc setBuffer:bw offset:0 atIndex:3];
+        uint32_t dd = (uint32_t)dim, kk = (uint32_t)K;
+        [enc setBytes:&dd length:4 atIndex:4];
+        [enc setBytes:&kk length:4 atIndex:5];
+        [enc dispatchThreads:MTLSizeMake((NSUInteger)dim, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error) return 0;
+        memcpy(state_host, bs.contents, sb);
+        memcpy(out, bo.contents, ob);
+    }
+    return 1;
+}
+
 int cwick_metal_gemm_bf16(const void *w_bf16, const float *x, float *out,
                           uint32_t k, uint32_t n, uint32_t m) {
     /* Whole 64-column tiles only, and the weight mapping must be 8-byte
@@ -2298,16 +3194,20 @@ int cwick_metal_ik_packed_batch_add_bridge(void *vb, const void *packed,
                                           uint32_t half, uint32_t format) {
     struct cwick_ik_batch_s *b = (struct cwick_ik_batch_s *)vb;
     if (!b || b->bad || !packed || !scale || !x || !out || !k || !cols ||
-        (k & 63u) || (format != 1u && format != 2u) || half > cols ||
+        (format == 3u && !g_pso_ik_mxfp4) ||
+        (k & 63u) || (format < 1u || format > 3u) || half > cols ||
         (format == 1u && half && (cols & 1u)) || b->n >= CWICK_IK_BATCH_MAX)
         return 0;
-    if (((uintptr_t)packed & 3u) || (format == 2u && ((uintptr_t)packed & 7u))) {
+    /* format 3 (MXFP4) is byte-aligned by design (byte-load kernel); formats
+     * 1/2 use packed uint/uint2 loads and need 4/8-byte alignment. */
+    if ((format == 1u && ((uintptr_t)packed & 3u)) ||
+        (format == 2u && ((uintptr_t)packed & 7u))) {
         b->bad = 1;
         return 0;
     }
 
     const size_t row_values = (size_t)cols * k;
-    const size_t wbytes = format == 1u ? row_values / 2u : row_values;
+    const size_t wbytes = (format == 1u || format == 3u) ? row_values / 2u : row_values;
     const size_t sbytes = format == 1u ? row_values / 16u : row_values / 32u;
     const size_t xbytes = (size_t)k * sizeof(float);
     const size_t obytes = (size_t)cols * sizeof(float);
@@ -2384,7 +3284,9 @@ int cwick_metal_ik_packed_batch_end_bridge(void *vb) {
         ap->half = b->it[i].half; ap->format = b->it[i].format;
         ap->global_scale = b->it[i].global_scale;
         [b->enc setComputePipelineState:(b->it[i].format == 1u
-                                         ? g_pso_ik_nvfp4 : g_pso_ik_mxfp8)];
+                                         ? g_pso_ik_nvfp4
+                                         : (b->it[i].format == 2u
+                                                ? g_pso_ik_mxfp8 : g_pso_ik_mxfp4))];
         [b->enc setBuffer:b->args offset:(NSUInteger)i * CWICK_ARGS_STRIDE atIndex:0];
         [b->enc setBuffer:b->it[i].wb offset:b->it[i].woff atIndex:1];
         [b->enc setBuffer:b->it[i].sb offset:b->it[i].soff atIndex:2];

@@ -2,7 +2,8 @@
 # Serve a checkpoint on 0.0.0.0:8001 with the prefix cache on.
 #
 # Usage: ./start.sh [glm-5.3-flash | deepSeek-v4.1-flash-1017 | MiniMax-M3.1-Flash
-#                    | qwen3.5-9b | WeMM-Video-35BA3B | yue2]
+#                    | qwen3.5-9b | NemoChonk-Nano-95B-A7B-Uncensored
+#                    | WeMM-Video-35BA3B | yue2]
 # (bare "glm" / "deepseek" / "minimax" / "qwen" / "wemm" / "music" work too; default is
 # deepSeek-v4.1-flash-1017 — switching models later needs no restart:
 # POST /v1/models/switch.)
@@ -68,6 +69,12 @@ case "$1" in
         # of the expert cache, which is what the token rate actually runs on.
         ROOT=./models/MiniMaxAI/MiniMax-M3.1-Flash
         CTX=500000 ;;
+    nc|nemochonk|NemoChonk-Nano-95B-A7B-Uncensored)
+        # 8K, not 500K: the eight DSA layers keep an f32 K/V row of 256
+        # values per position, so 500K would need 4 TiB of cache. 8K is
+        # 64 MiB and leaves the 59 GiB of consolidated shards resident.
+        ROOT=./models/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored
+        CTX=8192 ;;
     ik)
         # 32K positions, not 500K: this checkpoint's KV is bf16 GQA at 2.3 KiB
         # per position per layer, so 500K would be 64 GiB of cache -- taken out
@@ -96,11 +103,14 @@ case "$1" in
         ROOT=./models/deepseek-ai/DeepSeek-V4.1-Flash-1017
         CTX=500000 ;;
     *)
-        echo "unknown model '$1' (want glm-5.3-flash, deepSeek-v4.1-flash-1017, MiniMax-M3.1-Flash, qwen3.5-9b, WeMM-Video-35BA3B, Qwen4-35B-A3B-FP8 or yue2)" >&2
+        echo "unknown model '$1' (want glm-5.3-flash, deepSeek-v4.1-flash-1017, MiniMax-M3.1-Flash, qwen3.5-9b, WeMM-Video-35BA3B, Qwen4-35B-A3B-FP8, NemoChonk-Nano-95B-A7B-Uncensored or yue2)" >&2
         exit 2 ;;
 esac
 
-CWICK_Q4_GPU_TIME=1 CWICK_Q4_PF_XGEMM_GPU=1 CWICK_Q4_PF_XGPU=1 CWICK_Q4_PF_GPUGEMM=1 CWICK_Q4_ATTN_PARA_MIN=0 CWICK_SEED=42 CWICK_H3_WIRE=1 CWICK_PFX_Q4=1 ./cwick serve --root "$ROOT" --host 0.0.0.0 --lan --web --jev --port 8001 \
+# NemoChonk's GPU engine (device GDP mixer / GPU prefill GEMM) corrupts logits
+# -- with it on, "你好" thinks itself into a numbered-heading / Persian document.
+# It is opt-in in code; do NOT re-enable it here. The CPU path is the correct one.
+CWICK_SEED=42  ./cwick serve --root "$ROOT" --host 0.0.0.0 --lan --web --jev --port 8001 \
     --verbose --backend metal --trace \
     --rt ./models/adventists-ai/Sophon-Realtime-32B-Tag \
     --img ./models/MiniMaxAI/MiniMax-H3-Image \
