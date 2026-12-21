@@ -39,6 +39,11 @@ int wemm_decode_audio(const uint8_t *data, size_t bytes, wemm_pcm *out,
                       cwick_error *err);
 int wemm_decode_video(const uint8_t *data, size_t bytes, wemm_decoded_video *out,
                       cwick_error *err);
+/* Same, but asks AVFoundation for frames no larger than max_side and samples
+ * at most max_frames (even) of them. */
+int wemm_decode_video_scaled(const uint8_t *data, size_t bytes,
+                             wemm_decoded_video *out, int max_side,
+                             int max_frames, cwick_error *err);
 void wemm_decoded_video_free(wemm_decoded_video *video);
 
 #ifdef __cplusplus

@@ -115,7 +115,7 @@ static bool read_header(FILE *f, pfx_header *h) {
     uint32_t ver = 0, kind = 0;
     if (!r64(f, &magic) || magic != PFX_MAGIC) return false;
     if (!r32(f, &ver) || ver != PFX_VERSION) return false;
-    if (!r32(f, &kind) || kind > 4) return false;   /* unknown backend */
+    if (!r32(f, &kind) || kind > 5) return false;   /* unknown backend */
     h->kind = kind;
     int64_t *fld[] = { &h->pos, &h->nslots, &h->lat_stride, &h->v_stride,
                        &h->L, &h->lin_heads, &h->lin_dim, &h->kpool, &h->hd,

@@ -158,6 +158,14 @@ MoE 块有 P*topk 最多 1280 个「token×expert」小 GEMV，分两趟，而�
 threadgroup），或对同一 token 的 top-k experts 做共享 dispatch 的 token-batch GEMM。这比
 逐项接线改动更大。
 
+硬件背景：Apple Silicon 的 GPU 没有原生的 FP4 乘加单元。对 M4 Max 的逆向工程测量显示，
+Metal 4.1 虽列出了 FP8/FP4/MXFP4 格式，矩阵乘仍执行在 GPU 着色器核心上，FP8（E4M3）的
+吞吐只有 FP16 的 0.94×——是省占用的特性，不是提速特性；FP4 同理，只省内存。M5 的 GPU
+「神经加速器」最快的矩阵通路是 INT8×INT8（TensorOps 的 int4/int8 张量支持面向量化模型），
+FP4（E2M1）权重须先映射成 INT8 操作数，转换本身有开销；NVIDIA Blackwell 的 Tensor Core
+才是硬件原生 FP4。因此在 Apple Silicon 上 MXFP4 专家不存在「一个原生 kernel 吃满」的
+路径：实际计算落在 CPU NEON 池（每 token 约 9.3 GB，CPU 约 110 GB/s → ≈84 ms 硬下限）。
+
 
 即便把一个 expert 趟压到单条命令缓冲（一个块 2 次 commit），实测仍为 **13.1 s vs 12.4 s**
 （NEON）：对齐驱动的字节载入核 + 逐项 dispatch 打不过调优过的 NEON expert GEMV。该 GPU
@@ -502,3 +510,65 @@ MoE FFN 单步从 ~680 ms 降到 ~47 ms；routed MXFP4 experts 仍在 CPU（GPU 
 11.6 tok/s，差约 3.4×；需要 ~370 GB/s 持续权重读取，而 CPU 池约 110 GB/s、整机完整
 device step 上限约 20 tok/s（§6.7）。在 goal.md 约束下这两个目标对该 checkpoint 仍不可达，
 此处不声称任何数字达标。
+
+## 9. DFlash2 草稿器 + 投机解码（已实现，opt-in，实测更慢）
+
+专用 DFlash2 block-diffusion 草稿器（`models/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2`）
+已接到 `--drafter <dir>` / `CWICK_DRAFTER` 与 `CWICK_NC_SPEC=k`（两者默认关）。`src/nc_drafter.c`
+解析 `config.json` 与 81 个 BF16 张量并 fail-closed（5 层、H=3072、FFN=12288、block=16、
+mask=999、conv 4/16、selector 256/32、taps=[0,10,19,29,39]、第 4 层无 RoPE、滑窗 4096 /
+全窗 16384），并跑 CPU 版 block-diffusion 前向：token embedding + `layers.0.input_layernorm`、
+`attention_conv`/`mlp_conv`（base + 动态 `kernel_projection`，16 行块内因果）、融合 qkv +
+per-head q/k norm + rotate-half RoPE（0–3 层）、非因果 GQA(24/8, 1/sqrt(128))、SiLU 门控
+MLP、复用 target 的 `lm_head`、低秩 `predecessor/successor` 候选链。target 侧新增：每块
+readout taps（`nc_forward_step`/`nc_forward_prefill`）、状态快照/回滚
+（`nc_forward_state_{bytes,save,restore}`，覆盖 GDP ssm+conv 与 DSA kv_len）、批量 verify
+入口 `nc_forward_verify`（复用分块 prefill 机器，输出每行 logits 与 taps）。
+`nc_engine_generate` 负责起草、verify、提交接受前缀+1 个修正 token，并只对已提交 token
+重新前向。
+
+`input/sample_pelican_biking.txt`（21 token prompt、120 新 token、greedy `temperature=0`、
+`--backend metal`、drafter 空闲 vs `CWICK_NC_SPEC=8`）实测：
+
+| 配置 | prefill | decode | 输出 |
+|---|---|---|---|
+| spec 关（`CWICK_NC_SPEC=0`） | 968.7 ms / 21 tok | 13.17 s / 120 = **9.1 tok/s** | 基线 |
+| spec 开（`CWICK_NC_SPEC=8`） | 991.7 ms / 21 tok | 84.91 s / 120 = **1.4 tok/s** | **不同** |
+
+这条路线**既更慢（约 6.4×）又非无损**，因此默认关并打印醒目告警。两个根因（如实）：
+
+1. **非逐位一致。** verify 走的是分块 prefill 算术，与逐 token decode 是 `cos 0.9999 /
+   maxabs ~0.19`（§7），非同一位。接近平局时 verify 的 argmax 会翻转，提交的 token 与真实
+   greedy 选择不同。无损 verify 需要**与 decode 同算术的批量 GEMV**：每个权重行只读一次，
+   每行做 k 次 f32 归约点积，使每行累加与单独 GEMV 完全一致；当前 prefill 的 GEMM 做不到。
+2. **慢。** 草稿器的 `lm_head` 是 15 行 × 262144 × 3072（CPU），且一轮要一次完整 verify
+   加一次前缀重前向。要摸到 20 tok/s 的 decode，需要 shortlist/GPU 头、用 per-row `keep(j)`
+   取代重前向、以及草稿器 Metal 化——这些都未做。
+
+状态：loader、前向、taps、快照、verify 入口均可编译并用 `--drafter` 跑通；`start.sh` 中
+`CWICK_NC_SPEC` 保持 0。由于批量 verify 非逐位一致，单独设 `CWICK_NC_SPEC>0` 会被
+**忽略**，必须同时 `CWICK_NC_SPEC_EXPERIMENTAL=1` 才会真正投机，以免误开改变输出。§7 的 decode 目标不变——本章给出的是一个**实测的负结果**，不是提速。
+
+第 5–7 阶段同样落在同一实验闸门之后。`CWICK_NC_TREE=1` 走 best-first 候选树（根 8 / 深 4
+分支、top-32、最多 15 节点），并把最深的较优路径作为线性链返回，交给同一线性 verify 接受。
+采样解码也在实验模式下可运行（草稿对比 target 的逐行 argmax，同样非无损）。草稿器的
+`lm_head` GEMV 在 `--backend metal` 下走 Metal BF16 批量桥。tree + Metal 实测 48–49 个新
+token 仍需约 30 s（~1.6 tok/s），对比基线 9.1 tok/s 更慢；§9 结论不变。真正无损且更快的
+路线需要上文所述的"与 decode 同算术的批量 GEMV"，而本机 `cwick_gemv_bf16` 的归约顺序使
+其成为一个独立的核工程。
+
+### 9.1 逐位精确的 k 行 GEMV，以及它为何不提速
+
+`nc_bf16_matvec_k`（src/nc_model.c）按与 `nc_bf16_dot` 相同的标量 f32 归约顺序计算
+y[j][r]，`tools/nckgemv` 证明它与 k 次标量 matvec **逐位一致**。但计时给出了结论：
+
+```
+rows=2048 cols=3072 k=8
+k-row GEMV == k x scalar matvec (bit-exact): YES
+time: neon(k x)=1.71 ms  scalar(k x)=153.15 ms  krow(scalar)=101.28 ms
+```
+
+标量顺序比 decode 用的 NEON `cwick_gemv_bf16` 慢约 100×，k 行只比标量逐行快约 1.5×。所以
+**标量精确**的 verify 虽然正确但太慢。要既无损又快，需要复刻 `cwick_gemv_bf16` 精确归约
+顺序的 NEON k 行 GEMV——那是一个独立的核工程。`CWICK_NC_GEMV_SCALAR=1` 仅用于锁定标量
+顺序做此类对比，非生产设置。

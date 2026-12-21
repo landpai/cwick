@@ -31,7 +31,7 @@ SRCS = src/util.c src/json.c src/mem.c src/log.c src/logcap.c src/auth.c src/mod
        src/wemm_prompt.c src/wemm_media.c src/wemm_model.c src/wemm_engine.c \
        src/wemm_vision.c src/wemm_audio.c src/wemm_decode.m \
        src/spine.c src/tensor.c src/pool.c \
-       src/attention.c src/moe.c src/engine.c src/sample.c src/tokenizer.c src/nc_tok.c src/nc_model.c src/nc_forward.c src/nc_vision.c src/nc_prompt.c src/nc_engine.c src/tools.c \
+       src/attention.c src/moe.c src/engine.c src/sample.c src/tokenizer.c src/nc_tok.c src/nc_model.c src/nc_forward.c src/nc_vision.c src/nc_prompt.c src/nc_engine.c src/nc_drafter.c src/mg_model.c src/mg_vision.c src/mg_prompt.c src/mg_engine.c src/tools.c \
        src/setup.c src/stream.c src/prof.c src/metrics.c src/pfx.c src/metal.c \
        src/metal_shader.c src/metal_objc.m src/qr.m src/q35_gpu.m src/q4_gpu.m src/webui.c src/webui_embed.c \
        src/rt_torch.c src/rt_thinker.c src/rt_audio.c src/rt_dsp.c src/rt_hift.c src/rt_flow.c \
@@ -47,7 +47,7 @@ HDRS = src/cwick.h src/util.h src/json.h src/log.h src/logcap.h src/auth.h src/m
        src/ik.h src/ik_engine.h src/ik_prompt.h src/wemm_media.h src/wemm_prompt.h \
        src/wemm.h src/wemm_engine.h src/wemm_vision.h src/wemm_audio.h src/wemm_decode.h \
        src/h3v.h src/h3v_lora.h src/h3v_gpu.h src/h3v_internal.h \
-       src/nc_model.h src/nc_vision.h src/nc_prompt.h src/nc_engine.h src/nc_forward.h src/nc_tok.h src/nc_unicode.h \
+       src/nc_model.h src/nc_vision.h src/nc_prompt.h src/nc_engine.h src/nc_forward.h src/nc_tok.h src/nc_unicode.h src/mg.h src/mg_prompt.h src/mg_engine.h \
        src/rt_torch.h src/rt_thinker.h src/rt_audio.h src/rt_dsp.h src/rt_hift.h src/rt_flow.h \
        src/rt_talker.h src/rt_vad.h src/rt_realtime.h src/ws.h
 
@@ -81,7 +81,7 @@ TEST_SRCS = src/util.c src/json.c src/mem.c src/log.c src/logcap.c src/auth.c sr
        src/wemm_prompt.c src/wemm_media.c src/wemm_model.c src/wemm_engine.c \
        src/wemm_vision.c src/wemm_audio.c src/wemm_decode.m \
             src/spine.c src/tensor.c src/pool.c \
-            src/attention.c src/moe.c src/engine.c src/sample.c src/tokenizer.c src/nc_tok.c src/nc_model.c src/nc_forward.c src/nc_vision.c src/nc_prompt.c src/nc_engine.c src/tools.c \
+            src/attention.c src/moe.c src/engine.c src/sample.c src/tokenizer.c src/nc_tok.c src/nc_model.c src/nc_forward.c src/nc_vision.c src/nc_prompt.c src/nc_engine.c src/nc_drafter.c src/mg_model.c src/mg_vision.c src/mg_prompt.c src/mg_engine.c src/tools.c \
             src/setup.c src/stream.c src/prof.c src/metrics.c src/pfx.c src/metal.c \
             src/metal_shader.c src/metal_objc.m src/qr.m src/q35_gpu.m src/q4_gpu.m src/webui.c src/webui_embed.c \
             src/rt_torch.c src/rt_thinker.c src/rt_audio.c src/rt_dsp.c src/rt_hift.c src/rt_flow.c \
@@ -106,9 +106,24 @@ ncprobe: tools/ncprobe.c $(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(HDRS)
 	$(CC) $(CFLAGS) -o tools/ncprobe tools/ncprobe.c \
 		$(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(LDFLAGS)
 
+# ncmxfp4bench: single-token vs multi-token MXFP4 GEMV timing.
+ncmxfp4bench: tools/ncmxfp4bench.c $(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(HDRS)
+	$(CC) $(CFLAGS) -o tools/ncmxfp4bench tools/ncmxfp4bench.c \
+		$(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(LDFLAGS)
+
+# nckgemv: prove the k-row GEMV is bit-identical to k scalar matvecs.
+nckgemv: tools/nckgemv.c $(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(HDRS)
+	$(CC) $(CFLAGS) -o tools/nckgemv tools/nckgemv.c \
+		$(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(LDFLAGS)
+
 # ncforwardtest: numeric smoke test of the NemoChonk forward path.
 ncforwardtest: tools/ncforwardtest.c $(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(HDRS)
 	$(CC) $(CFLAGS) -o tools/ncforwardtest tools/ncforwardtest.c \
+		$(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(LDFLAGS)
+
+# gpubench: raw Metal GEMV/MMA throughput probes for the NemoChonk shapes.
+gpubench: tools/gpubench.c $(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(HDRS)
+	$(CC) $(CFLAGS) -o tools/gpubench tools/gpubench.c \
 		$(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(LDFLAGS)
 
 # ncvisionprobe: run the NemoChonk image tower on a sample and report shape/stats.
@@ -157,6 +172,12 @@ q4gpufloor: tools/q4gpufloor.c $(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(H
 # Qwen4 prefill walk issues. Measurement only; no inference path uses it.
 bf16gemm: tools/bf16gemm.c $(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(HDRS)
 	$(CC) $(CFLAGS) -o tools/bf16gemm tools/bf16gemm.c \
+		$(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(LDFLAGS)
+
+# Muse-Glimmer prefill attention: GPU kernel against a scalar reference on the
+# real cache layout, with causal and sliding-window masks. Measurement only.
+mgattnprobe: tools/mgattnprobe.c $(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(HDRS)
+	$(CC) $(CFLAGS) -o tools/mgattnprobe tools/mgattnprobe.c \
 		$(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(LDFLAGS)
 
 # Prefill-attention A/B: the Metal kernels against a scalar reference, at the

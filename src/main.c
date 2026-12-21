@@ -380,6 +380,7 @@ static int run_serve(const char *root, const char *host, int port,
                      int64_t max_tokens, int64_t max_context,
                      const char *prefix_cache_dir, int64_t prefix_cache_gib,
                      const char *image_dir,
+                     const char *drafter_dir,
                      const char *video_dir,
                      const char *rt_dir,
                      const char *const *music_dirs, int music_dirs_n,
@@ -404,6 +405,7 @@ static int run_serve(const char *root, const char *host, int port,
     cwick_engine_options opt;
     memset(&opt, 0, sizeof(opt));
     opt.model_root = root;
+    opt.drafter_root = drafter_dir;
     opt.max_new_tokens = max_tokens > 0 ? max_tokens : 256;
     opt.max_context = max_context;
     opt.spine = spine;
@@ -472,6 +474,7 @@ static int run_serve(const char *root, const char *host, int port,
     sopts.prefix_cache_dir = prefix_cache_dir;
     sopts.prefix_cache_gib = prefix_cache_gib;
     sopts.image_dir = image_dir;
+    sopts.drafter_dir = drafter_dir;
     sopts.video_dir = video_dir;
     sopts.realtime_dir = realtime_dir;
     sopts.music_dir = music_dirs_n > 0 ? music_dirs[0] : NULL;
@@ -1625,6 +1628,8 @@ int main(int argc, char **argv) {
         /* --img wins over the environment variable so one launcher can serve
          * several checkpoints without editing its environment per model. */
         const char *image_dir = getenv("CWICK_IMAGE_MODEL");
+        /* Optional DFlash2 speculative drafter checkpoint; --drafter wins. */
+        const char *drafter_dir = getenv("CWICK_DRAFTER");
         /* --videos wins over the environment variable, same rationale. */
         const char *video_dir = getenv("CWICK_VIDEO_MODEL");
         /* --rt wins over the environment variable, same rationale as --img. */
@@ -1713,6 +1718,8 @@ int main(int argc, char **argv) {
                 prefix_cache_dir = need_arg(&i, argc, argv, "--prefix-cache-dir");
             else if (strcmp(argv[i], "--img") == 0)
                 image_dir = need_arg(&i, argc, argv, "--img");
+            else if (strcmp(argv[i], "--drafter") == 0)
+                drafter_dir = need_arg(&i, argc, argv, "--drafter");
             else if (strcmp(argv[i], "--videos") == 0 ||
                      strcmp(argv[i], "--video") == 0)
                 video_dir = need_arg(&i, argc, argv, "--videos");
@@ -1845,7 +1852,7 @@ int main(int argc, char **argv) {
         int ran = 0;
         int rc;
         rc = run_serve(root, host, port, max_tokens, max_context,
-                       prefix_cache_dir, prefix_cache_gib, image_dir, video_dir,
+                       prefix_cache_dir, prefix_cache_gib, image_dir, drafter_dir, video_dir,
                        rt_dir, music_dirs, music_dirs_n,
                        spine, verbose, trace, web, jev, password,
                        models_dirs, models_dirs_n, store_path,

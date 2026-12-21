@@ -89,6 +89,8 @@ bool cwick_model_served_alias(const char *root, char *out, size_t cap) {
         {"WeMM-Video-35BA3B", "WeMM-Video-35BA3B"},
         {"NemoChonk-Nano-95B-A7B-Uncensored",
          "NemoChonk-Nano-95B-A7B-Uncensored"},
+        {"Muse-Glimmer-1.5-30B-Uncensored",
+         "Muse-Glimmer-1.5-30B-Uncensored"},
         /* The Qwen3.5 hybrid's config.json carries a training-run artifact as
          * its inner model_type ("qwen3_5_text") — that string is the kernel
          * selector, not a name any client should have to guess. Its release
@@ -446,6 +448,8 @@ bool cwick_model_type_supported(const char *mt) {
      * with a 3-stream wide residual and a Pixtral-style vision tower. */
     if (strcmp(mt, "nemochonk_nano") == 0 ||
         TYPE_HAS_PREFIX(mt, "nemochonk_nano")) return true;
+    /* Muse-Glimmer: dense BF16 decoder + ViT-G/14 tower, text/image/video. */
+    if (TYPE_HAS_PREFIX(mt, "muse_glimmer")) return true;
     if (strcmp(mt, "glm5_next") == 0 ||
         strcmp(mt, "glm-5.3-flash") == 0) return true;
     /* Full-duplex speech: a listening decoder plus a speaking stack, driven by

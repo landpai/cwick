@@ -141,6 +141,8 @@ Thumbs.db
 .workbuddy/
 .qoder/
 .taste-skill/
+.deveco/
+.homegraph/
 
 # --- local secrets ---------------------------------------------------------
 .env

@@ -33,6 +33,7 @@
 #include "q35_prompt.h"
 #include "ik_prompt.h"
 #include "nc_prompt.h"
+#include "mg_prompt.h"
 #include "wemm_media.h"
 #include "wemm_prompt.h"
 #include "models.h"
@@ -497,7 +498,8 @@ static char *render_user(const jev_req *r, const jev_q *q) {
  * instead of being refused by this endpoint for a name it did not choose. */
 typedef enum {
     JEV_FAMILY_GLM = 0, JEV_FAMILY_DS = 1, JEV_FAMILY_MM = 2, JEV_FAMILY_Q35 = 3,
-    JEV_FAMILY_IK = 4, JEV_FAMILY_WEMM = 5, JEV_FAMILY_NC = 6
+    JEV_FAMILY_IK = 4, JEV_FAMILY_WEMM = 5, JEV_FAMILY_NC = 6,
+    JEV_FAMILY_MUSE = 7
 } jev_family;
 
 static jev_family family_of(const cwick_model_spec *spec) {
@@ -507,6 +509,7 @@ static jev_family family_of(const cwick_model_spec *spec) {
     if (strncasecmp(t, "qwen3_5", 7) == 0) return JEV_FAMILY_Q35;
     if (strncasecmp(t, "inkling2", 8) == 0) return JEV_FAMILY_IK;
     if (strncasecmp(t, "nemochonk_nano", 14) == 0) return JEV_FAMILY_NC;
+    if (strncasecmp(t, "muse_glimmer", 12) == 0) return JEV_FAMILY_MUSE;
     /* Qwen4 shares WeMM's ChatML prompt and visual media pipeline. */
     if (strncasecmp(t, "wemm_qwen3_5_moe", 16) == 0 ||
         strncasecmp(t, "qwen4_moe", 9) == 0) return JEV_FAMILY_WEMM;
@@ -521,6 +524,7 @@ const char *jev_family_name(const cwick_model_spec *spec) {
     case JEV_FAMILY_IK: return "inkling2";
     case JEV_FAMILY_WEMM: return "wemm_qwen3_5_moe";
     case JEV_FAMILY_NC: return "nemochonk_nano";
+    case JEV_FAMILY_MUSE: return "muse_glimmer";
     default: return "glm";
     }
 }
@@ -559,6 +563,11 @@ void jev_adapter_default(const cwick_model_spec *spec, jev_adapter *out) {
         /* render_chat's Tekken branch closes [/INST] after the user turn; the
          * next token is the answer slot the decision readout samples. */
         out->prompt = "nemochonk-chat-closed";
+        break;
+    case JEV_FAMILY_MUSE:
+        /* The renderer commits `assistant to=user<|message|>`, so the next
+         * token is the answer slot. */
+        out->prompt = "muse-glimmer-chat-closed";
         break;
     default:
         /* render_chat(..., answer_at_once=true): `<|assistant|><think></think>`. */
@@ -625,9 +634,12 @@ static cwick_status encode_prompt(const cwick_tokenizer *tok,
                                   const char *const *audios, size_t n_audios,
                                   const char *const *videos, size_t n_videos,
                                   char ***encoded_images, size_t *n_encoded,
+                                  mg_media_src **muse_media, size_t *n_muse,
                                   uint32_t **ids, int64_t *n, cwick_error *err) {
     if (encoded_images) *encoded_images = NULL;
     if (n_encoded) *n_encoded = 0;
+    if (muse_media) *muse_media = NULL;
+    if (n_muse) *n_muse = 0;
     switch (family_of(spec)) {
     case JEV_FAMILY_DS:
     case JEV_FAMILY_MM:
@@ -727,6 +739,30 @@ static cwick_status encode_prompt(const cwick_tokenizer *tok,
             if (n_encoded) *n_encoded = nimg;
         } else {
             nc_prompt_free_images(imgs, nimg);
+        }
+        return CWICK_OK;
+    }
+    case JEV_FAMILY_MUSE: {
+        json_value *msgs = messages_json(system, user, images, n_images,
+                                         audios, n_audios, videos, n_videos, err);
+        if (!msgs) return CWICK_ERR_PARSE;
+        char *text = cwick_json_write(msgs);
+        cwick_json_free(msgs);
+        if (!text) return CWICK_ERR_PARSE;
+        mg_media_src *media = NULL;
+        size_t nmedia = 0;
+        cwick_status st = mg_prompt_encode(tok, text, NULL, NULL, &media,
+                                           &nmedia, ids, n, err);
+        free(text);
+        if (st != CWICK_OK) {
+            mg_prompt_free_media(media, nmedia);
+            return st;
+        }
+        if (muse_media) {
+            *muse_media = media;
+            if (n_muse) *n_muse = nmedia;
+        } else {
+            mg_prompt_free_media(media, nmedia);
         }
         return CWICK_OK;
     }
@@ -956,11 +992,17 @@ int jev_decide(cwick_engine *eng, const cwick_tokenizer *tok,
         return -1;
     }
 
+    if (family_of(spec) == JEV_FAMILY_MUSE && req.n_audios) {
+        fail(err, errcap, "Muse-Glimmer does not accept audio");
+        jev_req_free(&req);
+        return -1;
+    }
     if ((req.n_images || req.n_audios || req.n_videos) &&
         family_of(spec) != JEV_FAMILY_IK && family_of(spec) != JEV_FAMILY_WEMM &&
-        family_of(spec) != JEV_FAMILY_NC) {
+        family_of(spec) != JEV_FAMILY_NC && family_of(spec) != JEV_FAMILY_MUSE) {
         fail(err, errcap, "body media is supported only by Inkling-2-Mini, "
-                          "WeMM-Video-35BA3B or NemoChonk-Nano-95B-A7B");
+                          "WeMM-Video-35BA3B, NemoChonk-Nano-95B-A7B or "
+                          "Muse-Glimmer-1.5-30B");
         jev_req_free(&req);
         return -1;
     }
@@ -990,6 +1032,8 @@ int jev_decide(cwick_engine *eng, const cwick_tokenizer *tok,
     memset(&image_batch, 0, sizeof(image_batch));
     char **encoded_images = NULL;
     size_t n_encoded_images = 0;
+    mg_media_src *muse_media = NULL;
+    size_t muse_n = 0;
     uint32_t image_token_id = 0;
     wemm_media_batch wemm_batch;
     wemm_media_batch_init(&wemm_batch);
@@ -1054,6 +1098,8 @@ int jev_decide(cwick_engine *eng, const cwick_tokenizer *tok,
                           (const char *const *)req.videos, req.n_videos,
                           qi == 0 ? &encoded_images : NULL,
                           qi == 0 ? &n_encoded_images : NULL,
+                          qi == 0 ? &muse_media : NULL,
+                          qi == 0 ? &muse_n : NULL,
                           &ids_all[qi], &len_all[qi], &e) != CWICK_OK) {
             fail(err, errcap, "question %s: cannot encode the prompt: %s", q->name,
                  cwick_error_message(&e));
@@ -1121,10 +1167,45 @@ int jev_decide(cwick_engine *eng, const cwick_tokenizer *tok,
         }
     }
 
+    if (family_of(spec) == JEV_FAMILY_MUSE) {
+        struct timeval mt0;
+        gettimeofday(&mt0, NULL);
+        if (cwick_engine_muse_media_prepare(eng, tok, muse_media, muse_n, 8, 0,
+                                            &e) != CWICK_OK) {
+            fail(err, errcap, "cannot prepare Muse-Glimmer media: %s",
+                 cwick_error_message(&e));
+            goto done;
+        }
+        for (size_t qi = 0; qi < req.nq; qi++) {
+            uint32_t *expanded = NULL;
+            int64_t n_expanded = 0;
+            if (cwick_engine_muse_expand(eng, ids_all[qi], len_all[qi],
+                                         &expanded, &n_expanded, &e) != CWICK_OK) {
+                free(expanded);
+                fail(err, errcap, "question %s: %s", req.q[qi].name,
+                     cwick_error_message(&e));
+                goto done;
+            }
+            free(ids_all[qi]);
+            ids_all[qi] = expanded;
+            len_all[qi] = n_expanded;
+        }
+        struct timeval mt1;
+        gettimeofday(&mt1, NULL);
+        double media_ms = (double)(mt1.tv_sec - mt0.tv_sec) * 1000.0 +
+                          (double)(mt1.tv_usec - mt0.tv_usec) / 1000.0;
+        CWICK_INFO("systemone", "Muse-Glimmer media: %zu attachment(s), "
+                   "%.0f ms (decode + vision tower)", muse_n, media_ms);
+        mg_prompt_free_media(muse_media, muse_n);
+        muse_media = NULL;
+        muse_n = 0;
+    }
+
     /* Inkling images are encoded once into a reusable vision batch. Every
      * question's prompt still gets its own full prefill, but the tower and image
      * decode do not run again for questions sharing the same input images. */
-    if (req.n_images && family_of(spec) != JEV_FAMILY_WEMM) {
+    if (req.n_images && family_of(spec) != JEV_FAMILY_WEMM &&
+        family_of(spec) != JEV_FAMILY_MUSE) {
         if (n_encoded_images != req.n_images) {
             fail(err, errcap, "decision encoder returned %zu images for %zu inputs",
                  n_encoded_images, req.n_images);
@@ -1168,6 +1249,9 @@ int jev_decide(cwick_engine *eng, const cwick_tokenizer *tok,
     ik_prompt_free_images(encoded_images, n_encoded_images);
     encoded_images = NULL;
     n_encoded_images = 0;
+    mg_prompt_free_media(muse_media, muse_n);
+    muse_media = NULL;
+    muse_n = 0;
 
     /* Longest common token prefix. It can never reach the shortest prompt:
      * the readout sits at each prompt's own last position, so at least one
@@ -1221,7 +1305,8 @@ int jev_decide(cwick_engine *eng, const cwick_tokenizer *tok,
                        wemm_batch.count > 0;
     const bool cursor_ok = family_of(spec) == JEV_FAMILY_MM ||
                            getenv("CWICK_JEV_REUSE_ALL");
-    const bool snap_ok = family_of(spec) == JEV_FAMILY_WEMM &&
+    const bool snap_ok = (family_of(spec) == JEV_FAMILY_WEMM ||
+                          family_of(spec) == JEV_FAMILY_MUSE) &&
                          !getenv("CWICK_JEV_NO_SNAP");
     bool use_snap = false;
     if (media || (!cursor_ok && !snap_ok) || prefix <= 0)

@@ -64,6 +64,9 @@ int cwick_metal_ik_packed_batch_end_bridge(void *batch);
 void *cwick_metal_gemm_bf16_batch_begin_bridge(void);
 int cwick_metal_gemm_bf16_batch_add_bridge(void *vb, const void *w, const float *x, float *out, uint32_t k, uint32_t n, uint32_t m);
 int cwick_metal_gemm_bf16_batch_end_bridge(void *vb);
+void cwick_metal_gpu_busy_reset_bridge(void);
+double cwick_metal_gpu_busy_ms_bridge(int which);
+double cwick_metal_gemm_host_ms_bridge(int which);
 void *cwick_metal_ik_pair_batch_begin_bridge(int slot);
 int cwick_metal_ik_pair_batch_add_bridge(void *batch,
         const void *w13, const void *s13, float g13,
@@ -532,6 +535,11 @@ int cwick_metal_gemm_bf16_batch_add(void *vb, const void *w, const float *x,
 int cwick_metal_gemm_bf16_batch_end(void *vb) {
     return vb ? cwick_metal_gemm_bf16_batch_end_bridge(vb) : 0;
 }
+void cwick_metal_gpu_busy_reset(void) { cwick_metal_gpu_busy_reset_bridge(); }
+double cwick_metal_gpu_busy_ms(void) { return cwick_metal_gpu_busy_ms_bridge(0); }
+double cwick_metal_gpu_busy_single_ms(void) { return cwick_metal_gpu_busy_ms_bridge(1); }
+double cwick_metal_gpu_busy_batch_ms(void) { return cwick_metal_gpu_busy_ms_bridge(2); }
+double cwick_metal_gemm_host_ms(int which) { return cwick_metal_gemm_host_ms_bridge(which); }
 
 int cwick_metal_nc_dense_ffn_bridge(const void *w1, const void *w2,
         const float *x, float *out, int64_t H, int64_t I);

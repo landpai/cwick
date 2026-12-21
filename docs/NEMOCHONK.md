@@ -196,6 +196,18 @@ output rows per dispatch (not one row per threadgroup), or a token-batched exper
 GEMM that shares the dispatch across the top-k experts of a token. That is a
 larger rewrite than a per-item wiring.
 
+Hardware background: Apple Silicon GPUs have no native FP4 multiply-add unit.
+Reverse-engineering measurements on M4 Max show that although Metal 4.1 lists
+FP8/FP4/MXFP4 formats, matrix multiplies still run on the GPU shader cores:
+FP8 (E4M3) sustains only 0.94× the FP16 throughput — a footprint feature, not a
+speed feature — and FP4 likewise saves memory only. On M5 the GPU "neural
+accelerators" take INT8×INT8 as their fastest matrix path (TensorOps int4/int8
+tensor support targets quantised models), so FP4 (E2M1) weights must first be
+mapped to INT8 operands, with conversion overhead; NVIDIA Blackwell Tensor Cores
+are natively FP4. On Apple Silicon, then, there is no "one native kernel eats it"
+path for MXFP4 experts: the actual compute lands on the CPU NEON pool (~9.3 GB
+per token at ~110 GB/s CPU → ≈84 ms hard floor).
+
 
 Even collapsing an expert pass to one command buffer (all (token,expert) GEMVs,
 2 commits/block) still measured **13.1 s vs 12.4 s** for the NEON path: the
@@ -689,3 +701,79 @@ path already parallelises the projections and the residual wall is the CPU MXFP4
 full-device step on this machine tops out near 20 tok/s (§6.7). Both targets remain
 unreachable for this checkpoint under the goal.md constraints; no number here is
 claimed otherwise.
+
+## 9. DFlash2 drafter + speculative decoding (implemented, opt-in, measured slower)
+
+A dedicated DFlash2 block-diffusion drafter (`models/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2`)
+is wired behind `--drafter <dir>` / `CWICK_DRAFTER` and `CWICK_NC_SPEC=k` (both default
+off). `src/nc_drafter.c` loads the drafter's `config.json` and 81 BF16 tensors fail-closed
+(5 layers, H=3072, FFN=12288, block=16, mask=999, conv 4/16, selector 256/32, target taps
+[0,10,19,29,39], layer 4 no-RoPE, sliding 4096 / full 16384) and runs a CPU block-diffusion
+forward: token-embedding + `layers.0.input_layernorm`, `attention_conv`/`mlp_conv`
+(base + dynamic `kernel_projection`, causal within the 16-row block), fused qkv with
+per-head q/k norm and rotate-half RoPE (layers 0-3), non-causal GQA (24/8, 1/sqrt(128)),
+SiLU-gated MLP, the target's own `lm_head`, and a low-rank `predecessor/successor`
+candidate chain. The target side gained: per-block readout taps in `nc_forward_step` /
+`nc_forward_prefill`, a state snapshot/restore (`nc_forward_state_{bytes,save,restore}`
+over GDP ssm+conv and DSA kv_len), and a batched verify pass `nc_forward_verify` that runs
+the block through the existing chunked-prefill machinery and emits every row's logits and
+taps. `nc_engine_generate` drafts, verifies, commits the accepted prefix + one correction,
+and re-forwards only the committed tokens.
+
+Measured on `input/sample_pelican_biking.txt` (21-token prompt, 120 new tokens, greedy
+`temperature=0`, `--backend metal`, drafter idle vs `CWICK_NC_SPEC=8`):
+
+| arm | prefill | decode | output |
+|---|---|---|---|
+| spec off (`CWICK_NC_SPEC=0`) | 968.7 ms / 21 tok | 13.17 s / 120 = **9.1 tok/s** | baseline |
+| spec on (`CWICK_NC_SPEC=8`) | 991.7 ms / 21 tok | 84.91 s / 120 = **1.4 tok/s** | **differs** |
+
+So this route is **both slower (~6.4x) and not lossless**, and is therefore default-off
+with a loud warning. Two root causes, both honest:
+
+1. **Not bit-exact.** The verify pass runs the batched prefill arithmetic, which is
+   `cos 0.9999 / maxabs ~0.19` against the per-token decode path (§7), not bit-identical.
+   Near a tie the verify argmax flips, so a committed token differs from the true greedy
+   pick. A lossless verify needs a **decode-identical batched GEMV**: read each weight row
+   once and do k f32-reduction dot products per row, so every row's accumulator matches a
+   standalone GEMV exactly. The current prefill GEMM does not.
+2. **Slow.** The drafter's `lm_head` is 15 rows x 262144 x 3072 on the CPU, and the round
+   costs a full verify pass plus a re-forward of the committed prefix. Reaching the 20 tok/s
+   decode target needs a shortlist/GPU head, a per-row state `keep(j)` instead of a
+   re-forward, and Metal for the drafter — none of which are done here.
+
+Status: the loader, forward, taps, snapshot and verify entry all build and are exercised
+with `--drafter`; `CWICK_NC_SPEC` stays 0 in `start.sh`. Because the batched verify is
+not bit-exact, a plain `CWICK_NC_SPEC>0` is **ignored** unless `CWICK_NC_SPEC_EXPERIMENTAL=1`
+is also set, so the flag cannot silently change the output. The decode target of §7 is
+unchanged (this chapter adds a negative, measured result, not a speedup).
+
+Phases 5-7 are also landed behind the same experimental gate. `CWICK_NC_TREE=1` builds a
+best-first candidate tree (8 root / 4 deep branches, top-32, max 15 nodes) and returns its
+deepest best path as a linear chain, accepted by the same linear verify. Sampling decoding
+runs in the experimental mode too (the draft is compared against the target's per-row
+argmax, so it is not lossless either). The drafter's `lm_head` GEMV is routed through the
+Metal BF16 batch bridge on `--backend metal`. Measured with tree + Metal, 48-49 new tokens
+still took ~30 s (~1.6 tok/s) against the 9.1 tok/s baseline; the §9 conclusion is
+unchanged. A true lossless, faster path needs the decode-identical batched GEMV described
+above, which this machine's `cwick_gemv_bf16` reduction order makes a separate kernel
+project.
+
+### 9.1 The bit-exact k-row GEMV, and why it does not make this faster
+
+`nc_bf16_matvec_k` (src/nc_model.c) computes y[j][r] with the same scalar f32
+accumulation order as `nc_bf16_dot`, and `tools/nckgemv` proves it is **bit-identical** to
+k separate scalar matvecs. But the timing settles the question:
+
+```
+rows=2048 cols=3072 k=8
+k-row GEMV == k x scalar matvec (bit-exact): YES
+time: neon(k x)=1.71 ms  scalar(k x)=153.15 ms  krow(scalar)=101.28 ms
+```
+
+The scalar order is ~100x slower than the NEON `cwick_gemv_bf16` the decode path uses, and
+the k-row form is only ~1.5x faster than scalar-per-row. So a **scalar-exact** verify is
+correct but far too slow. A lossless AND fast verify needs a k-row GEMV that reproduces
+`cwick_gemv_bf16`'s exact reduction order (its SIMD/pairwise accumulate), which is a
+dedicated kernel project. `CWICK_NC_GEMV_SCALAR=1` exists to pin the scalar order for such a
+comparison; it is not a production setting.

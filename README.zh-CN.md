@@ -10,7 +10,7 @@
 
 名字就是画面：灯芯是让一大块蜡持续燃烧的那根细线。这里的"蜡"是 SSD 上 18–475 GiB 的权重库，"灯芯"是每个 token 真正过总线的那几 GB。
 
-目前端到端支持十三个 checkpoint——不是一份设计上封闭的清单，但每一个都需要自己的加载器、反量化、模板渲染与内核。八个是文本/多模态模型，另外五个是图像、视频、两套音乐与语音管线：
+目前端到端支持十四个 checkpoint——不是一份设计上封闭的清单，但每一个都需要自己的加载器、反量化、模板渲染与内核。九个是文本/多模态模型，另外五个是图像、视频、两套音乐与语音管线：
 
 | 模型 | 磁盘占用 | 结构 | 为什么收它 |
 | --- | --- | --- | --- |
@@ -22,13 +22,14 @@
 | **WeMM-Video-35BA3B** | ≈67.39 GiB，17 分片，完整 BF16 | Qwen3.5-MoE 文本骨干：40 层（30 层 Gated DeltaNet + 10 层 GQA），256 专家 top-8；27 层 ViT 视觉塔；Whisper + Q-Former 音频塔；原生视频解码 | 文本+图像+音频+视频理解 |
 | **Qwen4-35B-A3B-FP8** | ≈56 GiB，33 分片，路由专家 FP8 + 稠密部分 BF16 | 40 层：30 层线性注意力（Gated DeltaNet）+ 10 层全注意力，256 专家 top-8，超连接（count 4 / lowrank 256），PLE n-gram；视觉塔与 WeMM 共用同一份 Qwen-ViT | 文本+图像+视频理解；按发布原样整份运行原生 FP8 checkpoint |
 | **NemoChonk-Nano-95B-A7B-Uncensored** | ≈59 GiB，4 分片，专家 MXFP4 + 稠密 BF16 | Mistral 风格 95B-A7B MoE，打包 MXFP4 专家在 NEON 上原生解码、其余 BF16；8 层 DSA（每位置 256 值 f32 K/V 行）；视觉塔 | 文本+图像理解；打包专家从 SSD 流式读（`--backend metal` 实测 decode ≈10–12 tok/s、prefill ≈34–45 tok/s） |
+| **Muse-Glimmer-1.5-30B-Uncensored** | ≈56 GiB，12 分片，BF16 | 稠密 52 层解码器（6656 宽，32 Q / 2 KV head，3 层滑窗 + 1 层全注意力 NoPE）+ 50 层 ViT-G/14（2×2 pixel shuffle） | 文本+图像+视频理解；整份常驻并 wired（`--backend metal` 实测文本 prefill ≈65–84 tok/s、稳态 decode ≈6.8 tok/s；整步 Metal decode 达 ≈400 GB/s 内存总线的 90%） |
 | **MiniMax-H3-Image** | ≈190 GiB，两棵树 | Qwen3-VL 条件器 → 50 层 DiT → 分块 ViT VAE | 文生图与图像编辑，走 OpenAI 图像接口 |
 | **MiniMax-H3** | ≈72 GiB 常驻（Ref2VA 子集） | 50 层 DiT（hidden 5376，24 个视频 latent）→ 分块视频 VAE + 音频 VAE → mp4 | 文生视频与参考图生视频，走异步 `/v1/videos` 任务接口 |
 | **MiniMax-Music3** | ≈27.01 GiB wired | Qwen3 global LM → RVQ depth decoder → flow DiT → Flow-VAE → 32 kHz stereo | 文生音乐与参考 latent 翻唱，走异步 `/v1/generate` 任务接口 |
 | **YuE2-3B** | ≈6.76 GiB BF16 + ≈0.49 GiB FP32 decoder | 28 层 Mixture-of-Transformers：ABC/codec AR → 64 通道 flow matching NAR → Oobleck VAE | 歌词/ABC 条件的纯音乐与带人声音乐，48 kHz stereo |
 | **Sophon-Realtime-32B-Tag** | ≈42 GiB | 64 层 FP8 thinker → talker → flow + HiFT，24 kHz | 全双工语音走 WebSocket，同一轮里边听边说 |
 
-十三个 checkpoint 共用一条铁律：**任何时刻只常驻一个模型**。图像、视频、音乐与语音管线和文本/多模态后端走同一个 `/v1/models/switch` 热切换，切换前先释放上一个管线。文本/多模态模型的质量铁律不可协商，且在加载期强制：**top-k 就是模型自己的 `num_experts_per_token`**（从不降低），专家从不剪枝，embedding 从不共享，分片缺失时直接失败，而不是悄悄跑一个小一点的模型。
+十四个 checkpoint 共用一条铁律：**任何时刻只常驻一个模型**。图像、视频、音乐与语音管线和文本/多模态后端走同一个 `/v1/models/switch` 热切换，切换前先释放上一个管线。文本/多模态模型的质量铁律不可协商，且在加载期强制：**top-k 就是模型自己的 `num_experts_per_token`**（从不降低），专家从不剪枝，embedding 从不共享，分片缺失时直接失败，而不是悄悄跑一个小一点的模型。
 
 # 目录
 
@@ -41,6 +42,7 @@
   - [用 Inkling-2-Mini 理解文本与图像](#用-inkling-2-mini-理解文本与图像)
   - [Qwen4 文本+图像+视频输入](#qwen4-文本图像视频输入)
   - [WeMM 多模态输入](#wemm-多模态输入)
+  - [Muse-Glimmer 文本+图像+视频输入](#muse-glimmer-文本图像视频输入)
   - [音乐生成 MiniMax-Music3 与 YuE2-3B](#音乐生成-minimax-music3-与-yue2-3b)
 - [配置](#配置)
 - [API](#api)
@@ -135,7 +137,7 @@
 - **语言与依赖**：C11，外加几个 Objective-C 文件做 Metal 桥与原生媒体解码。链接的只有 macOS 系统框架——Accelerate、Metal、CoreImage、ImageIO、CoreGraphics、AVFoundation、AudioToolbox、CoreMedia、VideoToolbox——以及系统自带的 `sqlite3`。没有 Python，没有 BLAS，没有运行期转换步骤。语音的 `.pt` 张量由一个纯 C 的 zip/pickle 读取器（`rt_torch.c`）就地读取，任何 checkpoint 都不做格式转换。
 - **一个二进制，四个子命令**：`setup`（生成合成验证模型）、`run`（单条 prompt，或多条一起批解码）、`serve`（API 服务）、`doctor`（读一遍常驻字节并打印内存计划）。
 - **web 控制台是编译进去的**（`src/webui_embed.c`），所以 `--web` 不需要磁盘上的静态资源，也没有第二个进程；应用是 `apps/` 下的文件，由同一个服务端托管，状态进 sqlite。
-- **十三个 checkpoint 共用一条铁律：同一时刻只常驻一个模型。** 这是带宽决定，不是缺功能：两次生成会互相腰斩缓存。切到图像、视频、音乐或语音模型会先释放文本/多模态引擎，切回来再释放它。
+- **十四个 checkpoint 共用一条铁律：同一时刻只常驻一个模型。** 这是带宽决定，不是缺功能：两次生成会互相腰斩缓存。切到图像、视频、音乐或语音模型会先释放文本/多模态引擎，切回来再释放它。
 
 ## 快速开始
 
@@ -201,6 +203,14 @@ MXFP4 的文本+图像模型（Mistral 风格 MoE，从 SSD 流式读）可这�
     --include '*.safetensors' '*.json' 'tekken.json' -j 2
 ```
 
+稠密 BF16 的文本+图像+视频模型（30B，整份常驻并 wire）：
+
+```sh
+./download_model.sh OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored \
+    -o ./models/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored \
+    --include '*.safetensors' '*.json' -j 2
+```
+
 ### 3. 起服务
 
 ```sh
@@ -211,6 +221,13 @@ sh ./start.sh qwen3.5-9b       # Qwen3.5-9B，128K 上下文（稠密 BF16，18 
 sh ./start.sh wemm            # WeMM-Video-35BA3B，131072 上下文，--backend metal
 sh ./start.sh qwen4           # Qwen4-35B-A3B-FP8，500K 上下文，--backend metal
 sh ./start.sh nc              # NemoChonk-Nano-95B-A7B，8192 上下文，--backend metal（CPU 前向）
+sh ./start.sh muse            # Muse-Glimmer-1.5-30B-Uncensored，131072 上下文，--backend metal
+
+# 可选 DFlash2 草稿器（实验性、opt-in、默认关：实测约 6.4× 更慢，且与逐 token decode
+# 非逐位一致——见 docs/NEMOCHONK.zh-CN.md §9）：
+./cwick serve --root ./models/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored \
+  --drafter ./models/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2 \
+  --backend metal --context 8192 --port 8001 --jev   # 需 CWICK_NC_SPEC=8 且 CWICK_NC_SPEC_EXPERIMENTAL=1 才投机
 
 # Inkling-2-Mini 使用独立的多模态服务配置
 ./cwick serve --root ./models/thinkingmachines/Inkling-2-Mini \
@@ -390,6 +407,34 @@ curl -s http://127.0.0.1:8001/v1/chat/completions \
 System One 仍然是**每个问题一次 prefill，不做 decode**；stream、tools 与
 thinking 保持关闭。内置 Web 控制台支持多图、多音频与多视频上传，可预览/删除，
 并在三种聊天方言与 System One 中回放历史附件。
+
+### Muse-Glimmer 文本+图像+视频输入
+
+`Muse-Glimmer-1.5-30B-Uncensored` 是稠密 30B 模型：52 层文本解码器（6656 宽、
+32 Q / 2 KV head，三层滑窗后接一层全注意力 NoPE）加 50 层 ViT-G/14 视觉塔。
+`/v1/chat/completions`、`/v1/responses`、`/v1/messages` 与 `/v1/systemone`
+都接受文本、图像和视频；附件必须是内联 base64 或 data URL，远程 URL 会被拒绝。
+
+```sh
+IMAGE=$(base64 -i input/sample_1024.png | tr -d '\n')
+
+curl -s http://127.0.0.1:8001/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d "{\"model\":\"Muse-Glimmer-1.5-30B-Uncensored\",\"max_tokens\":256,
+       \"reasoning_effort\":\"medium\",
+       \"messages\":[{\"role\":\"user\",\"content\":[
+         {\"type\":\"text\",\"text\":\"用两句话中文描述这张图片。\"},
+         {\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,$IMAGE\"}}]}]}"
+```
+
+回答就是 checkpoint 自己的 `to=ROLE` 记录流：`to=self` 是推理，
+`to=user`/`to=commentary` 是正文，其他接收者是工具调用，
+`<|eom|>`/`<|eot|>`/`<|start|>` 只是框架、绝不上线。每个流式 delta 本身都是
+完整的 UTF-8 字符串（被拆进两个 byte-level token 的汉字会留到下一个 delta），
+关闭思考时也是逐 token 流出，而不是整段答案挤在最后一个迟到帧里——两条都由
+`test_muse_stream_split` 钉住，数字见 [docs/MUSE.zh-CN.md](docs/MUSE.zh-CN.md)。
+思考深度沿用与其他后端相同的请求字段；预算用尽时引擎写入训练格式的闭合记录，
+所以被截断的一轮仍然给答案，不会返回空的 `content`。
 
 ### 音乐生成 MiniMax-Music3 与 YuE2-3B
 
@@ -633,6 +678,7 @@ prefill；`usage` 照样报 `input_tokens`、`cached_input_tokens`、`prefilled_
 | Inkling-2-Mini | 32K | 2.32 GiB KV + 卷积状态 | 8/128，NVFP4/MXFP8 打包 | **8.5–9.4 tok/s** |
 | Qwen4-35B-A3B-FP8 | 500K（生效上限 262144） | GDN 递推 + 全注意力 KV + PLE n-gram 状态 | 8/256 × 40 层，FP8 | **34.34–34.97 tok/s**（GPU 单步路径，800 token；8000 token 上 33.93）。CPU 池回落实测 16.55–16.89 tok/s（§194/§196） |
 | WeMM-Video-35BA3B | 131072（128K） | 128K 时 GQA/DeltaNet 总状态 ≈5.06 GiB | 8/256 × 40 层 | 见下方 WeMM 实测表 |
+| Muse-Glimmer-1.5-30B-Uncensored | 131072（128K） | 13.0 GiB f32 KV arena（kind 5 快照） | 无——稠密 BF16，52 层全部 wired | **≈6.8 tok/s** 稳态（约 400 GB/s 总线的 90%）；整步 Metal decode，`CWICK_MG_GDEC=0` 回落 CPU |
 
 上下文不抽象，也不免费：MiniMax 上 500K 位置就是 64 GiB 的 KV，直接从专家缓存里出，也就是直接从 token 速率里出。这就是 `start.sh minimax` 把它压在 32K 的原因——量过，不是拍脑袋。
 
@@ -674,7 +720,7 @@ Agent 会话每轮都重发同一段几千 token 的系统提示。重新 prefil
 | --- | --- | --- | --- | --- | --- | --- |
 | 预算 | 0 | 512 | 2048 | 8192 | 16384 | 32768 |
 
-`reasoning_content` 与 `content` 在流式和非流式两条路径上都分离，且来自同一个判断——checkpoint 自己的推理标记（GLM 与 DeepSeek 是 `<think>`，MiniMax 是 `<mm:think>`），不是写死的字符串。工具声明被渲染进各 checkpoint 自己的 `<tools>`/`<tool_call>` 协议，再解析回 OpenAI `tool_calls`；工具调用正在生成时，流被标成 `decode(tools)`，而不是漏进正文。
+`reasoning_content` 与 `content` 在流式和非流式两条路径上都分离，且来自同一个判断——checkpoint 自己的推理标记（GLM 与 DeepSeek 是 `<think>`，MiniMax 是 `<mm:think>`，Muse 是 `to=self` / `to=user` 记录），不是写死的字符串。Muse 的记录语法同时决定工具：除 `self`/`user`/`commentary` 之外的接收者会开启工具解析器，框架字节不会进入任何一个字段。工具声明被渲染进各 checkpoint 自己的 `<tools>`/`<tool_call>` 协议，再解析回 OpenAI `tool_calls`；工具调用正在生成时，流被标成 `decode(tools)`，而不是漏进正文。
 
 **流式工具调用在生成过程中就可见**：模型一写出函数名，三个方言就各自用空的 `arguments` 开启调用，随后追加参数增量（chat 是 `delta.tool_calls[].function.arguments`、Responses 是 `response.function_call_arguments.delta`、Messages 是 `input_json_delta`）。增量会继续落在**参数值内部**，因此「一个很长参数」的工具调用（一段 shell 脚本、一个文件正文）是逐段填充的，而不是最后整体出现。增量拼接结果与最终 payload 逐字节一致；私有进度字段 `delta.cwick_tool` 仍发给内置控制台。实测与结算规则见 DECISIONS §58、§59。
 
@@ -751,6 +797,36 @@ curl -s --noproxy '*' localhost:8001/v1/videos/$JOB/content -o clip.mp4
 | `/v1/systemone`（纯文本） | 708 | — | 8.45 tok/s（84 s） | 无（只读出） |
 
 四个接口都返回 HTTP 200；图像+视频决策回答"是，视频里有人移动"，p=0.9023。上表的 prefill 是带媒体的 prompt，比纯文本 40 tok/s 低，因为图像/视频 token 展开与共用视觉塔都算在请求里。这一轮宿主 wired 内存停在 64.4 GiB、上限 102.4 GiB。
+
+### Muse-Glimmer-1.5-30B-Uncensored 实测
+
+**M3 Max、128 GiB、`--backend metal`** 上的单次完整 API 请求（temperature 0、
+单实例常驻、页缓存已热）。decode 行是整步 Metal 路径；`CWICK_MG_GDEC=0` 选 CPU
+参考路径，两者只差 f32 累加顺序。
+
+| 路径 | 数字 |
+|---|---|
+| 服务启动到监听 | ≈13.6 s（引擎 ready ≈12.4 s，residency set 0.48 s） |
+| 文本 prefill，177–187 token | 1.70–1.77 s，**101.9–109.8 tok/s** |
+| 文本 prefill，692 token | 4.73 s，**146.3 tok/s** |
+| 文本 decode，稳态 | 146.9 ms/token，**6.81 tok/s** |
+| 图像编码（1024² → 36×36 合并网格，1296 行） | ≈50.6 s，50 层 ViT |
+| 图像 prompt prefill（1464 token） | 10.13 s，144.5 tok/s |
+| 图像请求端到端（28 个输出 token） | ≈67.5 s |
+| 视频编码（10 s、18 帧、9 组） | ≈37.7 s |
+| 视频 prompt prefill（1539 token） | 11.00 s，139.9 tok/s |
+| 视频请求端到端（28 个输出 token） | ≈55.0 s |
+| systemone 文本决策（279 token） | 一次 2.49 s prefill（≈111.8 tok/s），无 decode |
+| 前缀缓存，第二次相同 prompt | 169 token 中回放 168（prefill ≈0.2 s） |
+
+真正决定上限的是 roofline：一个 decode token 读 52 层文本（46.87 GiB）加 LM head
+（2.50 GiB）共 53.0 GB，对 ≈400 GB/s 的内存带宽，天花板是 ≈7.5 tok/s。实测
+6.81 tok/s 稳定在 ≈361 GB/s——**总线的 90%**，这就是这个尺寸 BF16 checkpoint 的
+极限。prefill 则是计算受限：一行权重每 64 token 的 tile 只重读一次，所以
+177–187 token 的 prompt 约 105 tok/s，692 token 能到 146。媒体理解（1024² 图像
+约 50 s 的 ViT）和 decode 仍占实际时钟的大头。逐相拆分、精度审计（磁盘上 1436
+个张量全 BF16、不剪枝、f32 累加）与全部 A/B 开关见
+[docs/MUSE.zh-CN.md](docs/MUSE.zh-CN.md)。
 
 ### WeMM-Video-35BA3B 实测
 
@@ -875,6 +951,7 @@ Music3 的 condition encoder、DiT 与 vocoder 均和独立 PyTorch/MPS 参考�
 - [OpenAI 兼容服务端参考](docs/SERVER.zh-CN.md)——API、认证、应用、存储
 - [DeepSeek 后端](docs/DEEPSEEK-PORT.zh-CN.md)
 - [NemoChonk-Nano-95B-A7B 适配与实测](docs/NEMOCHONK.zh-CN.md)
+- [Muse-Glimmer-1.5-30B 适配、流式规则与实测](docs/MUSE.zh-CN.md)
 - [精度与各 checkpoint 的量化](docs/PRECISION.zh-CN.md)
 - [验证套件](tests/test_cwick.c)
 
@@ -907,6 +984,9 @@ cwick/
 │   ├── q4_*.c/.h      Qwen4-35B-A3B-FP8：GDN+全注意力、FP8 MoE、HC、PLE、layer-major prefill
 │   ├── wemm_*.c/.h    WeMM-Video-35BA3B：Qwen3.5-MoE、prompt/媒体、ViT、Whisper+Q-Former
 │   ├── wemm_decode.m  原生 ImageIO / AVFoundation / VideoToolbox / AudioToolbox 解码
+│   ├── nc_*.c/.h      NemoChonk-Nano-95B-A7B：NEON 上的 MXFP4 专家、分块 prefill、视觉、Tekken
+│   ├── mg_*.c/.h      Muse-Glimmer-1.5-30B：稠密 BF16 解码器、ViT-G/14、to=ROLE prompt、
+│   │                  整步 Metal decode（kernel 在 q35_shader.c）
 │   ├── h3*.c/.m       MiniMax-H3-Image：条件器、DiT、分块 VAE
 │   ├── h3v*.c/.m      MiniMax-H3 视频：Ref2VA DiT、时间/空间分块 VAE、mp4
 │   ├── music.c        MiniMax-Music3：global/depth LM、flow DiT、Flow-VAE
@@ -922,7 +1002,8 @@ cwick/
 ├── web/               控制台源码：index.html、app.js、app.css、login.html
 ├── apps/              四个 H5 应用与 manifest.json（井字棋、卡丁车、图像、TeachMe）
 ├── models/            在线下载的权重（.gitignore）
-├── docs/              架构、存储、性能、决策、服务端、精度、图像、视频、语音
+├── docs/              架构、存储、性能、决策、服务端、精度、图像、视频、语音、
+│                      NemoChonk、Muse-Glimmer（中英各一份）
 ├── tests/             test_cwick.c——回归套件
 ├── tools/             独立的 C 探针：内核、分层测试、模型运行器
 ├── start.sh           推荐入口（前缀缓存 + web + 局域网 + 密码）
@@ -931,4 +1012,4 @@ cwick/
 
 ## 许可证
 
-MIT，见 [LICENSE](LICENSE)。
+MIT + NO CLAUDE（MITNC-1.0），见 [LICENSE](LICENSE)。对除 Anthropic, PBC 及其关联方以外的所有人给予 MIT 式宽松许可（SPDX：`LicenseRef-MITNC-1.0`）。

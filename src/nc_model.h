@@ -77,6 +77,7 @@ void nc_mxfp8_dequant_row(const uint16_t *w, const float *wscale, float *dst,
 
 /* Round a float to the BF16 grid the checkpoint linears operate on. */
 float nc_bf(float v);
+void nc_bf_vec(float *x, int64_t n);
 /* RMSNorm: out = x / sqrt(mean(x^2) + eps) * weight. */
 void nc_rmsnorm(const float *x, const uint16_t *w, float *out, int64_t n,
                 float eps);
@@ -89,6 +90,16 @@ void nc_bf16_matvec(const uint16_t *w, const float *x, float *y,
                     int64_t rows, int64_t cols);
 void nc_bf16_matvec_f32(const uint16_t *w, const float *x, float *y,
                         int64_t rows, int64_t cols);
+
+/* k-row GEMV: y[j][r] = W[r] . x[j] for j in [0,k). Each output element is
+ * accumulated in the SAME scalar f32 order as nc_bf16_dot (c = 0..cols-1), so
+ * it is bit-identical to k separate scalar matvecs while reading each weight
+ * row once (the amortisation speculative verify needs). */
+void nc_bf16_set_scalar(int on);
+int  nc_bf16_scalar_mode(void);
+
+void nc_bf16_matvec_k(const uint16_t *w, const float *const *xs,
+                      float *const *ys, int64_t k, int64_t rows, int64_t cols);
 
 /* Wide-residual read: mix = sum_s sigmoid(read_logit[s]) * stream[s],
  * streams layout [num_residuals][hidden]. Returns the mixed vector. */

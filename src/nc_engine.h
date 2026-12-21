@@ -36,6 +36,11 @@ typedef struct nc_engine {
     bool opened;
     cwick_sampler_cfg smp;
 
+    /* Optional DFlash2 speculative drafter (--drafter). NULL when off; the
+     * whole speculative path is skipped and behavior matches the CPU baseline. */
+    struct nc_drafter *drafter;
+    int64_t spec_max;           /* CWICK_NC_SPEC: draft/verify rows, 0 = off */
+
     /* Optional vision-tower output, spliced into the first prompt token.
      * The checkpoint's [IMG] span still has to be rendered by the caller. */
     float *img_embeds;
@@ -79,11 +84,15 @@ typedef struct nc_engine {
     } ctx;
 } nc_engine;
 
-int nc_engine_open(nc_engine *ne, const char *root,
+int nc_engine_open(nc_engine *ne, const char *root, const char *drafter_root,
                    const cwick_model_spec *spec, int64_t capacity,
                    cwick_error *err);
 void nc_engine_close(nc_engine *ne);
 void nc_engine_reset(nc_engine *ne);
+
+/* Attach a DFlash2 drafter checkpoint (borrowed: nc_engine takes ownership and
+ * frees it in nc_engine_close). `root` NULL/empty is a no-op. */
+int nc_engine_set_drafter(nc_engine *ne, const char *root, cwick_error *err);
 
 cwick_status nc_engine_set_images(nc_engine *ne, const float *embeds,
                                   int64_t n_tokens, const int64_t *image_tokens,

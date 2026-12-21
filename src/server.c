@@ -30,6 +30,7 @@
 #include "q35_prompt.h"
 #include "ik_prompt.h"
 #include "nc_prompt.h"
+#include "mg_prompt.h"
 #include "wemm_media.h"
 #include "wemm_prompt.h"
 #include "json.h"
@@ -246,6 +247,9 @@ typedef struct {
     /* Copy of --img / CWICK_IMAGE_MODEL. Kept so a settings switch can load
      * the image pipeline on demand without restarting the process. */
     char image_dir[CWICK_MODEL_ROOT_MAX];
+    /* Copy of --drafter / CWICK_DRAFTER (DFlash2 speculative drafter). Kept so
+     * a POST /v1/models/switch keeps speculative decoding attached. */
+    char drafter_dir[CWICK_MODEL_ROOT_MAX];
     /* Video pipeline, NULL unless a MiniMax-H3 Ref2VA download is
      * resident. Jobs run on their own thread because one clip is minutes to
      * tens of minutes; the HTTP request only creates and polls them. */
@@ -1003,6 +1007,13 @@ static void srv_probe_think_ids(server_ctx *srv) {
     static const char *glm_marks[2] = { "<think>", "</think>" };
     static const char *mm_marks[2] = { "<mm:think>", "</mm:think>" };
     static const char *nc_marks[2] = { "[THINK]", "[/THINK]" };
+    /* Muse-Glimmer has no reasoning tokens: reasoning is a `to=self` record
+     * and the answer is the `to=user` record that follows it. The close
+     * marker is the whole record boundary. */
+    static const char *muse_marks[2] = {
+        " to=self<|message|>",
+        "<|eom|><|start|>assistant to=user<|message|>"
+    };
     const cwick_model_spec *ms = srv->eng[0] ? cwick_engine_spec(srv->eng[0])
                                              : NULL;
     const bool is_mm = ms && strncmp(ms->model_type, "minimax_m3", 10) == 0;
@@ -1011,7 +1022,9 @@ static void srv_probe_think_ids(server_ctx *srv) {
      * GLM's <think> pair here left every answer classified as reasoning with
      * an empty content, because the generated [/THINK] was never recognised. */
     const bool is_nc = ms && strncmp(ms->model_type, "nemochonk_nano", 14) == 0;
-    const char **marks = is_mm ? mm_marks : (is_nc ? nc_marks : glm_marks);
+    const bool is_muse = ms && strncmp(ms->model_type, "muse_glimmer", 12) == 0;
+    const char **marks = is_mm ? mm_marks : (is_nc ? nc_marks
+                                      : (is_muse ? muse_marks : glm_marks));
     srv->think_open_mk = marks[0];
     srv->think_close_mk = marks[1];
     int64_t *dst[2] = { &srv->think_open_id, &srv->think_close_id };
@@ -1096,9 +1109,14 @@ static bool model_id_uses_nc_media(const char *id) {
                   strstr(id, "NemoChonk") != NULL);
 }
 
+static bool model_id_uses_muse(const char *id) {
+    return id && strncasecmp(id, "muse_glimmer", 12) == 0;
+}
+
 static bool model_id_supports_media(const char *id) {
     return model_id_uses_ik(id) || model_id_uses_wemm(id) ||
-           model_id_uses_q4(id) || model_id_uses_nc_media(id);
+           model_id_uses_q4(id) || model_id_uses_nc_media(id) ||
+           model_id_uses_muse(id);
 }
 
 static int validate_body(json_value *root, gen_request *gr, char *errbuf,
@@ -1387,9 +1405,12 @@ static int validate_body(json_value *root, gen_request *gr, char *errbuf,
                                 model_id_uses_wemm(cur ? cur->id : NULL);
                     bool q4 = model_id_uses_q4(model_id) ||
                               model_id_uses_q4(cur ? cur->id : NULL);
+                    bool muse = model_id_uses_muse(model_id) ||
+                                model_id_uses_muse(cur ? cur->id : NULL);
                     /* WeMM understands audio+video; Qwen4 understands image+video
                      * (its video frames are decoded, the audio track is dropped). */
-                    bool bad_kind = audio ? !(wemm) : (video && !(wemm || q4));
+                    bool bad_kind = audio ? !(wemm)
+                                          : (video && !(wemm || q4 || muse));
                     if (!media_ok || bad_kind ||
                         (strcmp(mr->string, "system") == 0 ||
                          strcmp(mr->string, "developer") == 0)) {
@@ -3303,6 +3324,42 @@ static void split_reasoning(const char *text, const char *open_mk,
     *content = cwick_strdup("");
 }
 
+/* Buffered Muse answer: run the same record state machine over the finished
+ * text, so reasoning and content land in the fields the chat protocol names
+ * them by (framing, record headers and tool XML are not emitted). */
+static void muse_split_answer(const char *text, char **reasoning, char **content) {
+    *reasoning = NULL;
+    *content = NULL;
+    if (!text) return;
+    cwick_stream_state st;
+    memset(&st, 0, sizeof(st));
+    st.muse = true;
+    st.assistant_header = true;
+    size_t cap_r = 256, cap_c = 256, n_r = 0, n_c = 0;
+    char *r = (char *)cwick_xmalloc(cap_r);
+    char *c = (char *)cwick_xmalloc(cap_c);
+    r[0] = c[0] = '\0';
+    for (;;) {
+        cwick_segment_kind kind = CWICK_SEG_CONTENT;
+        size_t off = 0, len = 0;
+        if (!cwick_stream_segment(text, strlen(text), true, &st, &kind, &off, &len))
+            break;
+        if (kind == CWICK_SEG_REASONING) {
+            while (n_r + len + 1 > cap_r) { cap_r *= 2; r = cwick_xrealloc(r, cap_r); }
+            memcpy(r + n_r, text + off, len);
+            n_r += len;
+            r[n_r] = '\0';
+        } else {
+            while (n_c + len + 1 > cap_c) { cap_c *= 2; c = cwick_xrealloc(c, cap_c); }
+            memcpy(c + n_c, text + off, len);
+            n_c += len;
+            c[n_c] = '\0';
+        }
+    }
+    *reasoning = n_r ? r : (free(r), NULL);
+    *content = c;
+}
+
 void cwick_phase_account(const cwick_tokenizer *tok, const uint32_t *tokens,
                         size_t n, bool is_chat, size_t out[3]) {
     cwick_phase_account_mk(tok, tokens, n, is_chat, out, NULL, NULL, false);
@@ -3893,10 +3950,11 @@ static void stream_begin(stream_ctx *sc) {
  * the stream incremental: normal text ends in no marker prefix, so every token
  * is forwarded the moment it arrives. */
 static size_t marker_prefix_tail(const char *s, size_t len, const cwick_stream_state *st) {
+    const char *tool_mk = st->tool_mk ? st->tool_mk : "<tool_call>";
     const char *marks[6] = {
         st->inkling ? "<|message_model|>"
                     : (st->close_mk ? st->close_mk : "</think>"),
-        st->inkling ? "<|content_thinking|>" : "<tool_call>",
+        st->inkling ? "<|content_thinking|>" : tool_mk,
         st->inkling ? "<|content_text|>" : "<|content_invoke_tool_json|>",
         "<|content_invoke_tool_json|>", "<|end_message|>",
         "<|content_model_end_sampling|>"
@@ -3992,9 +4050,179 @@ static bool ik_stream_segment(const char *raw, size_t raw_len, bool final,
     }
 }
 
+/* Muse-Glimmer records: [space]"<|start|>assistant"[ space to=ROLE]"<|message|>"
+ * BODY ("<|eom|>" | "<|eot|>"). A turn is a sequence of records: `to=self` is
+ * reasoning, `to=user` / `to=commentary` is answer content, and any other
+ * recipient is a tool call (the rest of the turn belongs to the tool parser).
+ * Records end at eom; eot ends the turn. */
+static bool muse_stream_segment(const char *raw, size_t raw_len, bool final,
+                                cwick_stream_state *st, cwick_segment_kind *kind,
+                                size_t *off, size_t *len) {
+    static const char hdr_start[] = "<|start|>assistant";
+    static const char hdr_msg[] = "<|message|>";
+    for (;;) {
+        if (st->tool_mode) return false;
+        /* Thinking off injects the trained close record before the answer:
+         * `<|eom|><|start|>assistant to=user<|message|>`. The turn then starts
+         * at a record marker instead of a header, so skip it here — the body
+         * branch only sees markers once a header has been classified, and
+         * holding the marker as body would delay the whole answer to the
+         * final flush. */
+        if (st->assistant_header) {
+            static const char *const lead[] = {"<|eom|>", "<|eot|>"};
+            bool skip = false;
+            size_t avail = raw_len - st->sent;
+            for (int i = 0; i < 2; i++) {
+                size_t ml = strlen(lead[i]);
+                if (avail >= ml && memcmp(raw + st->sent, lead[i], ml) == 0) {
+                    st->sent += ml;
+                    if (i == 1) return false;      /* eot ends the turn */
+                    skip = true;
+                    break;
+                }
+                /* a partial leading marker is framing: hold it */
+                if (!final && avail < ml && avail > 0 &&
+                    memcmp(raw + st->sent, lead[i], avail) == 0)
+                    return false;
+            }
+            if (skip) continue;
+        }
+        /* Header first, when we are at a record boundary. */
+        if (st->assistant_header) {
+            size_t p = st->sent;
+            int rec = -1;      /* 0 reasoning, 1 content, 2 tool */
+            size_t body = 0;
+            if (p < raw_len && raw[p] == ' ') p++;
+            if (p + 3 <= raw_len && memcmp(raw + p, "to=", 3) == 0) {
+                const char *nm = raw + p + 3;
+                const char *gt = memchr(nm, '<', raw_len - (size_t)(nm - raw));
+                if (!gt) {
+                    if (!final) return false;
+                    st->assistant_header = false;
+                    st->after_think = true;
+                    continue;
+                }
+                size_t nmlen = (size_t)(gt - nm);
+                const char *m = strstr(gt, hdr_msg);
+                if (!m) {
+                    if (!final) return false;
+                    st->assistant_header = false;
+                    st->after_think = true;
+                    continue;
+                }
+                rec = (nmlen == 4 && memcmp(nm, "self", 4) == 0) ? 0
+                    : ((nmlen == 4 && memcmp(nm, "user", 4) == 0) ||
+                       (nmlen == 9 && memcmp(nm, "commentary", 9) == 0)) ? 1
+                    : 2;
+                body = (size_t)(m - raw) + (sizeof(hdr_msg) - 1);
+                st->assistant_header = false;
+                st->sent = body;
+                st->content_started = false;
+                if (rec == 2) { st->tool_mode = true; return false; }
+                st->after_think = rec == 1;
+                continue;
+            }
+            if (p + sizeof(hdr_start) - 1 <= raw_len &&
+                memcmp(raw + p, hdr_start, sizeof(hdr_start) - 1) == 0) {
+                const char *after = raw + p + sizeof(hdr_start) - 1;
+                const char *m = strstr(after, hdr_msg);
+                if (!m) {
+                    if (!final) return false;
+                    st->assistant_header = false;
+                    st->after_think = true;
+                    continue;
+                }
+                const char *nm = strstr(after, " to=");
+                if (nm && nm < m) {
+                    nm += 4;
+                    size_t nmlen = (size_t)(m - nm);
+                    rec = (nmlen == 4 && memcmp(nm, "self", 4) == 0) ? 0
+                        : ((nmlen == 4 && memcmp(nm, "user", 4) == 0) ||
+                           (nmlen == 9 && memcmp(nm, "commentary", 9) == 0)) ? 1
+                        : 2;
+                } else {
+                    rec = 1;
+                }
+                st->sent = (size_t)(m - raw) + (sizeof(hdr_msg) - 1);
+                st->assistant_header = false;
+                st->content_started = false;
+                if (rec == 2) { st->tool_mode = true; return false; }
+                st->after_think = rec == 1;
+                continue;
+            }
+            /* A partial header must be held, never emitted as body. */
+            if (!final) return false;
+            st->assistant_header = false;
+            st->after_think = true;
+        }
+        const char *eom = strstr(raw + st->sent, "<|eom|>");
+        const char *eot = strstr(raw + st->sent, "<|eot|>");
+        const char *hit = NULL;
+        size_t mlen = 0;
+        if (eom && (!eot || eom < eot)) { hit = eom; mlen = 7; }
+        else if (eot) { hit = eot; mlen = 7; }
+        size_t lim = raw_len;
+        if (!final) {
+            size_t hold = 0;
+            const char *marks[2] = {"<|eom|>", "<|eot|>"};
+            for (int i = 0; i < 2; i++) {
+                size_t ml = strlen(marks[i]);
+                size_t maxk = raw_len < ml - 1 ? raw_len : ml - 1;
+                for (size_t k = maxk; k > 0; k--) {
+                    if (memcmp(raw + raw_len - k, marks[i], k) == 0) {
+                        if (k > hold) hold = k;
+                        break;
+                    }
+                }
+            }
+            /* A detokenized token can end in the middle of a multi-byte
+             * character (byte-level BPE splits one CJK character across
+             * tokens). Emitting that half now would put invalid UTF-8 inside
+             * a JSON string and the client shows a replacement glyph; hold it
+             * for the next delta instead. */
+            size_t uhold = utf8_incomplete_tail(raw, raw_len);
+            if (uhold > hold) hold = uhold;
+            lim = raw_len > hold ? raw_len - hold : 0;
+        }
+        if (st->after_think && !st->content_started) {
+            while (st->sent < lim &&
+                   (raw[st->sent] == '\n' || raw[st->sent] == '\r'))
+                st->sent++;
+        }
+        if (hit && (size_t)(hit - raw) >= st->sent) {
+            size_t p = (size_t)(hit - raw);
+            if (p > st->sent) {
+                *kind = st->after_think ? CWICK_SEG_CONTENT : CWICK_SEG_REASONING;
+                *off = st->sent;
+                *len = p - st->sent;
+                st->sent = p;
+                if (st->after_think) st->content_started = true;
+                return true;
+            }
+            st->sent = p + mlen;
+            st->assistant_header = true;
+            st->content_started = false;
+            if (mlen == 7 && hit == eot && strncmp(hit, "<|eot|>", 7) == 0)
+                return false;
+            continue;
+        }
+        if (lim > st->sent) {
+            *kind = st->after_think ? CWICK_SEG_CONTENT : CWICK_SEG_REASONING;
+            *off = st->sent;
+            *len = lim - st->sent;
+            st->sent = lim;
+            if (st->after_think) st->content_started = true;
+            return true;
+        }
+        return false;
+    }
+}
+
 bool cwick_stream_segment(const char *raw, size_t raw_len, bool final,
                          cwick_stream_state *st, cwick_segment_kind *kind,
                          size_t *off, size_t *len) {
+    if (st->muse)
+        return muse_stream_segment(raw, raw_len, final, st, kind, off, len);
     if (st->inkling)
         return ik_stream_segment(raw, raw_len, final, st, kind, off, len);
     for (;;) {
@@ -4015,7 +4243,9 @@ bool cwick_stream_segment(const char *raw, size_t raw_len, bool final,
         }
 
         const char *close_mk = st->close_mk ? st->close_mk : "</think>";
-        const char *marker = st->after_think ? "<tool_call>" : close_mk;
+        const char *marker = st->after_think
+                                 ? (st->tool_mk ? st->tool_mk : "<tool_call>")
+                                 : close_mk;
         const char *hit = strstr(raw, marker);
         size_t lim = raw_len;
         if (!final) {
@@ -5289,6 +5519,11 @@ static bool model_uses_nc_template(const cwick_engine *eng) {
     return spec && strncmp(spec->model_type, "nemochonk_nano", 14) == 0;
 }
 
+static bool model_uses_muse_template(const cwick_engine *eng) {
+    const cwick_model_spec *spec = eng ? cwick_engine_spec(eng) : NULL;
+    return spec && model_id_uses_muse(spec->model_type);
+}
+
 static bool model_uses_wemm_template(const cwick_engine *eng) {
     const cwick_model_spec *spec = eng ? cwick_engine_spec(eng) : NULL;
     return spec && (model_id_uses_wemm(spec->model_type) ||
@@ -5697,6 +5932,35 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
             cwick_image_batch_free(&batch);
         }
         nc_prompt_free_images(imgs, nimgs);
+    } else if (gr->is_chat && gr->messages_json && model_uses_muse_template(eng)) {
+        mg_media_src *media = NULL;
+        size_t nmedia = 0;
+        st = cwick_engine_muse_prompt_encode(eng, srv->tok, gr->messages_json,
+                                             gr->tools_json, gr->effort_level,
+                                             &media, &nmedia, &ids, &nids, err);
+        if (st == CWICK_OK) {
+            if (nmedia)
+                CWICK_INFO(req_tag(gr->rid), "vision: encoding %zu attachment(s) "
+                           "for Muse-Glimmer", nmedia);
+            int mbudget = think_budget_effective(gr->effort_level);
+            st = cwick_engine_muse_media_prepare(eng, srv->tok, media, nmedia,
+                                                 mg_effort_strength(gr->effort_level),
+                                                 mbudget, err);
+        }
+        if (st == CWICK_OK) {
+            uint32_t *expanded = NULL;
+            int64_t n_expanded = 0;
+            st = cwick_engine_muse_expand(eng, ids, nids, &expanded,
+                                          &n_expanded, err);
+            if (st == CWICK_OK) {
+                free(ids);
+                ids = expanded;
+                nids = n_expanded;
+            } else {
+                free(expanded);
+            }
+        }
+        mg_prompt_free_media(media, nmedia);
     } else if (gr->is_chat && gr->messages_json && model_uses_wemm_template(eng)) {
         st = wemm_chat_encode(eng, srv->tok, gr->messages_json, gr->tools_json,
                               gr->effort_level, gr, &ids, &nids, err);
@@ -5709,6 +5973,9 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
                                        &ids, &nids, err);
     } else {
         st = cwick_tokenizer_encode(srv->tok, gr->prompt, &ids, &nids, err);
+        if (st == CWICK_OK && model_uses_muse_template(eng))
+            st = cwick_engine_muse_media_prepare(eng, srv->tok, NULL, 0,
+                                                 mg_effort_strength("关"), 0, err);
     }
     if (st != CWICK_OK) {
         cwick_metrics_request_error_admitted("tokenize");
@@ -5743,8 +6010,11 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
     /* Inkling's template has no <think> block: its content markers are part
      * of the message, not a reasoning envelope, so every generated token is
      * answer content from the first step. */
+    const bool muse_closed =
+        gr->is_chat && model_uses_muse_template(eng) &&
+        think_budget_effective(gr->effort_level) <= 0;
     const bool pfx_closed_at_start =
-        (gr->is_chat && model_uses_ik_template(eng)) ||
+        (gr->is_chat && model_uses_ik_template(eng)) || muse_closed ||
         (gr->is_chat && srv->think_close_id >= 0 && nids > 0 &&
          ((int64_t)ids[nids - 1] == srv->think_close_id ||
           ((model_uses_mm_template(eng) || model_uses_q35_template(eng) ||
@@ -5962,7 +6232,10 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
         sc.split.after_think = !gr->is_chat || pfx_closed_at_start;
         sc.split.open_mk = srv->think_open_mk;
         sc.split.close_mk = srv->think_close_mk;
+        sc.split.muse = model_uses_muse_template(eng);
+        sc.split.assistant_header = sc.split.muse;
         sc.split.inkling = model_uses_ik_template(eng);
+        sc.split.tool_mk = model_uses_muse_template(eng) ? "<atem:function_calls>" : NULL;
         sc.raw_cap = 256;
         sc.raw = cwick_xmalloc(sc.raw_cap);
         sc.raw[0] = '\0';
@@ -6001,7 +6274,10 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
         ptk.split.after_think = !gr->is_chat || pfx_closed_at_start;
         ptk.split.open_mk = srv->think_open_mk;
         ptk.split.close_mk = srv->think_close_mk;
+        ptk.split.muse = model_uses_muse_template(eng);
+        ptk.split.assistant_header = ptk.split.muse;
         ptk.split.inkling = model_uses_ik_template(eng);
+        ptk.split.tool_mk = model_uses_muse_template(eng) ? "<atem:function_calls>" : NULL;
         ptk.tok = srv->tok;
         ptk.cap = 64;
         ptk.buf = cwick_xmalloc(ptk.cap);
@@ -6146,7 +6422,9 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
             }
         }
         ik_output_free(&parsed);
-    } else if (gr->is_chat)
+    } else if (gr->is_chat && model_uses_muse_template(eng))
+        muse_split_answer(text, &reasoning, &answer);
+    else if (gr->is_chat)
         split_reasoning(text, srv->think_open_mk, srv->think_close_mk,
                         pfx_closed_at_start, &reasoning, &answer);
     else answer = cwick_strdup(text);
@@ -7636,6 +7914,7 @@ static int srv_switch_model(server_ctx *srv, const cwick_model_entry *target,
     cwick_engine_options eopt;
     memset(&eopt, 0, sizeof(eopt));
     eopt.model_root = target->root;
+    eopt.drafter_root = srv->drafter_dir[0] ? srv->drafter_dir : NULL;
     eopt.max_context = srv->context_capacity;
     eopt.spine = srv->spine_kind;
     eopt.max_new_tokens = srv->max_tokens;
@@ -12657,6 +12936,11 @@ cwick_status cwick_server_run(cwick_engine *eng, const cwick_server_options *opt
     srv.max_tokens = opt->max_tokens > 0 ? opt->max_tokens : 1000000;
     srv.max_request_bytes = opt->max_request_bytes > 0 ? opt->max_request_bytes
                                                        : CWICK_SERVER_MAX_BODY;
+    {
+        const char *dd = (opt && opt->drafter_dir && *opt->drafter_dir)
+                       ? opt->drafter_dir : getenv("CWICK_DRAFTER");
+        if (dd && *dd) snprintf(srv.drafter_dir, sizeof(srv.drafter_dir), "%s", dd);
+    }
     {
         /* --img wins; the environment variable stays as the fallback for
          * launchers that have not been switched over yet. The resolved path

@@ -67,6 +67,27 @@ int q35_gpu_commit_rows(int j);
 void    *q35m_device(void);
 void    *q35m_encoder(void);
 
+/* ---- the C-side Metal runtime (q35_gpu.m) -------------------------- *
+ * Used by q35_gpu.c's schedule, by q4_gpu.c, and by any backend that wants
+ * the single-row BF16 GEMV without its own shader. q35m_init returns 1 when
+ * it brought the runtime up, 0 when it was already up or no device exists;
+ * q35m_max_buffer()>0 is the cheap "is it usable" test. */
+int      q35m_init(void);
+void     q35m_shutdown(void);
+uint64_t q35m_max_buffer(void);
+void    *q35m_alloc(size_t bytes, int shared, void **host);
+void     q35m_free(void *h);
+int      q35m_resolve(const void *p, size_t len, void **buf, size_t *off);
+int      q35m_begin(void);
+int      q35m_flush(void);
+int      q35m_flush_async(void);
+int      q35m_sync(void);
+void     q35m_abort(void);
+int      q35m_gemv(void *W, size_t woff, uint32_t k, uint32_t cols,
+                   void *X, size_t xoff, void *O, size_t ooff);
+int q35m_embed(void *E, size_t eoff, void *X, size_t xoff, uint32_t dim,
+               uint32_t tok);
+
 /* Diagnostic: a buffer-scope barrier before every dispatch, gated on
  * CWICK_Q4_GPU_BARRIER. The schedule assumes back-to-back dispatches in one
  * encoder are ordered by construction; this turns that assumption into
@@ -97,6 +118,39 @@ int q35m_buf_write(void *buf, size_t off, const void *p, size_t len);
  * reads them on this macOS, so everything small goes by value. Only ever use
  * this for memory the GPU will not write: a copy does not propagate back. */
 int q35m_bind_copy(const void *p, size_t len, void **buf, size_t *off);
+
+/* ---- Muse-Glimmer single-row decode kernels ------------------------ *
+ * Compiled lazily from cwick_mg_shader_source() into a second pipeline table
+ * on the same q35m runtime. q35m_mg_init() returns 1 when the pipeline states
+ * are ready; the encode calls below return 0 when no q35m_begin() is open or
+ * the kernels are not initialised. All take buffer handles plus byte offsets,
+ * matching the q35m_* family. */
+int q35m_mg_init(void);
+int q35m_mg_gemv(void *W, size_t woff, uint32_t k, uint32_t cols,
+                 void *X, size_t xoff, void *O, size_t ooff);
+int q35m_mg_norm(void *X, size_t xoff, void *W, size_t woff,
+                 void *O, size_t ooff, uint32_t n, float eps, uint32_t has_w);
+int q35m_mg_cnorm_res(void *Src, size_t soff, void *W, size_t woff,
+                      void *X, size_t xoff, uint32_t n, float eps);
+int q35m_mg_qk(void *Q, size_t qoff, void *K, size_t koff, void *Cos,
+               size_t coff, void *Sin, size_t soff, uint32_t nq, uint32_t nkv,
+               uint32_t hd, float eps, float qscale, uint32_t rope);
+int q35m_mg_kv_store(void *K, size_t koff, void *V, size_t voff,
+                     void *Kc, size_t kcoff, void *Vc, size_t vcoff,
+                     uint32_t kvrow, uint32_t cap, uint32_t pos, uint32_t hd);
+int q35m_mg_scores(void *Q, size_t qoff, void *Kc, size_t kcoff, void *S,
+                   size_t soff, uint32_t heads, uint32_t hd, uint32_t cap,
+                   uint32_t keys, uint32_t kstart, uint32_t group, float scale);
+int q35m_mg_softmax(void *S, size_t soff, uint32_t heads, uint32_t keys);
+int q35m_mg_av(void *S, size_t soff, void *Vc, size_t vcoff, void *Part,
+               size_t poff, uint32_t heads, uint32_t hd, uint32_t cap,
+               uint32_t keys, uint32_t kstart, uint32_t group, uint32_t chunk,
+               uint32_t nchunks);
+int q35m_mg_combine_gate(void *Part, size_t poff, void *Gate, size_t goff,
+                         void *Out, size_t ooff, uint32_t nchunks,
+                         uint32_t heads, uint32_t hd);
+int q35m_mg_silu_mul(void *G, size_t goff, void *U, size_t uoff, uint32_t n);
+int q35m_mg_softcap(void *L, size_t loff, uint32_t n, float mult, float cap);
 
 /* Distinct no-copy wraps handed out so far. A number that keeps growing while
  * the model is loaded means the wrap cache is missing and the same pages are

@@ -1338,3 +1338,30 @@ GPU 路径首个 decode 分叉，是一组每层的 norm 小 buffer 在命令缓
 `PFX_VERSION = 2`；`CWICK_PFX_Q4=1` 让同前缀的下一轮命中快照（3573 token 的第二轮
 32.0 秒 → 1.4 秒、输出逐字节一致）。用 `tools/qtest.sh` 与 `tools/systemone-bench.sh` 复现。
 
+
+## Muse-Glimmer-1.5-30B-Uncensored：稠密 BF16 的 roofline（2026-12-21）
+
+它是 MoE 后端的稠密对照：52 层文本、没有专家，≈55.46 GiB 整份常驻并 wired。
+一个 decode token 读 52 层（46.87 GiB）加 LM head（2.50 GiB）共 53.0 GB，对
+≈400 GB/s 的内存带宽，一步的天花板是 ≈7.5 tok/s。实测 146.9 ms/token
+（6.81 tok/s）稳定在 ≈361 GB/s——**总线的 90%**；整步 Metal 调度（`mg_gdec`，
+每层组一个 command buffer）把早先逐子层调度的 2.6–4.0 tok/s 补了上来，且没有
+改变精度。
+
+| 请求 | 输入 | decode | prefill | 备注 |
+|---|---|---|---|---|
+| 169 token 文本 | chat | 5.88 tok/s（24 输出），稳态 6.81 | 101.9–109.8 tok/s | 177–187 token 的 prompt；1.70–1.77 s |
+| 692 token 文本 | chat | — | 146.3 tok/s（4.73 s） | prefill 随块增大而升高：一行权重每 64 token 的 tile 只读一次 |
+| 279 token 决策 | systemone | 无 | ≈111.8 tok/s（2.49 s） | 一次 prefill，读字母分布 |
+| 1024² 图像 | messages | 65 个输出 token | 144.5 tok/s | 50.6 s ViT 编码（1296 行）+ 10.13 s prefill；端到端 ≈67.5 s |
+| 10 s 视频 | chat | 28 个输出 token | 139.9 tok/s | 37.7 s 原生解码 + 媒体编码；端到端 ≈55.0 s |
+
+prefill 是计算受限而不是带宽受限（每层五个 GEMM，64×64 / 64×128 tile 上
+8–10 TFLOPS 的 BF16 MMA）；decode 才是 roofline。要达到 20 tok/s 需要
+≈1.06 TB/s，或者 INT4 下 ≈14 GiB 权重，这两条都被质量铁律排除。流式边界单独
+测量：关闭思考时首个 delta 在 1.62 s 到达，71 token 的回答分成 65 个 content 帧，
+文本与图像请求的全部分载荷都没有非法 UTF-8（切分器扣留不完整 UTF-8 尾巴并跳过
+注入的闭合记录——见 [MUSE.zh-CN.md](MUSE.zh-CN.md) 与
+`test_muse_stream_split`）。GPU attention（`mgattnprobe` max|d| ≤ 8.9e-8）与
+半精度激活 MMA 内核（逐位相同，d = 0.0）连同 A/B 开关见
+[MUSE.zh-CN.md](MUSE.zh-CN.md)。

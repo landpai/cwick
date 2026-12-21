@@ -1630,3 +1630,33 @@ per-step GPU time. The prefix snapshot is written grouped by state kind
 the snapshot (a 3573-token second turn went 32.0 s → 1.4 s, byte-identical output).
 Reproduce with `tools/qtest.sh` and `tools/systemone-bench.sh`.
 
+
+## Muse-Glimmer-1.5-30B-Uncensored: a dense BF16 roofline (2026-12-21)
+
+The dense counterpart to the MoE backends: 52 text layers, no experts, and the
+whole ≈55.46 GiB checkpoint resident and wired. A decode token reads the 52
+layers (46.87 GiB) and the LM head (2.50 GiB) once — 53.0 GB against ≈400 GB/s
+of memory bandwidth — so the ceiling for one step is ≈7.5 tok/s. The measured
+146.9 ms/token (6.81 tok/s) sustains ≈361 GB/s, **90% of the bus**; the
+whole-step Metal schedule (`mg_gdec`, one command buffer per layer group) closed
+the gap from the earlier per-sublayer schedule at 2.6–4.0 tok/s without changing
+precision.
+
+| request | input | decode | prefill | note |
+|---|---|---|---|---|
+| 169-token text | chat | 5.88 tok/s (24 out), 6.81 steady | 101.9–109.8 tok/s | 177–187-token prompts; 1.70–1.77 s |
+| 692-token text | chat | — | 146.3 tok/s (4.73 s) | prefill rises with chunk size: one weight row read per 64-token tile |
+| 279-token decision | systemone | none | ≈111.8 tok/s (2.49 s) | one prefill, letter readout |
+| 1024² image | messages | 65 output tokens | 144.5 tok/s | 50.6 s ViT encode (1296 rows) + 10.13 s prefill; ≈67.5 s end to end |
+| 10 s video | chat | 28 output tokens | 139.9 tok/s | 37.7 s native decode + media encode; ≈55.0 s end to end |
+
+Prefill is compute-bound rather than bandwidth-bound (five GEMMs per layer over
+8–10 TFLOPS of BF16 MMA on the 64×64 / 64×128 tiles); decode is the roofline.
+Reaching 20 tok/s would need ≈1.06 TB/s, or ≈14 GiB of weights at INT4, which the
+quality rules forbid. Streaming framing is measured separately: thinking off
+delivers the first delta at 1.62 s and 65 content frames for a 71-token answer,
+with zero malformed UTF-8 payloads across text and image requests (the segmenter
+holds an incomplete UTF-8 tail and skips the injected close record — see
+[MUSE.md](MUSE.md) and `test_muse_stream_split`). GPU attention (`mgattnprobe`
+max|d| ≤ 8.9e-8) and the half-activation MMA kernels (bit-identical, d = 0.0)
+are documented with their A/B switches in [MUSE.md](MUSE.md).

@@ -1,11 +1,13 @@
-# Architecture — one C process, seven text/multimodal checkpoints, one Mac
+# Architecture — one C process, nine text/multimodal checkpoints, one Mac
 
 <p align="center"><a href="ARCHITECTURE.md">English</a> · <a href="ARCHITECTURE.zh-CN.md">简体中文</a></p>
 
 CWICK runs complete, never-pruned checkpoints on a single Apple Silicon Mac: GLM-5.3-flash
 (≈306 GiB), DeepSeek-V4.1-Flash-1017 (≈475 GiB), MiniMax-M3.1-Flash (≈233 GiB),
-Qwen3.5-9B (≈18 GiB), Qwen4-35B-A3B-FP8 (≈56 GiB), Inkling-2-Mini (≈18.18 GiB) and
-WeMM-Video-35BA3B (≈67.39 GiB, full BF16) — one binary, no helper processes, no runtime
+Qwen3.5-9B (≈18 GiB), Qwen4-35B-A3B-FP8 (≈56 GiB), Inkling-2-Mini (≈18.18 GiB),
+WeMM-Video-35BA3B (≈67.39 GiB, full BF16), NemoChonk-Nano-95B-A7B-Uncensored
+(≈59 GiB, MXFP4 experts streamed) and Muse-Glimmer-1.5-30B-Uncensored
+(≈55.46 GiB, full BF16) — one binary, no helper processes, no runtime
 conversion step. The image,
 video, music and realtime pipelines share the same process and resident slot. This document
 maps each C component to the part of the model it implements, and says which parts are
@@ -23,14 +25,14 @@ space.
 ## Model contract
 
 `model.c` reads inert JSON, validates every performance-critical dimension, and fails
-closed before opening any weight payload. The quality guards hold for all seven
+closed before opening any weight payload. The quality guards hold for all nine
 text/multimodal checkpoints:
 
 - `tie_word_embeddings` must be false;
 - `num_experts_per_token` is used exactly as the model defines it (top-k is never
   reduced) and every expert must be present in the corpus;
 - a missing shard is a refusal to start, not a smaller model;
-- dtype and block sizes are validated per backend rather than assumed: the seven
+- dtype and block sizes are validated per backend rather than assumed: the nine
   checkpoints do not share a quantization scheme.
 
 ## Backends
@@ -47,9 +49,11 @@ same two entry points (`prefill`, `decode`) on whichever backend is resident.
 | Qwen4-35B-A3B-FP8 | `q4_model.c` `q4_forward.c` `q4_engine.c` `q4_gpu.c` `q4_gpu.m` `q4_gpu_shader.c` (+ `q4.h`) | native FP8-E4M3 routed experts (128×128 block scales, dequantized on the fly) + BF16 dense, four-stream hyper-connections, PLE n-gram + shared Qwen-ViT tower | 30 Gated DeltaNet + 10 full attention, 256 experts top-8; GPU decode as one command buffer |
 | Inkling-2-Mini | `ik.c` `ik_engine.c` `ik_prompt.c` `ik_vision.c` (+ `ik.h`) | packed NVFP4/MXFP8 experts + vision tower | looped attention + vision |
 | WeMM-Video-35BA3B | `wemm_model.c` `wemm_engine.c` `wemm_prompt.c` `wemm_media.c` `wemm_vision.c` `wemm_audio.c` `wemm_decode.m` (+ `wemm*.h`) | full BF16, ≈67.39 GiB | 30 Gated DeltaNet + 10 GQA; 256 experts, top-8 |
+| NemoChonk-Nano-95B-A7B-Uncensored | `nc_model.c` `nc_forward.c` `nc_engine.c` `nc_vision.c` `nc_prompt.c` `nc_tok.c` (+ `nc*.h`) | MXFP4 experts decoded natively on NEON, BF16 elsewhere; streamed from SSD | Mistral-style 95B-A7B, 256 experts, 8 DSA layers; vision tower |
+| Muse-Glimmer-1.5-30B-Uncensored | `mg_model.c` `mg_vision.c` `mg_prompt.c` `mg_engine.c` (+ `mg.h`), Metal kernels in `q35_shader.c` / `q35_gpu.m` | dense BF16, ≈55.46 GiB, resident and wired | 52 layers: 3 sliding-window + 1 full NoPE layer, 32 Q / 2 KV heads; 50-layer ViT-G/14; whole-step Metal decode |
 
 `pfx.c`, `stream.c`, `sample.c`, `tokenizer.c`, `tools.c` and the server are shared by all
-seven; the loader, precision handling, prompt template and kernels are family-specific.
+nine; the loader, precision handling, prompt template and kernels are family-specific.
 Qwen4's chat template is its own (`encode_q4()`, selected via `wemm_prompt_opts.q4`); it is
 not interchangeable with Qwen3.5's, and its prefix snapshot is written grouped by state
 kind rather than by layer order (DECISIONS §179/§183). Its decode path encodes all 40
@@ -93,6 +97,28 @@ AudioToolbox conversion to mono 16 kHz float PCM for the audio tower. Decode bud
 audio duration. Remote media URLs are never fetched; all API attachments are inline
 base64 or base64 data URLs. Chat Completions, Responses, Messages and System One all feed
 this same ordered media path; their wire shapes are documented in [SERVER.md](SERVER.md).
+
+## Muse-Glimmer-1.5-30B-Uncensored
+
+Muse is the dense counterpart of the MoE backends: 52 text layers, hidden 6656, 32
+query heads and 2 KV heads, no experts, ≈55.46 GiB of BF16 weights that fit inside the
+80% ceiling and stay wired. The attention mix is three sliding-window layers (2048
+keys) followed by one full-attention layer with rotation disabled; Q/K are
+RMS-normalised per head (Q then scaled by 3.87), the attention output is gated by
+`sigmoid(gate_proj(x))`, decoder norms are centred (`x * (1 + w)`) and the logits are
+tanh-softcapped at 20. Decode is one Metal command buffer over all 52 layers plus the
+LM head (`mg_gdec`), which sustains ≈90% of the memory bus; `CWICK_MG_GDEC=0` selects
+the CPU reference.
+
+`mg_vision.c` runs a 50-layer ViT-G/14 (hidden 1536, patch 14, temporal pair 2, 2×2
+pixel shuffle), then the 6144→4096→6656 adapter. `mg_prompt.c` renders the
+checkpoint's own `to=ROLE` record template instead of a `<think>` marker: `to=self`
+records are reasoning, `to=user`/`to=commentary` are content, any other recipient is a
+tool call, and `<|eom|>`/`<|eot|>`/`<|start|>` are framing. `muse_stream_segment` in
+`server.c` is the only consumer of that grammar; it also holds an incomplete UTF-8
+tail across deltas (byte-level BPE splits a CJK character into two tokens) and skips a
+leading close record, so every delta is valid JSON text and thinking off still streams
+per token. Numbers and the regression test are in [MUSE.md](MUSE.md).
 
 ## Weight spine (the GLM path)
 
@@ -275,7 +301,8 @@ Four parts, and each is per family rather than global:
 
 - **grammar** — GLM and DeepSeek get the turn with the thinking block already closed
   (`glm-chat-closed`, `deepseek-chat-closed`), MiniMax its plain chat turn, Qwen3.5 its
-  non-thinking turn, Inkling its image-aware turn, and WeMM its `wemm-chat-closed` turn;
+  non-thinking turn, Inkling its image-aware turn, WeMM its `wemm-chat-closed` turn, and
+  Muse its `muse-glimmer-chat-closed` record turn;
 - **readout** — the letters are resolved against the resident tokenizer (26/26 on the
   original three shipped checkpoints), which is why switching models also switches the
   interface;
@@ -285,8 +312,8 @@ Four parts, and each is per family rather than global:
   the cross-token state is addressed by position: MiniMax yes, GLM and DeepSeek no
   (`|dp|` 0.41 / 0.56, answers change), so those two pay one full prefill per question.
   Media-bearing requests also pay one full prefill per question;
-- **media** — Inkling accepts ordered `images`; WeMM accepts ordered top-level `images`,
-  `audios` and `videos`. WeMM decodes and embeds the attachments once per request, expands
+- **media** — Inkling and Muse accept ordered `images` (Muse also takes `videos`);
+  WeMM accepts ordered top-level `images`, `audios` and `videos`. WeMM decodes and embeds the attachments once per request, expands
   each question's prompt with the resulting sequences and MRoPE positions, resets engine
   state, and performs one full media-aware prefill per question. No token is decoded.
   The measurements for text prefix reuse are in [DECISIONS.md](DECISIONS.md) §44.

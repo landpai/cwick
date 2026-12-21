@@ -74,6 +74,17 @@ typedef struct nc_forward {
     float *wdeq;    /* cap_inter */
     float *logits;  /* vocab_size */
     int64_t cap_inter;
+    /* DFlash2 target-layer taps: per configured block index, the post-block
+     * readout (the normalized mixer input feeding the next block, or the final
+     * hidden for the last block) of the most recent step. taps is [n_taps][H]. */
+    int n_taps;
+    int64_t tap_layers[8];
+    float *taps;
+    /* Optional verify outputs (borrowed, set by nc_forward_verify): per-row
+     * logits [P][V] and per-row taps [P][n_taps][H] for a speculative verify
+     * pass. NULL in the normal prefill path. */
+    float *vfy_logits;
+    float *vfy_taps;
     bool ready;
     void *gpu_eng;   /* device engine ctx (CWICK_NC_GPU_ENGINE), else NULL */
     void *gpu_w;     /* cwick_nc_mixer_weights[n_blocks] for GDP blocks, else NULL */
@@ -89,6 +100,16 @@ void nc_mtp_measure(nc_forward *f, const uint32_t *prompt, int64_t n, int gen);
 void nc_mtp_spec_measure(nc_forward *f, const uint32_t *prompt, int64_t n, int gen);
 void nc_gpu_verify_mixer(nc_forward *f);
 void nc_forward_reset(nc_forward *f);
+
+/* Configure target-layer taps (block indices) and allocate their buffer. */
+void nc_forward_set_taps(nc_forward *f, const int64_t *layers, int n);
+
+/* Snapshot / restore the cross-token recurrent state (GDP ssm+conv, DSA
+ * kv_len) so a speculative verify pass can be rolled back on a rejected draft.
+ * Streams are re-seeded each step and need no snapshot. */
+size_t nc_forward_state_bytes(const nc_forward *f);
+void nc_forward_state_save(const nc_forward *f, void *buf);
+void nc_forward_state_restore(nc_forward *f, const void *buf);
 
 /* Run one token at absolute position `pos`. `logits_out` has vocab_size entries.
  * image_embeds (optional, n_img tokens of hidden) are injected at the token
@@ -113,6 +134,14 @@ cwick_status nc_forward_prefill(nc_forward *f, const uint32_t *tokens, int64_t n
                                 int64_t img_tokens, int64_t *img_used,
                                 uint32_t image_token_id, float *logits_last,
                                 cwick_error *err);
+
+/* Speculative verify pass: run `k` tokens through the batched prefill machinery
+ * in one weight pass and emit every row's logits (logits_all [k][V]) and, when
+ * taps are configured, every row's target-layer taps (taps_all [k][n_taps][H]).
+ * State is left advanced by k; the caller snapshots/restores around it. */
+cwick_status nc_forward_verify(nc_forward *f, const uint32_t *tokens, int64_t k,
+                               int64_t pos0, float *logits_all, float *taps_all,
+                               cwick_error *err);
 
 #ifdef __cplusplus
 }

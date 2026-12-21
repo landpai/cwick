@@ -91,13 +91,34 @@ static void test_bf16(void) {
         if (d > tol) { ok = 0; fprintf(stderr, "  bf16 %g -> %g\n", vals[i], r); }
     }
     CHECK(ok, "bf16 round-trip");
+    /* Exact round-to-nearest-even checks at the 16-bit boundary: the tie
+     * cases select the even neighbour and one step past a tie must round up. */
+    static const struct { uint32_t in; uint16_t out; } rne[] = {
+        { 0x3f808000u, 0x3f80u },   /* tie, even lower -> stay */
+        { 0x3f818000u, 0x3f82u },   /* tie, odd lower -> round to even */
+        { 0x3f808001u, 0x3f81u },   /* just above tie -> up */
+        { 0x3f807fffu, 0x3f80u },   /* just below tie -> down */
+        { 0xbf818000u, 0xbf82u },   /* negative tie follows magnitude */
+    };
+    int rne_ok = 1;
+    for (size_t i = 0; i < sizeof(rne) / sizeof(rne[0]); i++) {
+        float f;
+        memcpy(&f, &rne[i].in, sizeof(f));
+        uint16_t got = cwick_f32_to_bf16(f);
+        if (got != rne[i].out) {
+            rne_ok = 0;
+            fprintf(stderr, "  bf16 rne %08x -> %04x (want %04x)\n",
+                    rne[i].in, got, rne[i].out);
+        }
+    }
+    CHECK(rne_ok, "bf16 round-to-nearest-even boundaries");
 }
 
 /* ------------------------------------------------------------------ */
 /* 3. MXFP4 GEMV (NEON vs scalar reference)                            */
 /* ------------------------------------------------------------------ */
 static void test_mxfp4(void) {
-    const int rows = 4, cols = 32;
+    enum { rows = 4, cols = 32 };
     uint8_t p[rows * cols / 2];
     uint8_t s[rows * cols / 32];
     float x[cols], y_neon[rows], y_ref[rows];
@@ -130,7 +151,7 @@ static void test_mxfp4(void) {
  * With x = 1 the dot product is the sum of the dequantized values, so the
  * arithmetic stays checkable on paper. */
 static void test_mxfp4_spec(void) {
-    const int rows = 2, cols = 64;            /* two 32-element groups */
+    enum { rows = 2, cols = 64 };            /* two 32-element groups */
     uint8_t p[rows * cols / 2], s[rows * cols / 32];
     float x[cols], y[rows];
 
@@ -1657,6 +1678,8 @@ static void test_models(void) {
           cwick_model_type_supported("qwen3_5") &&
           cwick_model_type_supported("qwen3_5_text") &&
           cwick_model_type_supported("wemm_qwen3_5_moe") &&
+          cwick_model_type_supported("muse_glimmer") &&
+          cwick_model_type_supported("muse_glimmer_text") &&
           cwick_model_type_supported("glm_5_3_flash_synthetic") &&
           cwick_model_type_supported("glm-5.3-flash-synthetic-mhc"),
           "compat: every architecture with kernels in this build is accepted");
@@ -3621,6 +3644,7 @@ typedef struct {
     char reasoning[1024];
     char content[1024];
     bool tool_mode;
+    bool utf8_ok;      /* every emitted delta was a complete UTF-8 string */
 } split_out;
 
 static void run_split(const char *full, size_t step, split_out *o) {
@@ -3756,6 +3780,122 @@ static void test_stream_split(void) {
         run_split("<thin ice></think>ok", step, &o);
         snprintf(msg, sizeof(msg), "split: near-miss opener kept verbatim (step=%zu)", step);
         CHECK(strcmp(o.reasoning, "<thin ice>") == 0 && strcmp(o.content, "ok") == 0, msg);
+    }
+}
+
+/* Muse-Glimmer asks the model to write `to=ROLE` records itself, so the
+ * splitter has its own grammar. Its detokenized bytes arrive one token at a
+ * time and a CJK character is routinely split across two tokens; every delta
+ * therefore has to be a complete UTF-8 string on its own, otherwise a client
+ * that JSON-parses each delta shows a replacement glyph. */
+static bool utf8_wellformed(const char *s, size_t n) {
+    size_t i = 0;
+    while (i < n) {
+        unsigned char c = (unsigned char)s[i];
+        size_t need;
+        int64_t cp;
+        if (c < 0x80) { i++; continue; }
+        if ((c & 0xE0) == 0xC0) { need = 2; cp = c & 0x1F; }
+        else if ((c & 0xF0) == 0xE0) { need = 3; cp = c & 0x0F; }
+        else if ((c & 0xF8) == 0xF0) { need = 4; cp = c & 0x07; }
+        else return false;
+        if (i + need > n) return false;
+        for (size_t k = 1; k < need; k++) {
+            unsigned char cc = (unsigned char)s[i + k];
+            if ((cc & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if ((need == 2 && cp < 0x80) || (need == 3 && cp < 0x800) ||
+            (need == 4 && cp < 0x10000) || cp > 0x10FFFF ||
+            (cp >= 0xD800 && cp <= 0xDFFF))
+            return false;
+        i += need;
+    }
+    return true;
+}
+
+static void run_muse_split(const char *full, size_t step, split_out *o) {
+    size_t rlen = 0, clen = 0, len = strlen(full);
+    o->reasoning[0] = '\0';
+    o->content[0] = '\0';
+    o->tool_mode = false;
+    cwick_stream_state st;
+    memset(&st, 0, sizeof(st));
+    st.muse = true;
+    st.assistant_header = true;
+    char *buf = cwick_xmalloc(len + 1);
+    bool ok = true;
+    for (size_t upto = 0;;) {
+        size_t n = step ? (upto + step < len ? upto + step : len) : len;
+        if (n < upto) n = upto;
+        upto = n;
+        memcpy(buf, full, upto);
+        buf[upto] = '\0';
+        for (;;) {
+            cwick_segment_kind kind = CWICK_SEG_CONTENT;
+            size_t off = 0, slen = 0;
+            if (!cwick_stream_segment(buf, upto, upto >= len, &st, &kind,
+                                     &off, &slen))
+                break;
+            if (!utf8_wellformed(buf + off, slen)) ok = false;
+            if (kind == CWICK_SEG_REASONING) {
+                if (rlen + slen + 1 < sizeof(o->reasoning)) {
+                    memcpy(o->reasoning + rlen, buf + off, slen);
+                    rlen += slen;
+                    o->reasoning[rlen] = '\0';
+                }
+            } else if (clen + slen + 1 < sizeof(o->content)) {
+                memcpy(o->content + clen, buf + off, slen);
+                clen += slen;
+                o->content[clen] = '\0';
+            }
+        }
+        if (upto >= len) break;
+    }
+    o->utf8_ok = ok;
+    o->tool_mode = st.tool_mode;
+    free(buf);
+}
+
+static void test_muse_stream_split(void) {
+    static const size_t steps[] = { 0, 1, 2, 3, 7 };
+    split_out o;
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+        char msg[160];
+        run_muse_split(" to=self<|message|>思考过程<|eom|>"
+                       "<|start|>assistant to=user<|message|>答案：椭圆曲线 2¹⁹²"
+                       "<|eot|>", steps[i], &o);
+        snprintf(msg, sizeof(msg),
+                 "muse stream: reasoning/content split, UTF-8 deltas whole (step=%zu)",
+                 steps[i]);
+        CHECK(o.utf8_ok && strcmp(o.reasoning, "思考过程") == 0 &&
+              strcmp(o.content, "答案：椭圆曲线 2¹⁹²") == 0, msg);
+
+        /* Thinking off injects the close record ahead of the answer; the
+         * answer must still be classified before the final flush, otherwise
+         * every non-streamed turn's whole body arrives as one delta. */
+        run_muse_split("<|eom|><|start|>assistant to=user<|message|>答案<|eot|>",
+                       steps[i], &o);
+        snprintf(msg, sizeof(msg),
+                 "muse stream: leading close record does not hold the answer (step=%zu)",
+                 steps[i]);
+        CHECK(o.utf8_ok && strcmp(o.content, "答案") == 0 &&
+              o.reasoning[0] == '\0', msg);
+    }
+    {
+        cwick_stream_state st;
+        memset(&st, 0, sizeof(st));
+        st.muse = true;
+        st.assistant_header = true;
+        static const char raw[] =
+            "<|eom|><|start|>assistant to=user<|message|>答案";
+        cwick_segment_kind kind = CWICK_SEG_REASONING;
+        size_t off = 0, len = 0;
+        CHECK(cwick_stream_segment(raw, sizeof(raw) - 1, false, &st, &kind,
+                                   &off, &len) &&
+              kind == CWICK_SEG_CONTENT && len == strlen("答案") &&
+              memcmp(raw + off, "答案", len) == 0,
+              "muse stream: answer emitted before the final flush");
     }
 }
 
@@ -7164,6 +7304,7 @@ int main(void) {
     test_gen_window();
     test_json_escape();
     test_stream_split();
+    test_muse_stream_split();
     test_ik_expert_activation();
     test_ik_controller_gate_order();
     test_ik_bf16_boundaries();

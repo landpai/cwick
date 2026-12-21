@@ -24,6 +24,13 @@
 static long g_nc_gpu_gemms = 0, g_nc_cpu_gemms = 0;
 static double g_prof_gpu_ms = 0, g_prof_cpu_ms = 0, g_prof_mix_ms = 0, g_prof_ffn_ms = 0;
 static double g_prof_conv_ms = 0, g_prof_delta_ms = 0, g_prof_dsa_ms = 0;
+static double g_prof_batch_ms = 0, g_prof_expert_ms = 0, g_prof_wide_ms = 0;
+static long g_prof_batch_n = 0, g_prof_batch_fail = 0;
+static long g_prof_grp_ng = 0, g_prof_grp_maxk = 0, g_prof_grp_jobs = 0;
+static long g_prof_relu_ns = 0;
+static double g_prof_relu_ms = 0, g_prof_gdpaux_ms = 0, g_prof_router_ms = 0, g_prof_reduce_ms = 0, g_prof_head_ms = 0, g_prof_seed_ms = 0, g_prof_round_ms = 0;
+static double g_prof_mixb_ms = 0, g_prof_mixg_ms = 0, g_prof_dsab_ms = 0, g_prof_dsag_ms = 0;
+static double g_prof_moea_ms = 0, g_prof_moeb_ms = 0, g_prof_dense_ms = 0;
 static int nc_dump_pos0 = 0;  /* set by nc_forward_step for first-token dumps */
 
 static int nc_dbg = -1;
@@ -38,9 +45,50 @@ static float nc_silu(float x) { return x / (1.0f + expf(-x)); }
 /* ML5's activation is a *tanh*-clamped squared ReLU, not a hard clamp:
  * clamped = limit*tanh(x/limit); relu(clamped)^2.  The tanh matters well
  * inside +/-limit, so a hard clamp is not a benign approximation. */
-static float nc_clamped_relu2(float x, float limit) {
-    float c = limit * tanhf(x / limit);
-    return c > 0.0f ? c * c : 0.0f;
+#if defined(__APPLE__)
+/* vForce vector tanh (avoid Accelerate/Accelerate.h here: its complex.h defines
+ * `I`, which collides with the intermediate-size variable below). */
+extern void vvtanhf(float *y, const float *x, const int *n);
+#endif
+
+/* Vectorized clamped squared-ReLU over an array: same formula, vForce tanh
+ * over contiguous runs (this runs over every routed expert's 4096-wide
+ * intermediate per token, so the scalar tanhf loop dominated the expert
+ * stage). limit=16 makes the 1/limit scale an exact power of two. */
+static void nc_relu2_vec(float *x, int64_t n, float limit) {
+    if (n <= 0) return;
+    const float inv = 1.0f / limit;
+    int64_t i = 0;
+#if defined(__aarch64__)
+    float32x4_t iv = vdupq_n_f32(inv);
+    for (; i + 4 <= n; i += 4)
+        vst1q_f32(x + i, vmulq_f32(vld1q_f32(x + i), iv));
+#endif
+    for (; i < n; i++) x[i] *= inv;
+#if defined(__APPLE__)
+    int64_t done = 0;
+    while (done < n) {
+        int64_t take = n - done > 65536 ? 65536 : n - done;
+        int cnt = (int)take;
+        vvtanhf(x + done, x + done, &cnt);
+        done += take;
+    }
+#else
+    for (int64_t k = 0; k < n; k++) x[k] = tanhf(x[k]);
+#endif
+    i = 0;
+#if defined(__aarch64__)
+    float32x4_t lv = vdupq_n_f32(limit), zv = vdupq_n_f32(0.0f);
+    for (; i + 4 <= n; i += 4) {
+        float32x4_t c = vmulq_f32(lv, vld1q_f32(x + i));
+        float32x4_t sq = vmulq_f32(c, c);
+        vst1q_f32(x + i, vbslq_f32(vcgtq_f32(c, zv), sq, zv));
+    }
+#endif
+    for (; i < n; i++) {
+        float c = limit * x[i];
+        x[i] = c > 0.0f ? c * c : 0.0f;
+    }
 }
 
 static int nc_nan_check(const float *v, int64_t n) {
@@ -51,9 +99,28 @@ static int nc_nan_check(const float *v, int64_t n) {
 /* FLA's gated-delta kernel uses qk L2 normalisation (use_qk_l2norm_in_kernel).
  * Without it the delta state diverges once the key norm grows past ~1. */
 static void nc_l2norm_inplace(float *v, int64_t n, float eps) {
-    double ss = 0.0; for (int64_t i = 0; i < n; i++) ss += (double)v[i] * v[i];
+    double ss = 0.0;
+    int64_t i = 0;
+#if defined(__aarch64__)
+    float64x2_t s0 = vdupq_n_f64(0.0), s1 = vdupq_n_f64(0.0);
+    for (; i + 4 <= n; i += 4) {
+        float32x4_t x = vld1q_f32(v + i);
+        float64x2_t d0 = vcvt_f64_f32(vget_low_f32(x));
+        float64x2_t d1 = vcvt_f64_f32(vget_high_f32(x));
+        s0 = vfmaq_f64(s0, d0, d0);
+        s1 = vfmaq_f64(s1, d1, d1);
+    }
+    ss = vaddvq_f64(vaddq_f64(s0, s1));
+#endif
+    for (; i < n; i++) ss += (double)v[i] * v[i];
     float inv = 1.0f / sqrtf((float)ss + eps);
-    for (int64_t i = 0; i < n; i++) v[i] *= inv;
+#if defined(__aarch64__)
+    i = 0;
+    float32x4_t iv = vdupq_n_f32(inv);
+    for (; i + 4 <= n; i += 4)
+        vst1q_f32(v + i, vmulq_f32(vld1q_f32(v + i), iv));
+#endif
+    for (; i < n; i++) v[i] *= inv;
 }
 
 /* Resolve the hybrid pattern into decoder blocks (mixer + its FFN). */
@@ -165,8 +232,88 @@ void nc_forward_free(nc_forward *f) {
     free(f->dec); free(f->bet); free(f->gate); free(f->selbuf); free(f->fout);
     free(f->tmp); free(f->acc); free(f->sh); free(f->xn); free(f->fn); free(f->sc);
     free(f->dsa_o); free(f->aq); free(f->ae); free(f->adeq); free(f->wdeq);
-    free(f->logits);
+    free(f->logits); free(f->taps);
     memset(f, 0, sizeof(*f));
+}
+
+void nc_forward_set_taps(nc_forward *f, const int64_t *layers, int n) {
+    if (!f || !f->m) return;
+    free(f->taps); f->taps = NULL; f->n_taps = 0;
+    if (!layers || n <= 0 || n > 8) return;
+    const int64_t H = f->m->spec.hidden_size;
+    f->taps = cwick_xmalloc((size_t)n * (size_t)H * sizeof(float));
+    for (int i = 0; i < n; i++) f->tap_layers[i] = layers[i];
+    f->n_taps = n;
+}
+
+/* Snapshot the cross-token state: per GDP block ssm + conv q/k/v, per DSA
+ * block kv_len. Sizes mirror nc_forward_init / nc_forward_reset. */
+size_t nc_forward_state_bytes(const nc_forward *f) {
+    if (!f || !f->m) return 0;
+    const cwick_model_spec *s = &f->m->spec;
+    size_t b = 0;
+    for (int64_t k = 0; k < f->n_blocks; k++) {
+        if (f->desc[k].mixer_kind == 0) {
+            int64_t nq = s->gdp_qk_heads, nv = s->gdp_v_heads;
+            int64_t dk = s->gdp_qk_head_dim, dv = s->gdp_v_head_dim;
+            int64_t HH = s->num_householder;
+            b += (size_t)nv * dv * dk * sizeof(float);
+            b += (size_t)NC_CONV_K * nq * dk * sizeof(float);
+            b += (size_t)NC_CONV_K * nv * HH * dk * sizeof(float);
+            b += (size_t)NC_CONV_K * nv * HH * dv * sizeof(float);
+        } else {
+            b += sizeof(int64_t);
+        }
+    }
+    return b;
+}
+
+void nc_forward_state_save(const nc_forward *f, void *buf) {
+    if (!f || !f->m || !buf) return;
+    const cwick_model_spec *s = &f->m->spec;
+    char *p = (char *)buf;
+    for (int64_t k = 0; k < f->n_blocks; k++) {
+        nc_block_state *st = &f->bs[k];
+        if (f->desc[k].mixer_kind == 0) {
+            int64_t nq = s->gdp_qk_heads, nv = s->gdp_v_heads;
+            int64_t dk = s->gdp_qk_head_dim, dv = s->gdp_v_head_dim;
+            int64_t HH = s->num_householder;
+            size_t a = (size_t)nv * dv * dk * sizeof(float);
+            size_t b = (size_t)NC_CONV_K * nq * dk * sizeof(float);
+            size_t c = (size_t)NC_CONV_K * nv * HH * dk * sizeof(float);
+            size_t d = (size_t)NC_CONV_K * nv * HH * dv * sizeof(float);
+            memcpy(p, st->ssm, a); p += a;
+            memcpy(p, st->conv_q, b); p += b;
+            memcpy(p, st->conv_k, c); p += c;
+            memcpy(p, st->conv_v, d); p += d;
+        } else {
+            memcpy(p, &st->kv_len, sizeof(int64_t)); p += sizeof(int64_t);
+        }
+    }
+}
+
+void nc_forward_state_restore(nc_forward *f, const void *buf) {
+    if (!f || !f->m || !buf) return;
+    const cwick_model_spec *s = &f->m->spec;
+    const char *p = (const char *)buf;
+    for (int64_t k = 0; k < f->n_blocks; k++) {
+        nc_block_state *st = &f->bs[k];
+        if (f->desc[k].mixer_kind == 0) {
+            int64_t nq = s->gdp_qk_heads, nv = s->gdp_v_heads;
+            int64_t dk = s->gdp_qk_head_dim, dv = s->gdp_v_head_dim;
+            int64_t HH = s->num_householder;
+            size_t a = (size_t)nv * dv * dk * sizeof(float);
+            size_t b = (size_t)NC_CONV_K * nq * dk * sizeof(float);
+            size_t c = (size_t)NC_CONV_K * nv * HH * dk * sizeof(float);
+            size_t d = (size_t)NC_CONV_K * nv * HH * dv * sizeof(float);
+            memcpy(st->ssm, p, a); p += a;
+            memcpy(st->conv_q, p, b); p += b;
+            memcpy(st->conv_k, p, c); p += c;
+            memcpy(st->conv_v, p, d); p += d;
+        } else {
+            memcpy(&st->kv_len, p, sizeof(int64_t)); p += sizeof(int64_t);
+        }
+    }
 }
 
 void nc_forward_reset(nc_forward *f) {
@@ -963,8 +1110,7 @@ static void dense_ffn(nc_forward *f, int64_t sub, const float *x, float *out) {
         if (gw1 && gw2 && cwick_metal_nc_dense_ffn(gw1, gw2, x, out, H, I)) return;
     }
     nc_proj_matvec(f, w1n, x, f->b, I, H);
-    for (int64_t i = 0; i < I; i++)
-        f->b[i] = nc_clamped_relu2(f->b[i], 16.0f);
+    nc_relu2_vec(f->b, I, 16.0f);
     nc_proj_matvec(f, w2n, f->b, out, H, I);
 }
 
@@ -1019,8 +1165,7 @@ static void nc_moe_experts_range(void *argp, int64_t lo, int64_t hi) {
         /* b[ei] = W1 (ei x L) @ lat (L) */
         mxfp4_gemv_rows((const uint8_t *)we1->data, (const uint8_t *)ws1->data,
                         a->lat, b, 0, (int)a->ei, (int)a->L);
-        for (int64_t r = 0; r < a->ei; r++)
-            b[r] = nc_clamped_relu2(b[r], 16.0f);
+        nc_relu2_vec(b, a->ei, 16.0f);
         float factor = (a->f->gate[e] / a->total) * a->routed_scale;
         float *out = a->partial + (size_t)t * (size_t)a->L;
         /* out[L] = W2 (L x ei) @ b (ei) */
@@ -1115,8 +1260,7 @@ static void moe_ffn(nc_forward *f, int64_t sub, const float *x,
         int64_t si = s->moe_intermediate_size * (s->num_shared_experts > 0
                                                   ? s->num_shared_experts : 1);
         nc_proj_matvec(f, sw1n, x, f->b, si, H);
-        for (int64_t i = 0; i < si; i++)
-            f->b[i] = nc_clamped_relu2(f->b[i], 16.0f);
+        nc_relu2_vec(f->b, si, 16.0f);
         nc_proj_matvec(f, sw2n, f->b, f->sh, H, si);
         for (int64_t i = 0; i < H; i++) f->fout[i] += f->sh[i];
     }
@@ -1206,7 +1350,9 @@ static void ncb_gemm(const nc_model *m, const char *name, const float *x,
         if (_ok) {
             g_prof_gpu_ms += (double)(cwick_prof_ns() - _g0) / 1e6;
             g_nc_gpu_gemms++;
-            for (int64_t i = 0; i < P * cols; i++) y[i] = nc_bf(y[i]);
+            { uint64_t _rr = cwick_prof_ns();
+              nc_bf_vec(y, P * cols);
+              g_prof_round_ms += (double)(cwick_prof_ns() - _rr) / 1e6; }
             return;
         }
     }
@@ -1225,7 +1371,47 @@ static void ncb_gemm(const nc_model *m, const char *name, const float *x,
     /* The checkpoint's linears land in BF16; rounding the GEMM output keeps the
      * chunked path on the same grid as the per-token GEMV (which rounds each
      * row with nc_bf), so a chunk and a token walk produce the same logits. */
-    for (int64_t i = 0; i < P * cols; i++) y[i] = nc_bf(y[i]);
+    nc_bf_vec(y, P * cols);
+}
+
+static void ncb_gemm(const nc_model *m, const char *name, const float *x,
+                     float *y, int64_t P, int64_t k, int64_t cols);
+
+/* Independent BF16 GEMMs sharing one GPU command buffer (one commit+wait).
+ * Rounds each output to BF16 on success like ncb_gemm's GPU path. Returns 0
+ * without writing on any ineligibility so callers can fall back to ncb_gemm. */
+typedef struct {
+    const char *name;
+    const float *x;
+    float *y;
+    int64_t k, cols;
+} ncb_gemm_item;
+
+static int ncb_gemm_batchn(const nc_model *m, const ncb_gemm_item *items,
+                           int n, int64_t P) {
+    if (n <= 0 || n > 8) return 0;
+    const uint16_t *w[8];
+    for (int i = 0; i < n; i++) {
+        w[i] = wbf(m, items[i].name);
+        if (!w[i]) return 0;
+    }
+    uint64_t _b0 = cwick_prof_ns();
+    void *gb = cwick_metal_gemm_bf16_batch_begin();
+    if (!gb) return 0;
+    int ok = 1;
+    for (int i = 0; i < n && ok; i++)
+        ok = cwick_metal_gemm_bf16_batch_add(gb, w[i], items[i].x, items[i].y,
+                                             (uint32_t)items[i].k,
+                                             (uint32_t)items[i].cols,
+                                             (uint32_t)P) != 0;
+    ok = ok && cwick_metal_gemm_bf16_batch_end(gb);
+    g_prof_batch_ms += (double)(cwick_prof_ns() - _b0) / 1e6;
+    g_prof_batch_n++;
+    if (!ok) { g_prof_batch_fail++; return 0; }
+    { uint64_t _rr = cwick_prof_ns();
+      for (int i = 0; i < n; i++) nc_bf_vec(items[i].y, P * items[i].cols);
+      g_prof_round_ms += (double)(cwick_prof_ns() - _rr) / 1e6; }
+    return 1;
 }
 
 static void ncb_read_norm(const float *streams, int64_t P, int64_t nres,
@@ -1334,12 +1520,90 @@ static void ncb_moe_range(void *argp, int64_t lo, int64_t hi) {
         if (!we1 || !we2 || !ws1 || !ws2) continue;
         mxfp4_gemv_rows((const uint8_t *)we1->data, (const uint8_t *)ws1->data,
                         a->lat + (size_t)t * a->L, b, 0, (int)a->ei, (int)a->L);
-        for (int64_t r = 0; r < a->ei; r++) b[r] = nc_clamped_relu2(b[r], 16.0f);
+        { uint64_t _rl = cwick_prof_ns(); nc_relu2_vec(b, a->ei, 16.0f); __sync_fetch_and_add(&g_prof_relu_ns, (long)(cwick_prof_ns() - _rl)); }
         float factor = (a->gatesc[(size_t)t * a->E + e] / a->total[t]) * a->routed_scale;
         float *out = a->partial + (size_t)j * a->L;
         mxfp4_gemv_rows((const uint8_t *)we2->data, (const uint8_t *)ws2->data,
                         b, out, 0, (int)a->L, (int)a->ei);
         for (int64_t r = 0; r < a->L; r++) out[r] *= factor;
+    }
+}
+
+/* Grouped expert path: sort the chunk's (token,expert) jobs by expert so each
+ * expert's MXFP4 matrices are read once for all tokens routed to it. A chunk
+ * of P=128 with topk=10 touches ~470 of 512 experts, so the reuse factor is
+ * ~2.7x in weight bytes (and far more at larger chunks). */
+typedef struct {
+    nc_forward *f;
+    int64_t sub, ei, L, E;
+    const int32_t *jobt;      /* job -> token */
+    const int32_t *order;     /* grouped order: job indices */
+    const int64_t *jexp;      /* expert per work item */
+    const int32_t *js0;       /* start into order */
+    const int32_t *jk;        /* tokens per item (1..4) */
+    const float *lat, *gatesc, *totv;
+    float *partial;
+    float routed_scale;
+} ncb_moe_gjob;
+
+static void ncb_moe_group_range(void *argp, int64_t lo, int64_t hi) {
+    ncb_moe_gjob *a = (ncb_moe_gjob *)argp;
+    static _Thread_local float *xb = NULL, *bb = NULL, *yb = NULL;
+    static _Thread_local int64_t capk = 0, cape = 0;
+    for (int64_t ji = lo; ji < hi; ji++) {
+        int64_t e = a->jexp[ji];
+        int64_t s0 = a->js0[ji];
+        int64_t K = a->jk[ji];
+        if (K <= 0) continue;
+        if (K > capk) {
+            float *p1 = (float *)realloc(xb, (size_t)K * (size_t)a->L * sizeof(float));
+            float *p2 = (float *)realloc(yb, (size_t)K * (size_t)a->L * sizeof(float));
+            if (!p1 || !p2) abort();
+            xb = p1; yb = p2; capk = K;
+        }
+        if (K * a->ei > cape) {
+            float *p3 = (float *)realloc(bb, (size_t)K * (size_t)a->ei * sizeof(float));
+            if (!p3) abort();
+            bb = p3; cape = K * a->ei;
+        }
+        for (int64_t q = 0; q < K; q++) {
+            int64_t t = a->jobt[a->order[s0 + q]];
+            memcpy(xb + (size_t)q * (size_t)a->L,
+                   a->lat + (size_t)t * (size_t)a->L,
+                   (size_t)a->L * sizeof(float));
+        }
+        char wn[192];
+        snprintf(wn, sizeof(wn), "layers.%lld.experts.%lld.w1.weight", (long long)a->sub, (long long)e);
+        const cwick_st_tensor *we1 = nc_weight(a->f->m, wn);
+        snprintf(wn, sizeof(wn), "layers.%lld.experts.%lld.w1.weight_scale", (long long)a->sub, (long long)e);
+        const cwick_st_tensor *ws1 = nc_weight(a->f->m, wn);
+        snprintf(wn, sizeof(wn), "layers.%lld.experts.%lld.w2.weight", (long long)a->sub, (long long)e);
+        const cwick_st_tensor *we2 = nc_weight(a->f->m, wn);
+        snprintf(wn, sizeof(wn), "layers.%lld.experts.%lld.w2.weight_scale", (long long)a->sub, (long long)e);
+        const cwick_st_tensor *ws2 = nc_weight(a->f->m, wn);
+        if (!we1 || !we2 || !ws1 || !ws2) continue;
+        mxfp4_gemv_rows_k((const uint8_t *)we1->data, (const uint8_t *)ws1->data,
+                          xb, bb, 0, (int)a->ei, (int)a->L, (int)K);
+        { uint64_t _rl = cwick_prof_ns(); nc_relu2_vec(bb, K * a->ei, 16.0f); __sync_fetch_and_add(&g_prof_relu_ns, (long)(cwick_prof_ns() - _rl)); }
+        mxfp4_gemv_rows_k((const uint8_t *)we2->data, (const uint8_t *)ws2->data,
+                          bb, yb, 0, (int)a->L, (int)a->ei, (int)K);
+        for (int64_t q = 0; q < K; q++) {
+            int64_t j = a->order[s0 + q];
+            int64_t t = a->jobt[j];
+            float factor = (a->gatesc[(size_t)t * a->E + e] / a->totv[t]) *
+                           a->routed_scale;
+            float *out = a->partial + (size_t)j * (size_t)a->L;
+            const float *src = yb + (size_t)q * (size_t)a->L;
+#if defined(__aarch64__)
+            int64_t r = 0;
+            float32x4_t fv = vdupq_n_f32(factor);
+            for (; r + 4 <= a->L; r += 4)
+                vst1q_f32(out + r, vmulq_f32(vld1q_f32(src + r), fv));
+            for (; r < a->L; r++) out[r] = src[r] * factor;
+#else
+            for (int64_t r = 0; r < a->L; r++) out[r] = src[r] * factor;
+#endif
+        }
     }
 }
 
@@ -1378,7 +1642,7 @@ static int ncb_moe_gpu(nc_forward *f, int64_t sub, int64_t ei, int64_t L,
     }
     for (int64_t j = 0; j < NJ; j++) {
         float *b = Bbuf + j * ei;
-        for (int64_t r = 0; r < ei; r++) b[r] = nc_clamped_relu2(b[r], 16.0f);
+        nc_relu2_vec(b, ei, 16.0f);
     }
     for (int64_t g0 = 0; g0 < NJ;) {
         void *bb = cwick_metal_ik_packed_batch_begin();
@@ -1438,6 +1702,7 @@ static void ncb_gdp_mixer(nc_forward *f, nc_block_state *st, int64_t sub,
      * batched MMA). On any ineligibility the batch is discarded and each runs
      * through ncb_gemm (which itself tries the single GPU GEMM then the CPU). */
     bool gb_ok = false;
+    uint64_t _mb0 = cwick_prof_ns();
     {
         void *gb = cwick_metal_gemm_bf16_batch_begin();
         if (gb && wq && wk && wv) {
@@ -1445,14 +1710,21 @@ static void ncb_gdp_mixer(nc_forward *f, nc_block_state *st, int64_t sub,
             bool b2 = cwick_metal_gemm_bf16_batch_add(gb, wk, xs, kraw, H, kdim, P) != 0;
             bool c = cwick_metal_gemm_bf16_batch_add(gb, wv, xs, vraw, H, vdim, P) != 0;
             bool d3 = !wog || cwick_metal_gemm_bf16_batch_add(gb, wog, xs, gacc, H, nv * dv, P) != 0;
-            if (a && b2 && c && d3 && cwick_metal_gemm_bf16_batch_end(gb)) gb_ok = true;
+            uint64_t _b0 = cwick_prof_ns();
+            bool be = a && b2 && c && d3 && cwick_metal_gemm_bf16_batch_end(gb);
+            g_prof_batch_ms += (double)(cwick_prof_ns() - _b0) / 1e6;
+            g_prof_batch_n++;
+            if (be) gb_ok = true; else g_prof_batch_fail++;
         }
     }
+    g_prof_mixb_ms += (double)(cwick_prof_ns() - _mb0) / 1e6;
     if (gb_ok) {
-        for (int64_t i = 0; i < P * qdim; i++) qraw[i] = nc_bf(qraw[i]);
-        for (int64_t i = 0; i < P * kdim; i++) kraw[i] = nc_bf(kraw[i]);
-        for (int64_t i = 0; i < P * vdim; i++) vraw[i] = nc_bf(vraw[i]);
-        if (wog) for (int64_t i = 0; i < P * nv * dv; i++) gacc[i] = nc_bf(gacc[i]);
+        uint64_t _r0 = cwick_prof_ns();
+        nc_bf_vec(qraw, P * qdim);
+        nc_bf_vec(kraw, P * kdim);
+        nc_bf_vec(vraw, P * vdim);
+        if (wog) nc_bf_vec(gacc, P * nv * dv);
+        g_prof_round_ms += (double)(cwick_prof_ns() - _r0) / 1e6;
     } else {
         snprintf(nm, sizeof(nm), "layers.%lld.attention.wq.weight", (long long)sub);
         ncb_gemm(f->m, nm, xs, qraw, P, H, qdim);
@@ -1465,12 +1737,14 @@ static void ncb_gdp_mixer(nc_forward *f, nc_block_state *st, int64_t sub,
             ncb_gemm(f->m, nm, xs, gacc, P, H, nv * dv);
         }
     }
+    uint64_t _mg0 = cwick_prof_ns();
     snprintf(nm, sizeof(nm), "layers.%lld.attention.w_decay.weight", (long long)sub);
     if (wdec) ncb_gemm(f->m, nm, xs, dec, P, H, nq);
     else memset(dec, 0, (size_t)P * nq * sizeof(float));
     snprintf(nm, sizeof(nm), "layers.%lld.attention.w_beta.weight", (long long)sub);
     if (wbeta) ncb_gemm(f->m, nm, xs, bet, P, H, nq * HH);
     else memset(bet, 0, (size_t)P * nq * HH * sizeof(float));
+    g_prof_mixg_ms += (double)(cwick_prof_ns() - _mg0) / 1e6;
     const float qscale = 1.0f / sqrtf((float)dk);
     uint64_t _cv = cwick_prof_ns();
     for (int64_t t = 0; t < P; t++) {
@@ -1493,10 +1767,40 @@ static void ncb_gdp_mixer(nc_forward *f, nc_block_state *st, int64_t sub,
     { uint64_t _dl = cwick_prof_ns();
       cwick_pool_for_items(nv * dv, &dj, ncb_delta_range);
       g_prof_delta_ms += (double)(cwick_prof_ns() - _dl) / 1e6; }
+    {
+    uint64_t _ga = cwick_prof_ns();
     for (int64_t t = 0; t < P; t++) {
         float *a2 = acc + (size_t)t * nv * dv;
         float *g2 = gacc + (size_t)t * nv * dv;
-        if (wog) for (int64_t i = 0; i < nv * dv; i++) a2[i] *= nc_silu(g2[i]);
+        if (wog) {
+            const int64_t nd = nv * dv;
+#if defined(__APPLE__)
+            if (nd <= 8192) {
+                float xneg[8192];
+                int64_t i = 0;
+#if defined(__aarch64__)
+                for (; i + 4 <= nd; i += 4)
+                    vst1q_f32(xneg + i, vnegq_f32(vld1q_f32(g2 + i)));
+#endif
+                for (; i < nd; i++) xneg[i] = -g2[i];
+                int cnt = (int)nd;
+                extern void vvexpf(float *, const float *, const int *);
+                vvexpf(xneg, xneg, &cnt);
+#if defined(__aarch64__)
+                float32x4_t one = vdupq_n_f32(1.0f);
+                i = 0;
+                for (; i + 4 <= nd; i += 4) {
+                    float32x4_t g = vld1q_f32(g2 + i);
+                    float32x4_t e = vld1q_f32(xneg + i);
+                    float32x4_t silu = vdivq_f32(g, vaddq_f32(one, e));
+                    vst1q_f32(a2 + i, vmulq_f32(vld1q_f32(a2 + i), silu));
+                }
+#endif
+                for (; i < nd; i++) a2[i] *= g2[i] / (1.0f + xneg[i]);
+            } else
+#endif
+            for (int64_t i = 0; i < nv * dv; i++) a2[i] *= nc_silu(g2[i]);
+        }
         for (int64_t vh = 0; vh < nv; vh++) {
             float *tp = a2 + vh * dv;
             double ss = 0.0;
@@ -1508,8 +1812,12 @@ static void ncb_gdp_mixer(nc_forward *f, nc_block_state *st, int64_t sub,
             }
         }
     }
-    snprintf(nm, sizeof(nm), "layers.%lld.attention.wo.weight", (long long)sub);
-    ncb_gemm(f->m, nm, acc, mo, P, nv * dv, H);
+    g_prof_gdpaux_ms += (double)(cwick_prof_ns() - _ga) / 1e6;
+    }
+    { uint64_t _mg1 = cwick_prof_ns();
+      snprintf(nm, sizeof(nm), "layers.%lld.attention.wo.weight", (long long)sub);
+      ncb_gemm(f->m, nm, acc, mo, P, nv * dv, H);
+      g_prof_mixg_ms += (double)(cwick_prof_ns() - _mg1) / 1e6; }
 }
 
 static void ncb_dsa_mixer(nc_forward *f, nc_block_state *st, int64_t sub,
@@ -1533,19 +1841,25 @@ static void ncb_dsa_mixer(nc_forward *f, nc_block_state *st, int64_t sub,
     snprintf(dvn, sizeof(dvn), "layers.%lld.attention.wv.weight", (long long)sub);
     const uint16_t *dwq = wbf(f->m, dqn), *dwk = wbf(f->m, dkn), *dwv = wbf(f->m, dvn);
     bool dsa_gb = false;
+    uint64_t _db0 = cwick_prof_ns();
     {
         void *gb = cwick_metal_gemm_bf16_batch_begin();
         if (gb && dwq && dwk && dwv) {
             bool a = cwick_metal_gemm_bf16_batch_add(gb, dwq, xs, dqb, H, dim_q, P) != 0;
             bool b2 = cwick_metal_gemm_bf16_batch_add(gb, dwk, xs, dkv, H, dim_kv, P) != 0;
             bool c = cwick_metal_gemm_bf16_batch_add(gb, dwv, xs, dvv, H, dim_kv, P) != 0;
-            if (a && b2 && c && cwick_metal_gemm_bf16_batch_end(gb)) dsa_gb = true;
+            uint64_t _b0 = cwick_prof_ns();
+            bool be = a && b2 && c && cwick_metal_gemm_bf16_batch_end(gb);
+            g_prof_batch_ms += (double)(cwick_prof_ns() - _b0) / 1e6;
+            g_prof_batch_n++;
+            if (be) dsa_gb = true; else g_prof_batch_fail++;
         }
     }
+    g_prof_dsab_ms += (double)(cwick_prof_ns() - _db0) / 1e6;
     if (dsa_gb) {
-        for (int64_t i = 0; i < P * dim_q; i++) dqb[i] = nc_bf(dqb[i]);
-        for (int64_t i = 0; i < P * dim_kv; i++) dkv[i] = nc_bf(dkv[i]);
-        for (int64_t i = 0; i < P * dim_kv; i++) dvv[i] = nc_bf(dvv[i]);
+        nc_bf_vec(dqb, P * dim_q);
+        nc_bf_vec(dkv, P * dim_kv);
+        nc_bf_vec(dvv, P * dim_kv);
     } else {
         ncb_gemm(f->m, dqn, xs, dqb, P, H, dim_q);
         ncb_gemm(f->m, dkn, xs, dkv, P, H, dim_kv);
@@ -1629,8 +1943,10 @@ static void ncb_dsa_mixer(nc_forward *f, nc_block_state *st, int64_t sub,
         }
     }
     }
-    snprintf(nm, sizeof(nm), "layers.%lld.attention.wo.weight", (long long)sub);
-    ncb_gemm(f->m, nm, dout, mo, P, dim_q, H);
+    { uint64_t _dg0 = cwick_prof_ns();
+      snprintf(nm, sizeof(nm), "layers.%lld.attention.wo.weight", (long long)sub);
+      ncb_gemm(f->m, nm, dout, mo, P, dim_q, H);
+      g_prof_dsag_ms += (double)(cwick_prof_ns() - _dg0) / 1e6; }
 }
 
 cwick_status nc_forward_prefill(nc_forward *f, const uint32_t *tokens, int64_t n,
@@ -1640,6 +1956,12 @@ cwick_status nc_forward_prefill(nc_forward *f, const uint32_t *tokens, int64_t n
                                 cwick_error *err) {
     (void)err;
     g_prof_gpu_ms = 0; g_prof_cpu_ms = 0; g_prof_mix_ms = 0; g_prof_ffn_ms = 0; g_prof_conv_ms = 0; g_prof_delta_ms = 0; g_prof_dsa_ms = 0;
+    g_prof_batch_ms = 0; g_prof_expert_ms = 0; g_prof_wide_ms = 0; g_prof_batch_n = 0; g_prof_batch_fail = 0;
+    g_prof_grp_ng = 0; g_prof_grp_maxk = 0; g_prof_grp_jobs = 0;
+    g_prof_relu_ns = 0; g_prof_relu_ms = 0; g_prof_gdpaux_ms = 0; g_prof_router_ms = 0; g_prof_reduce_ms = 0; g_prof_head_ms = 0; g_prof_seed_ms = 0; g_prof_round_ms = 0;
+    g_prof_mixb_ms = 0; g_prof_mixg_ms = 0; g_prof_dsab_ms = 0; g_prof_dsag_ms = 0;
+    g_prof_moea_ms = 0; g_prof_moeb_ms = 0; g_prof_dense_ms = 0;
+    cwick_metal_gpu_busy_reset();
     if (!f || !f->ready || !tokens || n <= 0) return CWICK_ERR_CONTRACT;
     const cwick_model_spec *s = &f->m->spec;
     const int64_t H = s->hidden_size;
@@ -1684,6 +2006,15 @@ cwick_status nc_forward_prefill(nc_forward *f, const uint32_t *tokens, int64_t n
     int64_t *sel = cwick_xmalloc((size_t)P * topk * sizeof(int64_t));
     int32_t *jobt = cwick_xmalloc((size_t)P * topk * sizeof(int32_t));
     float *partial = cwick_xmalloc((size_t)P * topk * cap_l * sizeof(float));
+    int32_t *ge_cnt = cwick_xmalloc((size_t)(cap_g + 1) * sizeof(int32_t));
+    int32_t *ge_off = cwick_xmalloc((size_t)(cap_g + 1) * sizeof(int32_t));
+    int32_t *ge_cur = cwick_xmalloc((size_t)(cap_g + 1) * sizeof(int32_t));
+    int32_t *ge_ord = cwick_xmalloc((size_t)P * topk * sizeof(int32_t));
+    int32_t *ge_gof = cwick_xmalloc((size_t)(cap_g + 1) * sizeof(int32_t));
+    int64_t *ge_exp = cwick_xmalloc((size_t)(cap_g + 1) * sizeof(int64_t));
+    int64_t *ge_jexp = cwick_xmalloc((size_t)P * topk * sizeof(int64_t));
+    int32_t *ge_js0 = cwick_xmalloc((size_t)P * topk * sizeof(int32_t));
+    int32_t *ge_jk = cwick_xmalloc((size_t)P * topk * sizeof(int32_t));
     float *Bbuf = getenv("CWICK_NC_GPU_EXPERT")
         ? cwick_xmalloc((size_t)P * topk * (size_t)s->moe_intermediate_size * sizeof(float))
         : NULL;
@@ -1695,6 +2026,7 @@ cwick_status nc_forward_prefill(nc_forward *f, const uint32_t *tokens, int64_t n
 
     /* Seed each token's streams from its embedding (image tokens take the
      * vision adapter vector instead, consumed in order). */
+    uint64_t _sd0 = cwick_prof_ns();
     for (int64_t t = 0; t < P; t++) {
         float *e = xs + (size_t)t * H;
         nc_bf16_row((const uint16_t *)emb->data + (size_t)tokens[t] * H, e, H);
@@ -1706,6 +2038,7 @@ cwick_status nc_forward_prefill(nc_forward *f, const uint32_t *tokens, int64_t n
         for (int64_t ss2 = 0; ss2 < nres; ss2++)
             memcpy(streams + ((size_t)t * nres + ss2) * H, e, (size_t)H * sizeof(float));
     }
+    g_prof_seed_ms += (double)(cwick_prof_ns() - _sd0) / 1e6;
 
     for (int64_t k = 0; k < f->n_blocks; k++) {
         nc_block_desc *d = &f->desc[k];
@@ -1714,7 +2047,19 @@ cwick_status nc_forward_prefill(nc_forward *f, const uint32_t *tokens, int64_t n
         snprintf(nm, sizeof(nm), "layers.%lld.attention_norm.weight", (long long)d->mixer_sub);
         const uint16_t *attn_norm = wbf(f->m, nm);
         snprintf(nm, sizeof(nm), "layers.%lld.attention_connection.reader.read_logit", (long long)d->mixer_sub);
+        uint64_t _rn0 = cwick_prof_ns();
         ncb_read_norm(streams, P, nres, H, wbf(f->m, nm), attn_norm, xs, eps);
+        g_prof_wide_ms += (double)(cwick_prof_ns() - _rn0) / 1e6;
+        /* Verify taps: xs now holds the post-block readout of block k-1 for
+         * every row; capture it when that block is a configured tap. */
+        if (f->n_taps && f->vfy_taps && k > 0) {
+            for (int ti = 0; ti < f->n_taps; ti++) {
+                if (f->tap_layers[ti] != k - 1) continue;
+                for (int64_t t = 0; t < P; t++)
+                    memcpy(f->vfy_taps + ((size_t)t * f->n_taps + ti) * H,
+                           xs + (size_t)t * H, (size_t)H * sizeof(float));
+            }
+        }
         if (d->ffn_kind == 2) {
             snprintf(nm, sizeof(nm), "layers.%lld.shortcut_moe_reader.read_logit", (long long)d->mixer_sub);
             const uint16_t *srl = wbf(f->m, nm);
@@ -1731,26 +2076,64 @@ cwick_status nc_forward_prefill(nc_forward *f, const uint32_t *tokens, int64_t n
         snprintf(nm, sizeof(nm), "layers.%lld.attention_connection.writer.write_logit", (long long)d->mixer_sub);
         const uint16_t *wl = wbf(f->m, nm);
         snprintf(nm, sizeof(nm), "layers.%lld.attention_connection.writer.discount.retention_logit", (long long)d->mixer_sub);
-        ncb_wide_write(streams, P, nres, H, mo, wl, wbf(f->m, nm), mf);
+        { uint64_t _w0 = cwick_prof_ns();
+          ncb_wide_write(streams, P, nres, H, mo, wl, wbf(f->m, nm), mf);
+          g_prof_wide_ms += (double)(cwick_prof_ns() - _w0) / 1e6; }
         if (d->ffn_kind) {
             uint64_t _ft = cwick_prof_ns();
             snprintf(nm, sizeof(nm), "layers.%lld.ffn_connection.reader.read_logit", (long long)d->conn_ffn_sub);
             const uint16_t *frl = wbf(f->m, nm);
             snprintf(nm, sizeof(nm), "layers.%lld.ffn_norm.weight", (long long)d->conn_ffn_sub);
-            ncb_read_norm(streams, P, nres, H, frl, wbf(f->m, nm), fn, eps);
+            { uint64_t _w0 = cwick_prof_ns();
+              ncb_read_norm(streams, P, nres, H, frl, wbf(f->m, nm), fn, eps);
+              g_prof_wide_ms += (double)(cwick_prof_ns() - _w0) / 1e6; }
             if (d->ffn_kind == 1) {
                 int64_t I = s->intermediate_size;
+                uint64_t _dn0 = cwick_prof_ns();
                 snprintf(nm, sizeof(nm), "layers.%lld.ffn.ffn.w1.weight", (long long)d->ffn_sub);
                 ncb_gemm(f->m, nm, fn, bb, P, H, I);
-                for (int64_t i = 0; i < P * I; i++) bb[i] = nc_bf(nc_clamped_relu2(bb[i], 16.0f));
+                g_prof_dense_ms += (double)(cwick_prof_ns() - _dn0) / 1e6;
+                { uint64_t _rl = cwick_prof_ns(); nc_relu2_vec(bb, P * I, 16.0f); g_prof_relu_ms += (double)(cwick_prof_ns() - _rl) / 1e6; }
+                nc_bf_vec(bb, P * I);
+                _dn0 = cwick_prof_ns();
                 snprintf(nm, sizeof(nm), "layers.%lld.ffn.ffn.w2.weight", (long long)d->ffn_sub);
                 ncb_gemm(f->m, nm, bb, fout, P, I, H);
+                g_prof_dense_ms += (double)(cwick_prof_ns() - _dn0) / 1e6;
             } else {
                 const int64_t sub = d->mixer_sub, E = cap_g, L = cap_l;
                 const int64_t ei = s->moe_intermediate_size;
-                snprintf(nm, sizeof(nm), "layers.%lld.gate.weight", (long long)sub);
-                ncb_gemm(f->m, nm, sc, gatesc, P, H, E);
+                char gate_name[192], down_name[192], upn[192], sw1n[192], sw2n[192];
+                snprintf(gate_name, sizeof(gate_name), "layers.%lld.gate.weight", (long long)sub);
+                snprintf(down_name, sizeof(down_name), "layers.%lld.routed_expert_down_proj.weight", (long long)sub);
+                snprintf(upn, sizeof(upn), "layers.%lld.routed_expert_up_proj.weight", (long long)sub);
+                snprintf(sw1n, sizeof(sw1n), "layers.%lld.shared_experts.w1.weight", (long long)sub);
+                snprintf(sw2n, sizeof(sw2n), "layers.%lld.shared_experts.w2.weight", (long long)sub);
+                int has_shared = nc_weight(f->m, sw1n) && nc_weight(f->m, sw2n);
+                int64_t si = s->moe_intermediate_size * (s->num_shared_experts > 0 ? s->num_shared_experts : 1);
+                /* Batch A: gate + down (read sc) and shared w1 (reads fn); all
+                 * independent, so they share one GPU command buffer. */
+                {
+                    uint64_t _ma0 = cwick_prof_ns();
+                    ncb_gemm_item itA[3];
+                    itA[0].name = gate_name; itA[0].x = sc; itA[0].y = gatesc;
+                    itA[0].k = H; itA[0].cols = E;
+                    itA[1].name = down_name; itA[1].x = sc; itA[1].y = lat;
+                    itA[1].k = H; itA[1].cols = L;
+                    int na = 2;
+                    if (has_shared) {
+                        itA[2].name = sw1n; itA[2].x = fn; itA[2].y = bb;
+                        itA[2].k = H; itA[2].cols = si;
+                        na = 3;
+                    }
+                    if (!ncb_gemm_batchn(f->m, itA, na, P)) {
+                        ncb_gemm(f->m, gate_name, sc, gatesc, P, H, E);
+                        ncb_gemm(f->m, down_name, sc, lat, P, H, L);
+                        if (has_shared) ncb_gemm(f->m, sw1n, fn, bb, P, H, si);
+                    }
+                    g_prof_moea_ms += (double)(cwick_prof_ns() - _ma0) / 1e6;
+                }
                 const float *bias = (snprintf(nm, sizeof(nm), "layers.%lld.router_biases", (long long)sub), wf32(f->m, nm));
+                uint64_t _rt0 = cwick_prof_ns();
                 for (int64_t t = 0; t < P; t++) {
                     float *g = gatesc + (size_t)t * E;
                     for (int64_t e = 0; e < E; e++)
@@ -1772,16 +2155,61 @@ cwick_status nc_forward_prefill(nc_forward *f, const uint32_t *tokens, int64_t n
                     for (int64_t q = 0; q < topk; q++) tot += g[sel[t * topk + q]];
                     totv[t] = tot > 0.0f ? tot : 1.0f;
                 }
-                snprintf(nm, sizeof(nm), "layers.%lld.routed_expert_down_proj.weight", (long long)sub);
-                ncb_gemm(f->m, nm, sc, lat, P, H, L);
+                g_prof_router_ms += (double)(cwick_prof_ns() - _rt0) / 1e6;
                 int did_gpu = Bbuf && ncb_moe_gpu(f, sub, ei, L, E, topk, sel,
                                                   jobt, lat, gatesc, totv,
                                                   partial, Bbuf, P);
-                if (!did_gpu) {
+                uint64_t _ex0 = cwick_prof_ns();
+                const char *genv = getenv("CWICK_NC_MOE_GROUP");
+                int use_group = !(genv && *genv == '0');
+                if (!did_gpu && use_group) {
+                    const int64_t nj = P * topk;
+                    memset(ge_cnt, 0, (size_t)cap_g * sizeof(int32_t));
+                    for (int64_t j = 0; j < nj; j++) ge_cnt[sel[j]]++;
+                    ge_off[0] = 0;
+                    for (int64_t e = 0; e < cap_g; e++) {
+                        ge_off[e + 1] = ge_off[e] + ge_cnt[e];
+                        ge_cur[e] = ge_off[e];
+                    }
+                    for (int64_t j = 0; j < nj; j++) {
+                        int64_t e = sel[j];
+                        ge_ord[ge_cur[e]++] = (int32_t)j;
+                    }
+                    int64_t ng = 0;
+                    for (int64_t e = 0; e < cap_g; e++)
+                        if (ge_cnt[e] > 0) {
+                            ge_exp[ng] = e;
+                            ge_gof[ng] = ge_off[e];
+                            ng++;
+                        }
+                    ge_gof[ng] = (int32_t)nj;
+                    g_prof_grp_ng += ng;
+                    g_prof_grp_jobs += nj;
+                    /* Work items: each expert group split into token tiles of
+                     * up to 4 so a hot expert cannot serialize one thread and
+                     * every tile amortises the weight decode over 4 tokens. */
+                    int64_t nw = 0;
+                    for (int64_t gi = 0; gi < ng; gi++) {
+                        int64_t kk = ge_gof[gi + 1] - ge_gof[gi];
+                        if (kk > g_prof_grp_maxk) g_prof_grp_maxk = kk;
+                        for (int64_t q = 0; q < kk; q += 4) {
+                            ge_jexp[nw] = ge_exp[gi];
+                            ge_js0[nw] = ge_gof[gi] + (int32_t)q;
+                            ge_jk[nw] = (int32_t)(kk - q < 4 ? kk - q : 4);
+                            nw++;
+                        }
+                    }
+                    ncb_moe_gjob gj = { f, sub, ei, L, E, jobt, ge_ord, ge_jexp,
+                                        ge_js0, ge_jk, lat, gatesc, totv,
+                                        partial, s->routed_scale };
+                    cwick_pool_for_items(nw, &gj, ncb_moe_group_range);
+                } else if (!did_gpu) {
                     ncb_moe_job mj = { f, sub, ei, L, E, topk, sel, jobt, lat,
                                        gatesc, totv, partial, s->routed_scale };
                     cwick_pool_for_items(P * topk, &mj, ncb_moe_range);
                 }
+                g_prof_expert_ms += (double)(cwick_prof_ns() - _ex0) / 1e6;
+                uint64_t _rd0 = cwick_prof_ns();
                 memset(routacc, 0, (size_t)P * L * sizeof(float));
                 for (int64_t j = 0; j < P * topk; j++) {
                     int64_t t = jobt[j];
@@ -1793,67 +2221,147 @@ cwick_status nc_forward_prefill(nc_forward *f, const uint32_t *tokens, int64_t n
                     float *ra = routacc + (size_t)t * L;
                     if (rn) nc_rmsnorm(ra, rn, ra, L, eps);
                 }
-                snprintf(nm, sizeof(nm), "layers.%lld.routed_expert_up_proj.weight", (long long)sub);
-                ncb_gemm(f->m, nm, routacc, fout, P, L, H);
-                char sw1n[192], sw2n[192];
-                snprintf(sw1n, sizeof(sw1n), "layers.%lld.shared_experts.w1.weight", (long long)sub);
-                snprintf(sw2n, sizeof(sw2n), "layers.%lld.shared_experts.w2.weight", (long long)sub);
-                if (nc_weight(f->m, sw1n) && nc_weight(f->m, sw2n)) {
-                    int64_t si = s->moe_intermediate_size * (s->num_shared_experts > 0 ? s->num_shared_experts : 1);
-                    ncb_gemm(f->m, sw1n, fn, bb, P, H, si);
-                    for (int64_t i = 0; i < P * si; i++) bb[i] = nc_bf(nc_clamped_relu2(bb[i], 16.0f));
-                    ncb_gemm(f->m, sw2n, bb, sh, P, si, H);
+                g_prof_reduce_ms += (double)(cwick_prof_ns() - _rd0) / 1e6;
+                if (has_shared) {
+                    { uint64_t _rl = cwick_prof_ns(); nc_relu2_vec(bb, P * si, 16.0f); g_prof_relu_ms += (double)(cwick_prof_ns() - _rl) / 1e6; }
+                    nc_bf_vec(bb, P * si);
+                }
+                /* Batch B: up_proj (routacc) and shared w2 (bb) are independent. */
+                {
+                    uint64_t _mb0 = cwick_prof_ns();
+                    ncb_gemm_item itB[2];
+                    itB[0].name = upn; itB[0].x = routacc; itB[0].y = fout;
+                    itB[0].k = L; itB[0].cols = H;
+                    itB[1].name = sw2n; itB[1].x = bb; itB[1].y = sh;
+                    itB[1].k = si; itB[1].cols = H;
+                    if (!(has_shared && ncb_gemm_batchn(f->m, itB, 2, P))) {
+                        ncb_gemm(f->m, upn, routacc, fout, P, L, H);
+                        if (has_shared) ncb_gemm(f->m, sw2n, bb, sh, P, si, H);
+                    }
+                    g_prof_moeb_ms += (double)(cwick_prof_ns() - _mb0) / 1e6;
+                }
+                if (has_shared) {
+#if defined(__aarch64__)
+                    { int64_t i = 0;
+                      for (; i + 4 <= P * H; i += 4)
+                          vst1q_f32(fout + i, vaddq_f32(vld1q_f32(fout + i),
+                                                        vld1q_f32(sh + i)));
+                      for (; i < P * H; i++) fout[i] += sh[i]; }
+#else
                     for (int64_t i = 0; i < P * H; i++) fout[i] += sh[i];
+#endif
                 }
             }
             snprintf(nm, sizeof(nm), "layers.%lld.ffn_connection.writer.write_logit", (long long)d->conn_ffn_sub);
             const uint16_t *fw = wbf(f->m, nm);
             snprintf(nm, sizeof(nm), "layers.%lld.ffn_connection.writer.discount.retention_logit", (long long)d->conn_ffn_sub);
             const uint16_t *frt = wbf(f->m, nm);
-            if (fw && frt)
+            if (fw && frt) {
+                uint64_t _w0 = cwick_prof_ns();
                 ncb_wide_write(streams, P, nres, H, fout, fw, frt, mf);
+                g_prof_wide_ms += (double)(cwick_prof_ns() - _w0) / 1e6;
+            }
             g_prof_ffn_ms += (double)(cwick_prof_ns() - _ft) / 1e6;
         }
     }
-    /* Last token: final readout + norm + lm_head. */
+    /* Final readout + norm + lm_head. The normal path emits only the last
+     * token's logits; a verify pass (f->vfy_logits set) emits every row's
+     * logits and the last-block taps. */
     {
+        uint64_t _hd0 = cwick_prof_ns();
         const uint16_t *ro = wbf(f->m, "wide_residual_readout.read_logit");
         float rr[8];
         for (int i = 0; i < nres; i++) rr[i] = ro ? cwick_bf16_to_f32(ro[i]) : 0.0f;
-        const int64_t t = P - 1;
-        nc_wide_read(streams + (size_t)t * nres * H, rr, nres, H, f->a);
-        nc_rmsnorm(f->a, wbf(f->m, "norm.weight"), f->a, H, eps);
         const cwick_st_tensor *outw = nc_weight(f->m, "output.weight");
-        /* Same device lm_head as the decode path: one row * vocab is a pure
-         * GEMV, and the batch bridge keeps it a single command buffer. Falls
-         * back to the CPU matvec when Metal is not selected. */
-        int lm_done = 0;
-        void *lb = cwick_metal_bf16_batch_begin();
-        if (lb) {
-            int ok = cwick_metal_bf16_batch_add(lb, outw->data, f->a,
-                                                logits_last, H, s->vocab_size);
-            if (ok && cwick_metal_bf16_batch_end(lb)) {
-                lm_done = 1;
-                for (int64_t i = 0; i < s->vocab_size; i++)
-                    logits_last[i] = nc_bf(logits_last[i]);
+        const uint16_t *fnorm = wbf(f->m, "norm.weight");
+        if (f->vfy_logits) {
+            for (int64_t t = 0; t < P; t++) {
+                nc_wide_read(streams + (size_t)t * nres * H, rr, nres, H, f->a);
+                nc_rmsnorm(f->a, fnorm, f->a, H, eps);
+                if (f->n_taps && f->vfy_taps)
+                    for (int ti = 0; ti < f->n_taps; ti++)
+                        if (f->tap_layers[ti] == f->n_blocks - 1)
+                            memcpy(f->vfy_taps + ((size_t)t * f->n_taps + ti) * H,
+                                   f->a, (size_t)H * sizeof(float));
+                nc_bf16_matvec((const uint16_t *)outw->data, f->a,
+                               f->vfy_logits + (size_t)t * s->vocab_size,
+                               s->vocab_size, H);
             }
+            memcpy(logits_last, f->vfy_logits + (size_t)(P - 1) * s->vocab_size,
+                   (size_t)s->vocab_size * sizeof(float));
+        } else {
+            const int64_t t = P - 1;
+            nc_wide_read(streams + (size_t)t * nres * H, rr, nres, H, f->a);
+            nc_rmsnorm(f->a, fnorm, f->a, H, eps);
+            if (f->n_taps && f->vfy_taps)
+                for (int ti = 0; ti < f->n_taps; ti++)
+                    if (f->tap_layers[ti] == f->n_blocks - 1)
+                        memcpy(f->vfy_taps + ((size_t)t * f->n_taps + ti) * H,
+                               f->a, (size_t)H * sizeof(float));
+            int lm_done = 0;
+            void *lb = cwick_metal_bf16_batch_begin();
+            if (lb) {
+                int ok = cwick_metal_bf16_batch_add(lb, outw->data, f->a,
+                                                    logits_last, H, s->vocab_size);
+                if (ok && cwick_metal_bf16_batch_end(lb)) {
+                    lm_done = 1;
+                    for (int64_t i = 0; i < s->vocab_size; i++)
+                        logits_last[i] = nc_bf(logits_last[i]);
+                }
+            }
+            if (!lm_done)
+                nc_bf16_matvec((const uint16_t *)outw->data, f->a, logits_last,
+                               s->vocab_size, H);
         }
-        if (!lm_done)
-            nc_bf16_matvec((const uint16_t *)outw->data, f->a, logits_last,
-                           s->vocab_size, H);
+        g_prof_head_ms += (double)(cwick_prof_ns() - _hd0) / 1e6;
     }
 
     if (getenv("CWICK_NC_GEMV_STATS"))
-        fprintf(stderr, "nc-prefill P=%lld gemm gpu=%.0f cpu=%.0f | mix=%.0f ffn=%.0f | conv=%.0f delta=%.0f dsa=%.0f ms\n",
+        fprintf(stderr, "nc-prefill P=%lld gemm gpu=%.0f cpu=%.0f | mix=%.0f ffn=%.0f | conv=%.0f delta=%.0f dsa=%.0f | batch=%.0f(%ld/%ldfail) expert=%.0f wide=%.0f ms\n",
                 (long long)P, g_prof_gpu_ms, g_prof_cpu_ms, g_prof_mix_ms, g_prof_ffn_ms,
-                g_prof_conv_ms, g_prof_delta_ms, g_prof_dsa_ms);
+                g_prof_conv_ms, g_prof_delta_ms, g_prof_dsa_ms,
+                g_prof_batch_ms, g_prof_batch_n, g_prof_batch_fail,
+                g_prof_expert_ms, g_prof_wide_ms);
+    if (getenv("CWICK_NC_GEMV_STATS"))
+        fprintf(stderr, "nc-prefill groups ng=%ld jobs=%ld maxk=%ld\n",
+                g_prof_grp_ng, g_prof_grp_jobs, g_prof_grp_maxk);
+    g_prof_relu_ms += (double)g_prof_relu_ns / 1e6;
+    if (getenv("CWICK_NC_GEMV_STATS"))
+        fprintf(stderr, "nc-prefill cpu relu=%.0f gdpaux=%.0f router=%.0f reduce=%.0f head=%.0f seed=%.0f round=%.0f ms\n",
+                g_prof_relu_ms, g_prof_gdpaux_ms, g_prof_router_ms, g_prof_reduce_ms,
+                g_prof_head_ms, g_prof_seed_ms, g_prof_round_ms);
+    if (getenv("CWICK_NC_GEMV_STATS"))
+        fprintf(stderr, "nc-prefill proj mixb=%.0f mixg=%.0f dsab=%.0f dsag=%.0f moea=%.0f moeb=%.0f dense=%.0f gpu=%.0f(single=%.0f batch=%.0f) host conv=%.0f enc=%.0f wait=%.0f copy=%.0f ms\n",
+                g_prof_mixb_ms, g_prof_mixg_ms, g_prof_dsab_ms, g_prof_dsag_ms,
+                g_prof_moea_ms, g_prof_moeb_ms, g_prof_dense_ms,
+                cwick_metal_gpu_busy_ms(), cwick_metal_gpu_busy_single_ms(),
+                cwick_metal_gpu_busy_batch_ms(),
+                cwick_metal_gemm_host_ms(0), cwick_metal_gemm_host_ms(1),
+                cwick_metal_gemm_host_ms(2), cwick_metal_gemm_host_ms(3));
 out:
     free(xs); free(sc); free(fn); free(mo); free(fout); free(sh); free(streams);
     free(qraw); free(kraw); free(vraw); free(dec); free(bet); free(gacc); free(acc);
     free(bb); free(lat); free(routacc); free(gatesc); free(totv);
     free(dqb); free(dkv); free(dvv); free(dout);
     free(sel); free(jobt); free(partial); free(Bbuf);
+    free(ge_cnt); free(ge_off); free(ge_cur); free(ge_ord); free(ge_gof); free(ge_exp);
+    free(ge_jexp); free(ge_js0); free(ge_jk);
     return status;
+}
+
+cwick_status nc_forward_verify(nc_forward *f, const uint32_t *tokens, int64_t k,
+                               int64_t pos0, float *logits_all, float *taps_all,
+                               cwick_error *err) {
+    if (!f || !f->ready || !tokens || k <= 0 || !logits_all)
+        return CWICK_ERR_CONTRACT;
+    f->vfy_logits = logits_all;
+    f->vfy_taps = taps_all;
+    float *last = logits_all + (size_t)(k - 1) * f->m->spec.vocab_size;
+    cwick_status st = nc_forward_prefill(f, tokens, k, pos0, NULL, 0, NULL, 0,
+                                         last, err);
+    f->vfy_logits = NULL;
+    f->vfy_taps = NULL;
+    return st;
 }
 
 /* ===================== MTP drafter (measurement only) ===================== */
@@ -1983,7 +2491,7 @@ static int nc_mtp_forward(nc_forward *f, uint32_t token, const float *hidden,
         const cwick_st_tensor *ws2=nc_weight(f->m,wn);
         if(!we1||!ws1||!we2||!ws2) continue;
         mxfp4_gemv_rows((const uint8_t*)we1->data,(const uint8_t*)ws1->data,dl,b,0,(int)ei,(int)L);
-        for(int64_t r=0;r<ei;r++) b[r]=nc_clamped_relu2(b[r],16.0f);
+        nc_relu2_vec(b, ei, 16.0f);
         mxfp4_gemv_rows((const uint8_t*)we2->data,(const uint8_t*)ws2->data,b,part,0,(int)L,(int)ei);
         float sc=1.0f/(1.0f+expf(-gscore[ee])); float fct=(sc/total)*s->routed_scale;
         for(int64_t r=0;r<L;r++) acc[r]+=part[r]*fct;
@@ -1994,7 +2502,7 @@ static int nc_mtp_forward(nc_forward *f, uint32_t token, const float *hidden,
     nc_bf16_matvec(up, acc, fout, H, L);
     /* shared */
     nc_bf16_matvec(sw1, normed, shb, si, H);
-    for (int64_t i = 0; i < si; i++) shb[i] = nc_clamped_relu2(shb[i], 16.0f);
+    nc_relu2_vec(shb, si, 16.0f);
     nc_bf16_matvec(sw2, shb, sh, H, si);
     for (int64_t i = 0; i < H; i++) fout[i] += sh[i];
     /* final norm (x + attn + ffn) */
@@ -2143,6 +2651,12 @@ cwick_status nc_forward_step(nc_forward *f, uint32_t token, int64_t pos,
         snprintf(nm,sizeof(nm),"layers.%lld.attention_connection.reader.read_logit",(long long)d->mixer_sub);
         wide_read_norm(f, wbf(f->m,nm), attn_norm, f->c);
         memcpy(f->xn, f->c, (size_t)H * sizeof(float));
+        /* DFlash2 tap: f->c here is the post-block readout of block k-1 (the
+         * normalized mixer input feeding block k). */
+        if (f->n_taps && k > 0)
+            for (int t = 0; t < f->n_taps; t++)
+                if (f->tap_layers[t] == k - 1)
+                    memcpy(f->taps + (size_t)t * H, f->c, (size_t)H * sizeof(float));
         if (dumpdir && pos == 0 && getenv("NC_DUMP_ALL")) {
             char p[512]; FILE *fp;
             snprintf(p,sizeof(p),"%s/xn_b%02lld.bin",dumpdir,(long long)k);
@@ -2259,6 +2773,11 @@ cwick_status nc_forward_step(nc_forward *f, uint32_t token, int64_t pos,
     float rr[8]; for (int i=0;i<s->num_residuals;i++) rr[i]=ro?cwick_bf16_to_f32(ro[i]):0;
     nc_wide_read(f->streams, rr, s->num_residuals, H, f->a);
     nc_rmsnorm(f->a, wbf(f->m,"norm.weight"), f->a, H, s->rms_norm_eps_f);
+    /* DFlash2 tap: the final hidden (post-norm) is the last target tap. */
+    if (f->n_taps)
+        for (int t = 0; t < f->n_taps; t++)
+            if (f->tap_layers[t] == f->n_blocks - 1)
+                memcpy(f->taps + (size_t)t * H, f->a, (size_t)H * sizeof(float));
     const char *dumpfinal = getenv("NC_DUMP_FINAL");
     if (dumpfinal) {
         char p[512]; FILE *fp;

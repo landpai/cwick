@@ -32,11 +32,15 @@ int main(int argc, char **argv) {
         fprintf(stderr, "spec: %s\n", cwick_error_message(&err)); return 1;
     }
     nc_model m;
+    cwick_pool_init();
+    if (getenv("NCFT_METAL")) cwick_metal_force(1);
     if (nc_model_open(&m, root, &spec, &err) != 0) {
         fprintf(stderr, "load: %s\n", cwick_error_message(&err)); return 1;
     }
+    if (getenv("CWICK_NC_GPU_GEMM")) nc_model_repack_aligned(&m);
     nc_forward f;
     nc_forward_init(&f, &m, 512, &err);
+    if (getenv("NCFT_SELFTEST")) nc_gpu_verify_mixer(&f);
 
     nc_tok *tok = nc_tok_load(root, &err);
     if (!tok) { fprintf(stderr, "tok: %s\n", cwick_error_message(&err)); return 1; }
@@ -102,11 +106,15 @@ int main(int argc, char **argv) {
         nc_forward_reset(&f);
         int64_t iu = 0;
         cwick_error e2; cwick_error_clear(&e2);
+        double tw0 = (double)cwick_prof_ns() / 1e6;
         if (nc_forward_prefill(&f, ids, n, 0, NULL, 0, &iu, 10, logits, &e2)
                 != CWICK_OK) {
             fprintf(stderr, "prefill: %s\n", cwick_error_message(&e2));
             return 1;
         }
+        double twms = (double)cwick_prof_ns() / 1e6 - tw0;
+        printf("warm prefill: %lld tokens in %.1f ms = %.2f tok/s\n",
+               (long long)n, twms, n / (twms / 1000.0));
         int64_t aA = 0, aB = 0; float bA = -1e30f, bB = -1e30f; double md = 0.0;
         for (int64_t v = 0; v < spec.vocab_size; v++) {
             if (lt[v] > bA) { bA = lt[v]; aA = v; }

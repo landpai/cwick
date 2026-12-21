@@ -23,6 +23,7 @@
 #include "models.h"
 #include "nc_tok.h"
 #include "q4.h"
+#include "mg.h"
 #include "util.h"
 
 #include <stdlib.h>
@@ -1135,7 +1136,8 @@ cwick_status cwick_model_spec_load(const char *path, cwick_model_spec *spec,
     const char *outer_type = cwick_json_str(cwick_json_get(root, "model_type"));
     const char *model_type = cwick_json_str(cwick_json_get(cfg, "model_type"));
     if (outer_type && (strcmp(outer_type, "wemm_qwen3_5_moe") == 0 ||
-                       strncmp(outer_type, "qwen4_moe", 9) == 0))
+                       strncmp(outer_type, "qwen4_moe", 9) == 0 ||
+                       strncmp(outer_type, "muse_glimmer", 12) == 0))
         model_type = outer_type;
     if (!model_type) model_type = outer_type;
     if (!model_type) {
@@ -1188,6 +1190,11 @@ cwick_status cwick_model_spec_load(const char *path, cwick_model_spec *spec,
         char *slash = strrchr(dir, '/');
         if (slash) *slash = '\0';
         cwick_status st = q35_spec_fill(root, cfg, dir, spec, err);
+        cwick_json_free(root);
+        return st;
+    }
+    if (strncmp(model_type, "muse_glimmer", 12) == 0) {
+        cwick_status st = mg_spec_fill(root, cfg, NULL, spec, err);
         cwick_json_free(root);
         return st;
     }

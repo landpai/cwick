@@ -20,8 +20,8 @@ The name is the picture: a wick is the narrow thread that lets a large body of
 wax burn. Here the wax is an 18–475 GiB weight bank on the SSD, and the wick is
 the few gigabytes per token that actually cross the bus.
 
-Thirteen checkpoints are supported end to end today — not by design a closed list,
-but each needs its own loader, quantizers, prompt renderer and kernels. Eight are
+Fourteen checkpoints are supported end to end today — not by design a closed list,
+but each needs its own loader, quantizers, prompt renderer and kernels. Nine are
 text/multimodal models; the other five are the image, video, two music and speech
 pipelines:
 
@@ -35,13 +35,14 @@ pipelines:
 | **WeMM-Video-35BA3B** | ≈67.39 GiB, 17 shards, full BF16 | Qwen3.5-MoE text backbone: 40 layers (30 Gated DeltaNet + 10 GQA), 256 experts top-8; 27-layer ViT vision tower; Whisper + Q-Former audio tower; native video decode | text+image+audio+video understanding |
 | **Qwen4-35B-A3B-FP8** | ≈56 GiB, 33 shards, FP8 routed experts + BF16 dense | 40 layers: 30 linear-attention (Gated DeltaNet) + 10 full attention, 256 experts top-8, hyper-connections (count 4 / lowrank 256), PLE n-gram; the same Qwen-ViT tower as WeMM | text+image+video understanding; the native FP8 checkpoint, run whole |
 | **NemoChonk-Nano-95B-A7B-Uncensored** | ≈59 GiB, 4 shards, MXFP4 experts + BF16 dense | Mistral-style 95B-A7B MoE, packed MXFP4 experts decoded natively on NEON and BF16 elsewhere; 8 DSA layers (f32 K/V row of 256 per position); vision tower | text+image understanding; streams its packed experts from SSD (≈10–12 tok/s decode, ≈34–45 tok/s prefill on `--backend metal`) |
+| **Muse-Glimmer-1.5-30B-Uncensored** | ≈56 GiB, 12 shards, BF16 | dense 52-layer decoder (6656 wide, 32 Q / 2 KV heads, 3 sliding + 1 full NoPE layer) + 50-layer ViT-G/14 with 2×2 pixel shuffle | text+image+video understanding; resident and wired (≈65–84 tok/s text prefill, ≈6.8 tok/s steady decode on `--backend metal`; whole-step Metal decode is at ≈90% of the 400 GB/s memory bus) |
 | **MiniMax-H3-Image** | ≈190 GiB, two trees | Qwen3-VL conditioner → 50-layer DiT → tiled ViT VAE | text-to-image and image editing behind the OpenAI image API |
 | **MiniMax-H3** | ≈72 GiB resident (Ref2VA subset) | 50-layer DiT (hidden 5376, 24 video latents) → tiled video VAE + audio VAE → mp4 | text- and reference-image-to-video behind the async `/v1/videos` job API |
 | **MiniMax-Music3** | ≈27.01 GiB wired | Qwen3 global LM → RVQ depth decoder → flow DiT → Flow-VAE → 32 kHz stereo | text-to-music and reference-latent cover behind async `/v1/generate` |
 | **YuE2-3B** | ≈6.76 GiB BF16 + ≈0.49 GiB FP32 decoder | 28-layer Mixture-of-Transformers: ABC/codec AR → 64-channel flow-matching NAR → Oobleck VAE | lyrics/ABC-conditioned instrumental and vocal music at 48 kHz stereo |
 | **Sophon-Realtime-32B-Tag** | ≈42 GiB | 64-layer FP8 thinker → talker → flow + HiFT, 24 kHz | full-duplex speech over a WebSocket, hearing and speaking in the same turn |
 
-One model is resident at a time across **all thirteen checkpoints**: the image, video,
+One model is resident at a time across **all fourteen checkpoints**: the image, video,
 music and speech pipelines are hot-switched through the same `/v1/models/switch`
 as the text/multimodal backends, and each releases the previous pipeline before
 loading. The quality rule is not negotiable and is enforced at load time for the
@@ -61,6 +62,7 @@ instead of quietly running a smaller model.
   - [Text + image with Inkling-2-Mini](#text--image-with-inkling-2-mini)
   - [Qwen4 text + image + video input](#qwen4-text--image--video-input)
   - [WeMM multimodal input](#wemm-multimodal-input)
+  - [Muse-Glimmer text, image and video input](#muse-glimmer-text-image-and-video-input)
   - [Music generation with MiniMax-Music3 and YuE2-3B](#music-generation-with-minimax-music3-and-yue2-3b)
 - [Configuration](#configuration)
 - [API](#api)
@@ -302,6 +304,14 @@ For the MXFP4 text+image model (Mistral-style MoE, streamed from SSD):
     --include '*.safetensors' '*.json' 'tekken.json' -j 2
 ```
 
+For the dense BF16 text+image+video model (the 30B one, kept resident and wired):
+
+```sh
+./download_model.sh OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored \
+    -o ./models/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored \
+    --include '*.safetensors' '*.json' -j 2
+```
+
 ### 3. Serve
 
 ```sh
@@ -312,6 +322,13 @@ sh ./start.sh qwen3.5-9b       # Qwen3.5-9B, 128K context (dense BF16, 18 GiB wi
 sh ./start.sh wemm            # WeMM-Video-35BA3B, 131072 context, --backend metal
 sh ./start.sh qwen4           # Qwen4-35B-A3B-FP8, 500K context, --backend metal
 sh ./start.sh nc              # NemoChonk-Nano-95B-A7B, 8192 context, --backend metal (CPU forward)
+sh ./start.sh muse            # Muse-Glimmer-1.5-30B-Uncensored, 131072 context, --backend metal
+
+# Optional DFlash2 drafter (EXPERIMENTAL, opt-in, default off: measured ~6.4x slower and
+# not bit-identical to the per-token decode path — see docs/NEMOCHONK.md §9):
+./cwick serve --root ./models/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored \
+  --drafter ./models/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2 \
+  --backend metal --context 8192 --port 8001 --jev   # CWICK_NC_SPEC=8 + CWICK_NC_SPEC_EXPERIMENTAL=1 to draft
 
 # Inkling-2-Mini has its own multimodal server configuration.
 ./cwick serve --root ./models/thinkingmachines/Inkling-2-Mini \
@@ -540,6 +557,37 @@ System One still performs **one prefill per question and no decode**; streaming,
 tools and thinking stay disabled. The bundled Web console supports multiple
 image, audio and video uploads with preview/removal and history replay across the
 three chat dialects and System One.
+
+### Muse-Glimmer text, image and video input
+
+`Muse-Glimmer-1.5-30B-Uncensored` is the dense 30B checkpoint: 52 text layers
+(6656 wide, 32 Q / 2 KV heads, three sliding-window layers then one full NoPE
+layer) plus a 50-layer ViT-G/14 tower. It accepts text, images and video through
+`/v1/chat/completions`, `/v1/responses`, `/v1/messages` and `/v1/systemone`;
+attachments are inline base64 or data URLs, and remote URLs are rejected.
+
+```sh
+IMAGE=$(base64 -i input/sample_1024.png | tr -d '\n')
+
+curl -s http://127.0.0.1:8001/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d "{\"model\":\"Muse-Glimmer-1.5-30B-Uncensored\",\"max_tokens\":256,
+       \"reasoning_effort\":\"medium\",
+       \"messages\":[{\"role\":\"user\",\"content\":[
+         {\"type\":\"text\",\"text\":\"用两句话中文描述这张图片。\"},
+         {\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,$IMAGE\"}}]}]}"
+```
+
+The answer is the checkpoint's own `to=ROLE` record stream: `to=self` is
+reasoning, `to=user`/`to=commentary` is content, any other recipient is a tool
+call, and `<|eom|>`/`<|eot|>`/`<|start|>` are framing that never reaches the
+wire. Every streamed delta is a complete UTF-8 string (a CJK character split
+across two byte-level tokens is held for the next delta), and thinking off still
+streams per token instead of delivering the whole answer in one late frame —
+both are pinned by `test_muse_stream_split`, with numbers in
+[docs/MUSE.md](docs/MUSE.md). Thinking depth follows the same request field as
+the other backends; the engine writes the trained close record when the budget
+runs out, so a capped turn answers instead of returning an empty `content`.
 
 ### Music generation with MiniMax-Music3 and YuE2-3B
 
@@ -961,6 +1009,7 @@ a local fallback for a refused or slow decision.
 | Inkling-2-Mini | 32K | 2.32 GiB KV + convolution state | 8 of 128, packed NVFP4/MXFP8 | **8.5–9.4 tok/s** |
 | Qwen4-35B-A3B-FP8 | 500K (effective ceiling 262144) | GDN recurrence + full-attn KV + PLE n-gram state | 8 of 256 × 40 layers, FP8 | **34.34–34.97 tok/s** on the GPU single-step path (800 tokens; 33.93 at 8000). CPU pool fallback measured 16.55–16.89 tok/s (§194/§196) |
 | WeMM-Video-35BA3B | 131072 (128K) | ≈5.06 GiB total GQA/DeltaNet state at 128K | 8 of 256 × 40 layers | see the measured WeMM table below |
+| Muse-Glimmer-1.5-30B-Uncensored | 131072 (128K) | 13.0 GiB f32 KV arena (kind 5 snapshot) | none — dense BF16, 52 layers wired | **≈6.8 tok/s** steady (≈90% of the 400 GB/s bus); whole-step Metal decode, `CWICK_MG_GDEC=0` falls back to CPU |
 
 Context is not free and it is not abstract: 500K positions on MiniMax would be
 64 GiB of KV, which comes straight out of the expert cache and therefore out of
@@ -1046,8 +1095,10 @@ answers instead of returning `content=""`.
 
 `reasoning_content` and `content` are separated on both the streaming and the
 non-streaming path, from the same decision — the checkpoint's own reasoning
-markers (`<think>` for GLM and DeepSeek, `<mm:think>` for MiniMax), not a fixed
-string. Tool declarations are rendered into each checkpoint's own
+markers (`<think>` for GLM and DeepSeek, `<mm:think>` for MiniMax, the
+`to=self` / `to=user` records for Muse), not a fixed string. For Muse the record
+grammar also decides tools: any recipient other than `self`/`user`/`commentary`
+opens the tool parser, and framing bytes never reach either field. Tool declarations are rendered into each checkpoint's own
 `<tools>`/`<tool_call>` protocol and parsed back into OpenAI `tool_calls`; while a
 tool call is being emitted, the stream is labelled `decode(tools)` rather than
 leaking it into the answer.
@@ -1195,6 +1246,39 @@ moves" at p=0.9023. The prefill rows above are media-bearing prompts, lower than
 the text-only 40 tok/s because image/video token expansion and the shared ViT
 tower are inside the request. Host wiring stayed at 64.4 GiB under the 102.4 GiB
 ceiling for this run.
+
+### Muse-Glimmer-1.5-30B-Uncensored measurements
+
+Individual full API requests on an **M3 Max, 128 GiB, `--backend metal`**
+(temperature 0, one resident instance, warm page cache). The decode row is the
+whole-step Metal path; `CWICK_MG_GDEC=0` selects the CPU reference, which differs
+only in f32 accumulation order.
+
+| path | number |
+|---|---|
+| server startup to listening | ≈13.6 s (engine ready ≈12.4 s, residency set 0.48 s) |
+| text prefill, 177–187-token prompt | 1.70–1.77 s, **101.9–109.8 tok/s** |
+| text prefill, 692-token prompt | 4.73 s, **146.3 tok/s** |
+| text decode, steady state | 146.9 ms/token, **6.81 tok/s** |
+| image encode (1024² → 36×36 merged grid, 1296 rows) | ≈50.6 s, 50 ViT layers |
+| image prompt prefill (1464 tokens) | 10.13 s, 144.5 tok/s |
+| image request, end to end (28 output tokens) | ≈67.5 s |
+| video encode (10 s, 18 frames, 9 groups) | ≈37.7 s |
+| video prompt prefill (1539 tokens) | 11.00 s, 139.9 tok/s |
+| video request, end to end (28 output tokens) | ≈55.0 s |
+| systemone decision, text (279 tokens) | one 2.49 s prefill (≈111.8 tok/s), no decode |
+| prefix cache, second identical prompt | 168 of 169 tokens replayed (prefill ≈0.2 s) |
+
+The roofline is the number that matters: one decode token reads the 52 text
+layers (46.87 GiB) and the LM head (2.50 GiB) = 53.0 GB, against ≈400 GB/s of
+memory bandwidth, so the ceiling is ≈7.5 tok/s. The measured 6.81 tok/s sustains
+≈361 GB/s — **90% of the bus** — and is the limit of a BF16 checkpoint this size.
+Prefill is compute-bound instead: a weight row is re-read once per 64-token tile,
+which is why 177–187-token prompts sit at ~105 tok/s and 692 tokens reach 146.
+Media understanding (≈50 s of ViT for a 1024² image) and decode remain the
+wall-clock majority. The full per-phase breakdown, the precision audit
+(all 1436 tensors BF16 on disk, no pruning, f32 accumulation) and the A/B
+switches are in [docs/MUSE.md](docs/MUSE.md).
 
 ### WeMM-Video-35BA3B measurements
 
@@ -1359,6 +1443,7 @@ first line:
 - [OpenAI-compatible server reference](docs/SERVER.md) — API, auth, apps, storage
 - [The DeepSeek backend](docs/DEEPSEEK-PORT.md)
 - [The NemoChonk-Nano-95B-A7B port and its measurements](docs/NEMOCHONK.md)
+- [The Muse-Glimmer-1.5-30B port, streaming rules and measurements](docs/MUSE.md)
 - [Precision and per-checkpoint quantization](docs/PRECISION.md)
 - [The verification suite](tests/test_cwick.c)
 
@@ -1403,6 +1488,9 @@ cwick/
 │   ├── q4_*.c/.h      Qwen4-35B-A3B-FP8: GDN + full attention, FP8 MoE, HC, PLE, layer-major prefill
 │   ├── wemm_*.c/.h    WeMM-Video-35BA3B: Qwen3.5-MoE, prompt/media, ViT, Whisper+Q-Former
 │   ├── wemm_decode.m  native ImageIO / AVFoundation / VideoToolbox / AudioToolbox decode
+│   ├── nc_*.c/.h      NemoChonk-Nano-95B-A7B: MXFP4 experts on NEON, chunked prefill, vision, Tekken
+│   ├── mg_*.c/.h      Muse-Glimmer-1.5-30B: dense BF16 decoder, ViT-G/14, to=ROLE prompt,
+│   │                  whole-step Metal decode (kernels live in q35_shader.c)
 │   ├── h3*.c/.m       MiniMax-H3-Image: conditioner, DiT, tiled VAE
 │   ├── h3v*.c/.m      MiniMax-H3 video: Ref2VA DiT, temporal/tiled VAE, mp4
 │   ├── music.c        MiniMax-Music3: global/depth LM, flow DiT, Flow-VAE
@@ -1418,7 +1506,8 @@ cwick/
 │   └── webui*.c       the console, embedded at build time
 ├── web/               console source: index.html, app.js, app.css, login.html
 ├── apps/              four H5 apps plus manifest.json (tic-tac-toe, kart, image, TeachMe)
-├── docs/              architecture, storage, performance, decisions, server, precision, image, video, realtime
+├── docs/              architecture, storage, performance, decisions, server, precision,
+│                      image, video, realtime, NemoChonk, Muse-Glimmer (English + Chinese)
 ├── tests/             test_cwick.c — regression suite
 ├── tools/             standalone C probes: kernels, layer tests, model runners
 ├── start.sh           recommended entry point (prefix cache + web + LAN + password)
@@ -1427,4 +1516,5 @@ cwick/
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT + NO CLAUDE (MITNC-1.0). See [LICENSE](LICENSE). Permissive MIT-style terms
+for everyone except Anthropic, PBC and its affiliates (SPDX: `LicenseRef-MITNC-1.0`).

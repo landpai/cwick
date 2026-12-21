@@ -31,6 +31,7 @@
 #include "q35_gpu.h"
 
 extern const char *cwick_q35_shader_source(void);
+extern const char *cwick_mg_shader_source(void);
 extern const char *cwick_q35_gemv_n_source(int n);
 extern int cwick_q35_gemv_n_rows(int n);
 extern int cwick_q35_gemv_n_rw(int n);
@@ -76,6 +77,18 @@ typedef struct { uint32_t nh, sa, sb, sd, sbe; } a_gate_rows;
 static id<MTLDevice>               g_dev;
 static id<MTLCommandQueue>         g_queue;
 static id<MTLComputePipelineState> g_pso[P_N];
+/* Muse-Glimmer's own kernels, compiled on demand into the same runtime. */
+enum {
+    PM_GEMV, PM_NORM, PM_CNORM_RES, PM_QK, PM_KV_STORE, PM_SCORES,
+    PM_SOFTMAX, PM_AV, PM_COMBINE_GATE, PM_SILU_MUL, PM_SOFTCAP, PM_N
+};
+static const char *const PM_NAME[PM_N] = {
+    "mg_gemv", "mg_norm", "mg_cnorm_res", "mg_qk", "mg_kv_store",
+    "mg_scores", "mg_softmax", "mg_av", "mg_combine_gate", "mg_silu_mul",
+    "mg_softcap",
+};
+static id<MTLComputePipelineState> g_mgpso[PM_N];
+static int g_mg_ready;
 /* The k-row GEMV is generated per k (N is a literal in the source), so its
  * pipeline states live in their own lazily-filled table. */
 static id<MTLComputePipelineState> g_gemvn[(Q35_GK + 1) * 9];   /* [n][rw] */
@@ -94,7 +107,8 @@ static NSMutableArray              *g_keep;
  * drops to kernel time. See docs/DECISIONS.md, "residency set".
  *
  * nil when the OS is older than 15 or CWICK_MTL_NO_RESIDENCY is set. */
-static id<MTLResidencySet>          g_res;
+static id<MTLResidencySet>          g_res
+    __attribute__((availability(macos, introduced = 15.0)));
 static int                          g_res_dirty;
 static uint64_t                     g_res_min;
 static size_t                       g_copy_max;
@@ -181,45 +195,45 @@ int q35m_init(void) {
     /* Opt out with CWICK_MTL_NO_RESIDENCY=1 to re-measure the cost this
      * removes: without it the step still works, just an order of magnitude
      * slower as soon as it is split across command buffers. */
-    int res_ok = 0;
-    if (@available(macOS 15.0, *)) res_ok = 1;
-    if (!getenv("CWICK_MTL_NO_RESIDENCY") && res_ok) {
-        MTLResidencySetDescriptor *rd =
-            [[MTLResidencySetDescriptor alloc] init];
-        rd.initialCapacity = 2048;
-        NSError *rerr = nil;
-        g_res = [g_dev newResidencySetWithDescriptor:rd error:&rerr];
-        /* Only allocations at least this large go in. The set costs a slot in
-         * every command buffer's resource list, and past ~800 of those the
-         * driver refuses the commit outright ("Insufficient Memory"), so the
-         * set holds the multi-hundred-MiB expert windows that actually cause
-         * the churn and leaves the small tensors on the per-commit path.
-         *
-         * The threshold is not an optimisation, it is a correctness boundary.
-         * Listing a 32 KiB no-copy window over heap memory makes the driver
-         * take ownership of those pages, and on this macOS a layer-0 GDN
-         * dispatch then reads back 32 KiB of zeros where layer 1's attention
-         * norm used to be (CWICK_Q4_GPU_WCHECK + CWICK_Q4_GPU_PAGEPROBE pin it
-         * to layer 1's hc_attn_norm). Every multi-megabyte allocation is a
-         * file mapping or a state buffer, none of which is touched by that. */
-        g_res_min = 1u << 20;
-        if (getenv("CWICK_MTL_RES_MIN_MIB"))
-            g_res_min = (uint64_t)atoll(getenv("CWICK_MTL_RES_MIN_MIB")) << 20;
-        /* Tensors below this size are copied into a buffer of our own instead
-         * of being adopted with newBufferWithBytesNoCopy. The threshold is a
-         * correctness boundary for the same reason the residency floor is: a
-         * no-copy view hands the driver the pages behind the view, and a 32 KiB
-         * one over the checkpoint mapping reads back as 32 KiB of zeros from
-         * the second command buffer that touches it onward. Excluding those
-         * views from the resident set was not enough -- the zeros still arrive
-         * (CWICK_Q4_GPU_MIXTRACE, "norm host 0.000000"). A copy costs 4 MiB for
-         * the whole model and takes the mapping off the GPU's resource list. */
-        g_copy_max = 64u << 10;
-        if (getenv("CWICK_MTL_COPY_KIB"))
-            g_copy_max = (size_t)atoll(getenv("CWICK_MTL_COPY_KIB")) << 10;
-        if (!g_res)
-            CWICK_INFO("q35gpu", "no residency set: %s",
-                       rerr ? rerr.localizedDescription.UTF8String : "?");
+    if (@available(macOS 15.0, *)) {
+        if (!getenv("CWICK_MTL_NO_RESIDENCY")) {
+            MTLResidencySetDescriptor *rd =
+                [[MTLResidencySetDescriptor alloc] init];
+            rd.initialCapacity = 2048;
+            NSError *rerr = nil;
+            g_res = [g_dev newResidencySetWithDescriptor:rd error:&rerr];
+            /* Only allocations at least this large go in. The set costs a slot in
+             * every command buffer's resource list, and past ~800 of those the
+             * driver refuses the commit outright ("Insufficient Memory"), so the
+             * set holds the multi-hundred-MiB expert windows that actually cause
+             * the churn and leaves the small tensors on the per-commit path.
+             *
+             * The threshold is not an optimisation, it is a correctness boundary.
+             * Listing a 32 KiB no-copy window over heap memory makes the driver
+             * take ownership of those pages, and on this macOS a layer-0 GDN
+             * dispatch then reads back 32 KiB of zeros where layer 1's attention
+             * norm used to be (CWICK_Q4_GPU_WCHECK + CWICK_Q4_GPU_PAGEPROBE pin it
+             * to layer 1's hc_attn_norm). Every multi-megabyte allocation is a
+             * file mapping or a state buffer, none of which is touched by that. */
+            g_res_min = 1u << 20;
+            if (getenv("CWICK_MTL_RES_MIN_MIB"))
+                g_res_min = (uint64_t)atoll(getenv("CWICK_MTL_RES_MIN_MIB")) << 20;
+            /* Tensors below this size are copied into a buffer of our own instead
+             * of being adopted with newBufferWithBytesNoCopy. The threshold is a
+             * correctness boundary for the same reason the residency floor is: a
+             * no-copy view hands the driver the pages behind the view, and a 32 KiB
+             * one over the checkpoint mapping reads back as 32 KiB of zeros from
+             * the second command buffer that touches it onward. Excluding those
+             * views from the resident set was not enough -- the zeros still arrive
+             * (CWICK_Q4_GPU_MIXTRACE, "norm host 0.000000"). A copy costs 4 MiB for
+             * the whole model and takes the mapping off the GPU's resource list. */
+            g_copy_max = 64u << 10;
+            if (getenv("CWICK_MTL_COPY_KIB"))
+                g_copy_max = (size_t)atoll(getenv("CWICK_MTL_COPY_KIB")) << 10;
+            if (!g_res)
+                CWICK_INFO("q35gpu", "no residency set: %s",
+                           rerr ? rerr.localizedDescription.UTF8String : "?");
+        }
     }
 
     NSError *err = nil;
@@ -248,17 +262,28 @@ int q35m_init(void) {
     }
     g_maxtime = (uint64_t)g_dev.maxBufferLength;
     g_ready = 1;
+    int res_on = 0;
+    if (@available(macOS 15.0, *)) res_on = g_res != nil;
     CWICK_INFO("q35gpu", "%s up: %d kernels in %.0f ms, max buffer %.2f GiB, residency set %s",
                g_dev.name.UTF8String, P_N, (now_s() - t0) * 1e3,
-               (double)g_maxtime / 1073741824.0, g_res ? "on" : "off");
+               (double)g_maxtime / 1073741824.0, res_on ? "on" : "off");
     return 1;
 }
 
 void q35m_shutdown(void) {
+    /* The no-copy wraps point into the caller's mapping; once that mapping
+     * goes away the cache must not hand them out again. */
+    free(g_wrap);
+    g_wrap = NULL;
+    g_nwrap = 0;
+    g_capwrap = 0;
     g_enc = nil; g_cb = nil;
-    if (g_res) { [g_queue removeResidencySet:g_res]; g_res = nil; }
+    if (@available(macOS 15.0, *))
+        if (g_res) { [g_queue removeResidencySet:g_res]; g_res = nil; }
     g_keep = nil;
     for (int i = 0; i < P_N; i++) g_pso[i] = nil;
+    for (int i = 0; i < PM_N; i++) g_mgpso[i] = nil;
+    g_mg_ready = 0;
     for (int i = 0; i < (Q35_GK + 1) * 9; i++) g_gemvn[i] = nil;
     g_queue = nil; g_dev = nil;
     g_ready = 0;
@@ -289,7 +314,8 @@ void *q35m_alloc(size_t bytes, int shared, void **host) {
 void q35m_free(void *h) {
     if (!h || !g_keep) return;
     id<MTLBuffer> b = (__bridge id<MTLBuffer>)h;
-    if (g_res) { [g_res removeAllocation:b]; g_res_dirty = 1; }
+    if (@available(macOS 15.0, *))
+        if (g_res) { [g_res removeAllocation:b]; g_res_dirty = 1; }
     [g_keep removeObjectIdenticalTo:b];
 }
 
@@ -298,10 +324,13 @@ void q35m_free(void *h) {
  * one apply for the whole batch is both faster and the only thing the queue
  * needs to see before the first command buffer references them. */
 static void q35m_hold(id<MTLBuffer> b) {
-    if (!g_res || !b) return;
-    if (g_res_min && (uint64_t)b.length < g_res_min) return;
-    [g_res addAllocation:b];
-    g_res_dirty = 1;
+    if (!b) return;
+    if (@available(macOS 15.0, *)) {
+        if (!g_res) return;
+        if (g_res_min && (uint64_t)b.length < g_res_min) return;
+        [g_res addAllocation:b];
+        g_res_dirty = 1;
+    }
 }
 
 /* Adopt a range of the mapped checkpoint as a no-copy buffer.
@@ -429,17 +458,19 @@ int q35m_bind_copy(const void *p, size_t len, void **buf, size_t *off) {
 
 int q35m_begin(void) {
     if (!g_ready || g_enc) return 0;
-    if (g_res_dirty) {
-        g_res_dirty = 0;
-        [g_res commit];
-        if (!getenv("CWICK_MTL_RES_NOREQ")) [g_res requestResidency];
-        CWICK_INFO("q35gpu", "residency set: %lu allocations, %.1f GiB",
-                   (unsigned long)g_res.allocationCount,
-                   (double)g_res.allocatedSize / 1073741824.0);
-        /* Attach only after the set has contents: an empty set that later
-         * grows is legal, but attaching first and committing residency under
-         * an active queue is what the driver refused here. */
-        if (!g_res_on) { [g_queue addResidencySet:g_res]; g_res_on = 1; }
+    if (@available(macOS 15.0, *)) {
+        if (g_res_dirty) {
+            g_res_dirty = 0;
+            [g_res commit];
+            if (!getenv("CWICK_MTL_RES_NOREQ")) [g_res requestResidency];
+            CWICK_INFO("q35gpu", "residency set: %lu allocations, %.1f GiB",
+                       (unsigned long)g_res.allocationCount,
+                       (double)g_res.allocatedSize / 1073741824.0);
+            /* Attach only after the set has contents: an empty set that later
+             * grows is legal, but attaching first and committing residency under
+             * an active queue is what the driver refused here. */
+            if (!g_res_on) { [g_queue addResidencySet:g_res]; g_res_on = 1; }
+        }
     }
     g_cb = [g_queue commandBuffer];
     if (!g_cb) return 0;
@@ -988,5 +1019,210 @@ int q35m_gdn_gates_rows(void *A, size_t aoff, void *B, size_t boff, void *Alog,
     [e setBuffer:(__bridge id<MTLBuffer>)Beta offset:betoff atIndex:5];
     [e dispatchThreadgroups:MTLSizeMake(rows, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    return 1;
+}
+
+
+/* ------------------------------------------------------------------ */
+/* Muse-Glimmer kernels                                                */
+/* ------------------------------------------------------------------ */
+
+int q35m_mg_init(void) {
+    if (!g_ready) return 0;
+    if (g_mg_ready) return 1;
+    NSError *err = nil;
+    NSString *src = [NSString stringWithUTF8String:cwick_mg_shader_source()];
+    id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:nil error:&err];
+    if (!lib) {
+        CWICK_INFO("q35gpu", "Muse shader compile failed: %s",
+                   err ? err.localizedDescription.UTF8String : "(no error)");
+        return 0;
+    }
+    for (int i = 0; i < PM_N; i++) {
+        id<MTLFunction> fn = [lib newFunctionWithName:
+                                  [NSString stringWithUTF8String:PM_NAME[i]]];
+        if (!fn) {
+            CWICK_INFO("q35gpu", "Muse kernel %s is missing", PM_NAME[i]);
+            return 0;
+        }
+        g_mgpso[i] = [g_dev newComputePipelineStateWithFunction:fn error:&err];
+        if (!g_mgpso[i]) {
+            CWICK_INFO("q35gpu", "Muse pipeline %s failed: %s", PM_NAME[i],
+                       err ? err.localizedDescription.UTF8String : "(no error)");
+            return 0;
+        }
+    }
+    g_mg_ready = 1;
+    return 1;
+}
+
+#define MENC(i) id<MTLComputeCommandEncoder> e = g_enc; \
+                if (!e || !g_mgpso[i]) return 0; \
+                q35m_barrier_auto(); \
+                [e setComputePipelineState:g_mgpso[i]]
+
+typedef struct { uint32_t k, cols, rows_per_tg, pad; } mg_a_gemv;
+typedef struct { uint32_t n; float eps; uint32_t has_w, pad; } mg_a_norm;
+typedef struct { uint32_t nq, nkv, hd; float eps, qscale; uint32_t rope, pad; }
+    mg_a_qk;
+typedef struct { uint32_t kvrow, cap, pos, hd; } mg_a_kv;
+typedef struct { uint32_t heads, hd, cap, keys, kstart, group;
+                 float scale; uint32_t pad; } mg_a_score;
+typedef struct { uint32_t heads, hd, cap, keys, kstart, group, chunk,
+                 nchunks; } mg_a_av;
+typedef struct { uint32_t nchunks, heads, hd, pad; } mg_a_cg;
+typedef struct { float mult, cap; uint32_t n, pad; } mg_a_cap;
+
+int q35m_mg_gemv(void *W, size_t woff, uint32_t k, uint32_t cols,
+                 void *X, size_t xoff, void *O, size_t ooff) {
+    if (!g_enc || !W || !X || !O) return 0;
+    MENC(PM_GEMV);
+    mg_a_gemv a = { k, cols, 8u, 0u };
+    [e setBytes:&a length:sizeof(a) atIndex:0];
+    [e setBuffer:(__bridge id<MTLBuffer>)W offset:woff atIndex:1];
+    [e setBuffer:(__bridge id<MTLBuffer>)X offset:xoff atIndex:2];
+    [e setBuffer:(__bridge id<MTLBuffer>)O offset:ooff atIndex:3];
+    [e dispatchThreadgroups:MTLSizeMake(1, (cols + 7u) / 8u, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    return 1;
+}
+
+int q35m_mg_norm(void *X, size_t xoff, void *W, size_t woff,
+                 void *O, size_t ooff, uint32_t n, float eps, uint32_t has_w) {
+    if (!g_enc || !X || !O) return 0;
+    MENC(PM_NORM);
+    mg_a_norm a = { n, eps, has_w, 0u };
+    [e setBytes:&a length:sizeof(a) atIndex:3];
+    [e setBuffer:(__bridge id<MTLBuffer>)X offset:xoff atIndex:0];
+    [e setBuffer:(__bridge id<MTLBuffer>)(W ? W : X) offset:(W ? woff : xoff)
+            atIndex:1];
+    [e setBuffer:(__bridge id<MTLBuffer>)O offset:ooff atIndex:2];
+    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    return 1;
+}
+
+int q35m_mg_cnorm_res(void *Src, size_t soff, void *W, size_t woff,
+                      void *X, size_t xoff, uint32_t n, float eps) {
+    if (!g_enc || !Src || !W || !X) return 0;
+    MENC(PM_CNORM_RES);
+    mg_a_norm a = { n, eps, 1u, 0u };
+    [e setBytes:&a length:sizeof(a) atIndex:3];
+    [e setBuffer:(__bridge id<MTLBuffer>)Src offset:soff atIndex:0];
+    [e setBuffer:(__bridge id<MTLBuffer>)W offset:woff atIndex:1];
+    [e setBuffer:(__bridge id<MTLBuffer>)X offset:xoff atIndex:2];
+    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    return 1;
+}
+
+int q35m_mg_qk(void *Q, size_t qoff, void *K, size_t koff, void *Cos,
+               size_t coff, void *Sin, size_t soff, uint32_t nq, uint32_t nkv,
+               uint32_t hd, float eps, float qscale, uint32_t rope) {
+    if (!g_enc || !Q || !K || !Cos || !Sin) return 0;
+    MENC(PM_QK);
+    mg_a_qk a = { nq, nkv, hd, eps, qscale, rope, 0u };
+    [e setBytes:&a length:sizeof(a) atIndex:4];
+    [e setBuffer:(__bridge id<MTLBuffer>)Q offset:qoff atIndex:0];
+    [e setBuffer:(__bridge id<MTLBuffer>)K offset:koff atIndex:1];
+    [e setBuffer:(__bridge id<MTLBuffer>)Cos offset:coff atIndex:2];
+    [e setBuffer:(__bridge id<MTLBuffer>)Sin offset:soff atIndex:3];
+    [e dispatchThreadgroups:MTLSizeMake(nq + nkv, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    return 1;
+}
+
+int q35m_mg_kv_store(void *K, size_t koff, void *V, size_t voff,
+                     void *Kc, size_t kcoff, void *Vc, size_t vcoff,
+                     uint32_t kvrow, uint32_t cap, uint32_t pos, uint32_t hd) {
+    if (!g_enc || !K || !V || !Kc || !Vc) return 0;
+    MENC(PM_KV_STORE);
+    mg_a_kv a = { kvrow, cap, pos, hd };
+    [e setBytes:&a length:sizeof(a) atIndex:4];
+    [e setBuffer:(__bridge id<MTLBuffer>)K offset:koff atIndex:0];
+    [e setBuffer:(__bridge id<MTLBuffer>)V offset:voff atIndex:1];
+    [e setBuffer:(__bridge id<MTLBuffer>)Kc offset:kcoff atIndex:2];
+    [e setBuffer:(__bridge id<MTLBuffer>)Vc offset:vcoff atIndex:3];
+    [e dispatchThreadgroups:MTLSizeMake((2u * kvrow + 255u) / 256u, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    return 1;
+}
+
+int q35m_mg_scores(void *Q, size_t qoff, void *Kc, size_t kcoff, void *S,
+                   size_t soff, uint32_t heads, uint32_t hd, uint32_t cap,
+                   uint32_t keys, uint32_t kstart, uint32_t group, float scale) {
+    if (!g_enc || !Q || !Kc || !S) return 0;
+    MENC(PM_SCORES);
+    mg_a_score a = { heads, hd, cap, keys, kstart, group, scale, 0u };
+    [e setBytes:&a length:sizeof(a) atIndex:3];
+    [e setBuffer:(__bridge id<MTLBuffer>)Q offset:qoff atIndex:0];
+    [e setBuffer:(__bridge id<MTLBuffer>)Kc offset:kcoff atIndex:1];
+    [e setBuffer:(__bridge id<MTLBuffer>)S offset:soff atIndex:2];
+    [e dispatchThreadgroups:MTLSizeMake(heads, (keys + 7u) / 8u, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    return 1;
+}
+
+int q35m_mg_softmax(void *S, size_t soff, uint32_t heads, uint32_t keys) {
+    if (!g_enc || !S) return 0;
+    MENC(PM_SOFTMAX);
+    [e setBytes:&keys length:sizeof(keys) atIndex:1];
+    [e setBuffer:(__bridge id<MTLBuffer>)S offset:soff atIndex:0];
+    [e dispatchThreadgroups:MTLSizeMake(heads, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    return 1;
+}
+
+int q35m_mg_av(void *S, size_t soff, void *Vc, size_t vcoff, void *Part,
+               size_t poff, uint32_t heads, uint32_t hd, uint32_t cap,
+               uint32_t keys, uint32_t kstart, uint32_t group, uint32_t chunk,
+               uint32_t nchunks) {
+    if (!g_enc || !S || !Vc || !Part) return 0;
+    MENC(PM_AV);
+    mg_a_av a = { heads, hd, cap, keys, kstart, group, chunk, nchunks };
+    [e setBytes:&a length:sizeof(a) atIndex:3];
+    [e setBuffer:(__bridge id<MTLBuffer>)S offset:soff atIndex:0];
+    [e setBuffer:(__bridge id<MTLBuffer>)Vc offset:vcoff atIndex:1];
+    [e setBuffer:(__bridge id<MTLBuffer>)Part offset:poff atIndex:2];
+    [e dispatchThreadgroups:MTLSizeMake(heads, nchunks, 1)
+        threadsPerThreadgroup:MTLSizeMake(hd, 1, 1)];
+    return 1;
+}
+
+int q35m_mg_combine_gate(void *Part, size_t poff, void *Gate, size_t goff,
+                         void *Out, size_t ooff, uint32_t nchunks,
+                         uint32_t heads, uint32_t hd) {
+    if (!g_enc || !Part || !Gate || !Out) return 0;
+    MENC(PM_COMBINE_GATE);
+    mg_a_cg a = { nchunks, heads, hd, 0u };
+    [e setBytes:&a length:sizeof(a) atIndex:3];
+    [e setBuffer:(__bridge id<MTLBuffer>)Part offset:poff atIndex:0];
+    [e setBuffer:(__bridge id<MTLBuffer>)Gate offset:goff atIndex:1];
+    [e setBuffer:(__bridge id<MTLBuffer>)Out offset:ooff atIndex:2];
+    const uint32_t total = heads * hd;
+    [e dispatchThreadgroups:MTLSizeMake((total + 255u) / 256u, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    return 1;
+}
+
+int q35m_mg_silu_mul(void *G, size_t goff, void *U, size_t uoff, uint32_t n) {
+    if (!g_enc || !G || !U) return 0;
+    MENC(PM_SILU_MUL);
+    [e setBytes:&n length:sizeof(n) atIndex:2];
+    [e setBuffer:(__bridge id<MTLBuffer>)G offset:goff atIndex:0];
+    [e setBuffer:(__bridge id<MTLBuffer>)U offset:uoff atIndex:1];
+    [e dispatchThreadgroups:MTLSizeMake((n + 255u) / 256u, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    return 1;
+}
+
+int q35m_mg_softcap(void *L, size_t loff, uint32_t n, float mult, float cap) {
+    if (!g_enc || !L) return 0;
+    MENC(PM_SOFTCAP);
+    mg_a_cap a = { mult, cap, n, 0u };
+    [e setBytes:&a length:sizeof(a) atIndex:1];
+    [e setBuffer:(__bridge id<MTLBuffer>)L offset:loff atIndex:0];
+    [e dispatchThreadgroups:MTLSizeMake((n + 255u) / 256u, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     return 1;
 }

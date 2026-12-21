@@ -1,11 +1,13 @@
-# 架构 —— 一个 C 进程，七个文本/多模态 checkpoint，一台 Mac
+# 架构 —— 一个 C 进程，九个文本/多模态 checkpoint，一台 Mac
 
 <p align="center"><a href="ARCHITECTURE.md">English</a> · <a href="ARCHITECTURE.zh-CN.md">简体中文</a></p>
 
 CWICK 在一台 Apple Silicon Mac 上运行**完整、未剪枝**的 checkpoint：GLM-5.3-flash
 （≈306 GiB）、DeepSeek-V4.1-Flash-1017（≈475 GiB）、MiniMax-M3.1-Flash（≈233 GiB）、
-Qwen3.5-9B（≈18 GiB）、Qwen4-35B-A3B-FP8（≈56 GiB）、Inkling-2-Mini（≈18.18 GiB）
-和 WeMM-Video-35BA3B（≈67.39 GiB，完整 BF16）—— 一个二进制、没有辅助进程、没有运行时
+Qwen3.5-9B（≈18 GiB）、Qwen4-35B-A3B-FP8（≈56 GiB）、Inkling-2-Mini（≈18.18 GiB）、
+WeMM-Video-35BA3B（≈67.39 GiB，完整 BF16）、NemoChonk-Nano-95B-A7B-Uncensored
+（≈59 GiB，MXFP4 专家流式读）和 Muse-Glimmer-1.5-30B-Uncensored（≈55.46 GiB，
+完整 BF16）—— 一个二进制、没有辅助进程、没有运行时
 转换步骤。图像、视频、
 音乐与实时语音管线共用同一个进程和常驻槽位。本文档把每个 C 组件映射到它所实现的
 那部分模型，并说明哪些部分是共用的、哪些只属于某一个后端。
@@ -20,13 +22,13 @@ Qwen3.5-9B（≈18 GiB）、Qwen4-35B-A3B-FP8（≈56 GiB）、Inkling-2-Mini（
 ## 模型契约
 
 `model.c` 读取惰性 JSON，校验每一个性能关键的维度，并在打开任何权重数据之前就 fail
-closed。四条质量守卫对七个文本/多模态 checkpoint 都成立：
+closed。四条质量守卫对九个文本/多模态 checkpoint 都成立：
 
 - `tie_word_embeddings` 必须为 false；
 - `num_experts_per_token` 完全按模型的定义使用（top-k 绝不缩减），并且每个 expert
   都必须存在于语料之中；
 - 缺一个分片就是拒绝启动，而不是悄悄跑一个小一号的模型；
-- dtype 与块大小按后端分别校验，不做假设：七个 checkpoint 并不共用同一套量化方案。
+- dtype 与块大小按后端分别校验，不做假设：九个 checkpoint 并不共用同一套量化方案。
 
 ## 后端
 
@@ -42,8 +44,10 @@ closed。四条质量守卫对七个文本/多模态 checkpoint 都成立：
 | Qwen4-35B-A3B-FP8 | `q4_model.c` `q4_forward.c` `q4_engine.c` `q4_gpu.c` `q4_gpu.m` `q4_gpu_shader.c`（+ `q4.h`） | 原生 FP8-E4M3 路由专家（128×128 块缩放、即时反量化）+ BF16 稠密、四流超连接、PLE n-gram + 共用 Qwen-ViT 塔 | 30 Gated DeltaNet + 10 全注意，256 专家 top-8；GPU decode 装进一个 command buffer |
 | Inkling-2-Mini | `ik.c` `ik_engine.c` `ik_prompt.c` `ik_vision.c`（+ `ik.h`） | 打包 NVFP4/MXFP8 专家 + 视觉塔 | 循环 attention + 视觉 |
 | WeMM-Video-35BA3B | `wemm_model.c` `wemm_engine.c` `wemm_prompt.c` `wemm_media.c` `wemm_vision.c` `wemm_audio.c` `wemm_decode.m`（+ `wemm*.h`） | 完整 BF16，≈67.39 GiB | 30 Gated DeltaNet + 10 GQA；256 专家，top-8 |
+| NemoChonk-Nano-95B-A7B-Uncensored | `nc_model.c` `nc_forward.c` `nc_engine.c` `nc_vision.c` `nc_prompt.c` `nc_tok.c`（+ `nc*.h`） | MXFP4 专家在 NEON 上原生解码、其余 BF16；从 SSD 流式读 | Mistral 风格 95B-A7B，256 专家，8 层 DSA；视觉塔 |
+| Muse-Glimmer-1.5-30B-Uncensored | `mg_model.c` `mg_vision.c` `mg_prompt.c` `mg_engine.c`（+ `mg.h`），Metal kernel 在 `q35_shader.c` / `q35_gpu.m` | 稠密 BF16，≈55.46 GiB，整份常驻并 wired | 52 层：3 层滑窗 + 1 层全注意力 NoPE，32 Q / 2 KV head；50 层 ViT-G/14；整步 Metal decode |
 
-`pfx.c`、`stream.c`、`sample.c`、`tokenizer.c`、`tools.c` 以及服务端是七者共用的；
+`pfx.c`、`stream.c`、`sample.c`、`tokenizer.c`、`tools.c` 以及服务端是九者共用的；
 加载器、精度处理、prompt 模板与内核按家族区分。Qwen4 的 chat 模板是自带的
 （`encode_q4()`，由 `wemm_prompt_opts.q4` 选中），不能与 Qwen3.5 的互换；其前缀快照
 按状态种类分组写，而非按层序（DECISIONS §179/§183）。它的 decode 把 40 层、两类
@@ -80,6 +84,25 @@ VideoToolbox 做有界视频帧提取，并用 AVFoundation 的 AVAssetReader + 
 所有 API 附件只能是内联 base64 或 base64 data URL。Chat Completions、Responses、
 Messages 与 System One 都送入同一条有序媒体路径，具体线上形状见
 [SERVER.zh-CN.md](SERVER.zh-CN.md)。
+
+## Muse-Glimmer-1.5-30B-Uncensored
+
+Muse 是 MoE 后端之外的稠密对照：52 层文本解码器，hidden 6656，32 个 query head、
+2 个 KV head，无专家，≈55.46 GiB BF16 权重落在 80% 上限内并保持 wired。注意力组合是
+三层滑窗（2048 key）后接一层关闭旋转的全注意力；Q/K 逐 head 做 RMSNorm（Q 再乘
+3.87），注意力输出由 `sigmoid(gate_proj(x))` 门控，解码器 norm 为中心化形式
+（`x * (1 + w)`），logits 在 20 处 tanh softcap。decode 用一条 Metal command buffer
+覆盖 52 层与 LM head（`mg_gdec`），可稳定在内存总线的约 90%；`CWICK_MG_GDEC=0`
+选 CPU 参考路径。
+
+`mg_vision.c` 跑 50 层 ViT-G/14（hidden 1536、patch 14、时间维成对 2 帧、2×2 pixel
+shuffle），随后是 6144→4096→6656 adapter。`mg_prompt.c` 渲染 checkpoint 自带的
+`to=ROLE` 记录模板，而不是 `<think>` 标记：`to=self` 记录是推理，
+`to=user`/`to=commentary` 是正文，其他接收者是工具调用，
+`<|eom|>`/`<|eot|>`/`<|start|>` 是框架。`server.c` 里的 `muse_stream_segment` 是
+这套语法的唯一消费者；它还会跨 delta 扣留不完整的 UTF-8 尾巴（byte-level BPE 会把
+一个汉字拆进两个 token）并跳过前导闭合记录，因此每个 delta 都是合法 JSON 文本、
+关闭思考时也能逐 token 流出。数字与回归测试见 [MUSE.zh-CN.md](MUSE.zh-CN.md)。
 
 ## 权重 spine（GLM 路径）
 

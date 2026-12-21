@@ -3,7 +3,7 @@
 #
 # Usage: ./start.sh [glm-5.3-flash | deepSeek-v4.1-flash-1017 | MiniMax-M3.1-Flash
 #                    | qwen3.5-9b | NemoChonk-Nano-95B-A7B-Uncensored
-#                    | WeMM-Video-35BA3B | yue2]
+#                    | WeMM-Video-35BA3B | Muse-Glimmer-1.5-30B-Uncensored | yue2]
 # (bare "glm" / "deepseek" / "minimax" / "qwen" / "wemm" / "music" work too; default is
 # deepSeek-v4.1-flash-1017 — switching models later needs no restart:
 # POST /v1/models/switch.)
@@ -94,6 +94,13 @@ case "$1" in
         # the 80% ceiling allows; otherwise the mapping streams from SSD.
         ROOT=./models/Qwen/Qwen4-35B-A3B-FP8
         CTX=500000 ;;
+    muse|muse-glimmer|Muse-Glimmer-1.5-30B-Uncensored)
+        # Dense 30B BF16 (56 GiB) plus a 50-layer ViT tower. The whole
+        # checkpoint is wired when the 80% ceiling allows (measured 55.5 GiB
+        # weights + 0.2 GiB state on a 128 GiB host), so decode reads RAM.
+        # 128K context costs 13.6 GiB of f32 KV; the model itself allows 1M.
+        ROOT=./models/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored
+        CTX=131072 ;;
     yue2|music)
         # Keep WeMM resident for App5 source-audio captioning and quality review;
         # both music backends are registered for lazy hot switching.
@@ -103,7 +110,7 @@ case "$1" in
         ROOT=./models/deepseek-ai/DeepSeek-V4.1-Flash-1017
         CTX=500000 ;;
     *)
-        echo "unknown model '$1' (want glm-5.3-flash, deepSeek-v4.1-flash-1017, MiniMax-M3.1-Flash, qwen3.5-9b, WeMM-Video-35BA3B, Qwen4-35B-A3B-FP8, NemoChonk-Nano-95B-A7B-Uncensored or yue2)" >&2
+        echo "unknown model '$1' (want glm-5.3-flash, deepSeek-v4.1-flash-1017, MiniMax-M3.1-Flash, qwen3.5-9b, WeMM-Video-35BA3B, Qwen4-35B-A3B-FP8, NemoChonk-Nano-95B-A7B-Uncensored, Muse-Glimmer-1.5-30B-Uncensored or yue2)" >&2
         exit 2 ;;
 esac
 

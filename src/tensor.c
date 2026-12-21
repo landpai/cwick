@@ -61,6 +61,30 @@ void cwick_gemm_f32(float *out, int64_t rows, int64_t k, int64_t cols,
                 1.0f, in, (int)k, w, (int)k, 0.0f, out, (int)cols);
 }
 
+/* Strided GEMM for multi-head attention slices: A is [rows][k] with row stride
+ * lda, B is [cols][k] (transpose_b) or [k][cols] (otherwise) with row stride
+ * ldb, C is [rows][cols] with row stride ldc. */
+void cwick_gemm_f32_strided(float *out, int64_t rows, int64_t k, int64_t cols,
+                            const float *a, int64_t lda, const float *b,
+                            int64_t ldb, int64_t ldc, int transpose_b) {
+    if (rows <= 0 || k <= 0 || cols <= 0) return;
+#if defined(__APPLE__)
+    cblas_sgemm(CblasRowMajor, CblasNoTrans,
+                transpose_b ? CblasTrans : CblasNoTrans,
+                (int)rows, (int)cols, (int)k, 1.0f, a, (int)lda,
+                b, (int)ldb, 0.0f, out, (int)ldc);
+#else
+    for (int64_t r = 0; r < rows; r++)
+        for (int64_t c = 0; c < cols; c++) {
+            float acc = 0.0f;
+            for (int64_t j = 0; j < k; j++)
+                acc += a[r * lda + j] *
+                       (transpose_b ? b[c * ldb + j] : b[j * ldb + c]);
+            out[r * ldc + c] = acc;
+        }
+#endif
+}
+
 /* ------------------------------------------------------------------ */
 /* Streaming (tile-based) dequantizing GEMM / GEMV                     */
 /*                                                                     */
@@ -1123,10 +1147,134 @@ void mxfp4_gemv_rows(const uint8_t *restrict p, const uint8_t *restrict s,
         y[r] = mxfp4_reduce8(a0, a1, a2, a3, a4, a5, a6, a7);
     }
 }
+
+/* K tokens share each decoded weight row.  Four accumulator vectors per token
+ * cover 32 values per group; second half of the group reuses them. */
+static inline float mxfp4_hsum4(float32x4_t a0, float32x4_t a1,
+                                float32x4_t a2, float32x4_t a3) {
+    return vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)));
+}
+
+#define MXFP4_DECODE_GROUP() \
+    const mxfp4_scale_row *srow = &mxfp4_scale_lut[sp[g]]; \
+    uint8x16_t TABL = vld1q_u8(srow->lo); \
+    uint8x16_t TABH = vld1q_u8(srow->hi); \
+    uint8x16_t P = vld1q_u8(pp + (size_t)g * 16); \
+    uint8x16_t lo = vandq_u8(P, M0F); \
+    uint8x16_t hi = vshrq_n_u8(P, 4); \
+    uint8x16_t n0 = vzip1q_u8(lo, hi); \
+    uint8x16_t n1 = vzip2q_u8(lo, hi); \
+    uint8x16_t bl = vqtbl1q_u8(TABL, n0); \
+    uint8x16_t bh = vqtbl1q_u8(TABH, n0); \
+    uint16x8_t h0 = vreinterpretq_u16_u8(vzip1q_u8(bl, bh)); \
+    uint16x8_t h1 = vreinterpretq_u16_u8(vzip2q_u8(bl, bh)); \
+    float32x4_t w0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(h0), 16)); \
+    float32x4_t w1 = vreinterpretq_f32_u32(vshll_high_n_u16(h0, 16)); \
+    float32x4_t w2 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(h1), 16)); \
+    float32x4_t w3 = vreinterpretq_f32_u32(vshll_high_n_u16(h1, 16)); \
+    bl = vqtbl1q_u8(TABL, n1); \
+    bh = vqtbl1q_u8(TABH, n1); \
+    h0 = vreinterpretq_u16_u8(vzip1q_u8(bl, bh)); \
+    h1 = vreinterpretq_u16_u8(vzip2q_u8(bl, bh)); \
+    float32x4_t w4 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(h0), 16)); \
+    float32x4_t w5 = vreinterpretq_f32_u32(vshll_high_n_u16(h0, 16)); \
+    float32x4_t w6 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(h1), 16)); \
+    float32x4_t w7 = vreinterpretq_f32_u32(vshll_high_n_u16(h1, 16));
+
+#define MXFP4_ACC_TOKEN(T) \
+    { const float *xp_ = X + (size_t)(T) * (size_t)cols + (size_t)g * 32; \
+      a[(T)][0] = vfmaq_f32(a[(T)][0], w0, vld1q_f32(xp_)); \
+      a[(T)][1] = vfmaq_f32(a[(T)][1], w1, vld1q_f32(xp_ + 4)); \
+      a[(T)][2] = vfmaq_f32(a[(T)][2], w2, vld1q_f32(xp_ + 8)); \
+      a[(T)][3] = vfmaq_f32(a[(T)][3], w3, vld1q_f32(xp_ + 12)); \
+      a[(T)][0] = vfmaq_f32(a[(T)][0], w4, vld1q_f32(xp_ + 16)); \
+      a[(T)][1] = vfmaq_f32(a[(T)][1], w5, vld1q_f32(xp_ + 20)); \
+      a[(T)][2] = vfmaq_f32(a[(T)][2], w6, vld1q_f32(xp_ + 24)); \
+      a[(T)][3] = vfmaq_f32(a[(T)][3], w7, vld1q_f32(xp_ + 28)); }
+
+#define MXFP4_KERNEL(K) \
+    case K: { \
+        const int nrows = row1 - row0; \
+        for (int r = row0; r < row1; r++) { \
+            const uint8_t *pp = p + (size_t)r * cp; \
+            const uint8_t *sp = s + (size_t)r * groups; \
+            float32x4_t a[K][4]; \
+            for (int t = 0; t < K; t++) \
+                for (int q = 0; q < 4; q++) a[t][q] = vdupq_n_f32(0.0f); \
+            for (int g = 0; g < groups; g++) { \
+                MXFP4_DECODE_GROUP(); \
+                MXFP4_ACC_TOKEN(0); \
+                if (K > 1) { MXFP4_ACC_TOKEN(1); } \
+                if (K > 2) { MXFP4_ACC_TOKEN(2); } \
+                if (K > 3) { MXFP4_ACC_TOKEN(3); } \
+            } \
+            for (int t = 0; t < K; t++) \
+                Y[(size_t)t * (size_t)nrows + (size_t)(r - row0)] = \
+                    mxfp4_hsum4(a[t][0], a[t][1], a[t][2], a[t][3]); \
+        } \
+        break; \
+    }
+
+
+void mxfp4_gemv_rows_k(const uint8_t *restrict p, const uint8_t *restrict s,
+                       const float *restrict X, float *restrict Y,
+                       int row0, int row1, int cols, int K) {
+    if (K <= 0 || row1 <= row0 || cols <= 0) return;
+    if (K == 1) {
+        mxfp4_gemv_rows(p, s, X, Y, row0, row1, cols);
+        return;
+    }
+    if (K > 4) {
+        /* Rare experts with many tokens: still one weight pass per token via
+         * the tuned single-token kernel (the grouped loop keeps L2 warm). */
+        const int nrows = row1 - row0;
+        for (int t = 0; t < K; t++)
+            mxfp4_gemv_rows(p, s, X + (size_t)t * (size_t)cols,
+                            Y + (size_t)t * (size_t)nrows, row0, row1, cols);
+        return;
+    }
+    const int cp = cols / 2, groups = cols / 32;
+    const uint8x16_t M0F = vdupq_n_u8(0x0F);
+    mxfp4_lut_init();
+    switch (K) {
+        MXFP4_KERNEL(2)
+        MXFP4_KERNEL(3)
+        default: {
+            const int nrows = row1 - row0;
+            for (int r = row0; r < row1; r++) {
+                const uint8_t *pp = p + (size_t)r * cp;
+                const uint8_t *sp = s + (size_t)r * groups;
+                float32x4_t a[4][4];
+                for (int t = 0; t < 4; t++)
+                    for (int q = 0; q < 4; q++) a[t][q] = vdupq_n_f32(0.0f);
+                for (int g = 0; g < groups; g++) {
+                    MXFP4_DECODE_GROUP();
+                    MXFP4_ACC_TOKEN(0);
+                    MXFP4_ACC_TOKEN(1);
+                    MXFP4_ACC_TOKEN(2);
+                    MXFP4_ACC_TOKEN(3);
+                }
+                for (int t = 0; t < 4; t++)
+                    Y[(size_t)t * (size_t)nrows + (size_t)(r - row0)] =
+                        mxfp4_hsum4(a[t][0], a[t][1], a[t][2], a[t][3]);
+            }
+            break;
+        }
+    }
+}
 #else
 void mxfp4_gemv_rows(const uint8_t *restrict p, const uint8_t *restrict s,
                      const float *restrict x, float *restrict y,
                      int row0, int row1, int cols) {
     mxfp4_gemv_rows_ref(p, s, x, y, row0, row1, cols);
+}
+
+void mxfp4_gemv_rows_k(const uint8_t *restrict p, const uint8_t *restrict s,
+                       const float *restrict X, float *restrict Y,
+                       int row0, int row1, int cols, int K) {
+    const int nrows = row1 - row0;
+    for (int t = 0; t < K; t++)
+        mxfp4_gemv_rows_ref(p, s, X + (size_t)t * (size_t)cols,
+                            Y + (size_t)t * (size_t)nrows, row0, row1, cols);
 }
 #endif

@@ -619,6 +619,21 @@ int cwick_metal_gemm_bf16_batch_add(void *batch, const void *w_bf16,
                                     const float *x, float *out,
                                     int64_t k, int64_t cols, int64_t rows);
 int cwick_metal_gemm_bf16_batch_end(void *batch);
+/* Sum of GPU busy intervals (MTLCommandBuffer GPUStart..GPUEnd) over the BF16
+ * GEMM paths since the last reset; metrics only. */
+void cwick_metal_gpu_busy_reset(void);
+double cwick_metal_gpu_busy_ms(void);
+double cwick_metal_gpu_busy_single_ms(void);
+double cwick_metal_gpu_busy_batch_ms(void);
+double cwick_metal_gemm_host_ms(int which);
+/* Ask the batch to round each item's output to BF16 on the device within the
+ * same command buffer (in place, after the GEMM, before any host copy). */
+void cwick_metal_gemm_bf16_batch_set_round(void *batch, int on);
+/* Adopt a page-aligned host scratch array as a no-copy Metal output buffer so
+ * batch GEMMs store straight into it (the GEMM pad rows, a multiple of 64,
+ * must fit inside the registered bytes). */
+int cwick_metal_mg_out_register(void *p, size_t bytes);
+void cwick_metal_mg_out_unregister(void *p);
 
 /* Qwen4 full-attention prefill (flash-attention online softmax) for one layer.
  * qg is [n][2*H*HD] with q in the first HD slots of each head and its output
@@ -632,6 +647,18 @@ int cwick_metal_gemm_bf16_batch_end(void *batch);
 int cwick_metal_q4_attn(const float *qg, const float *kc, const float *vc,
                         float *out, int64_t n, int64_t pos, int64_t kcap,
                         int H, int KVH, int HD, float scale);
+/* Muse-Glimmer prefill attention: HD=128, GQA with 2 kv heads, causal plus
+ * optional sliding-window mask. K/V are the f32 layer cache [kvh][cap][hd];
+ * 0 means the caller keeps the CPU path. */
+int cwick_metal_mg_attn(const float *q, const float *kc, const float *vc,
+                        float *out, int64_t n, int64_t pos, int64_t kcap,
+                        int H, int KVH, int HD, int window, float scale);
+/* Muse-Glimmer fused MLP: gate/up GEMM -> SwiGLU -> down GEMM -> BF16 round
+ * in one command buffer; out_d[m][k] receives the rounded result. Returns 0
+ * when a shape, pipeline, mapping or output buffer is unavailable. */
+int cwick_metal_mg_mlp(float *out_d, const void *w_gate, const void *w_up,
+                       const void *w_down, const float *x,
+                       int64_t k, int64_t inter, int64_t rows);
 /* Cumulative wall and GPU time inside the attention bridge, in nanoseconds,
  * plus the call count. The difference is encode/submit/wait overhead. */
 void cwick_metal_q4_attn_prof(uint64_t *wall_ns, uint64_t *gpu_ns, long *calls);
@@ -960,6 +987,9 @@ void cwick_gemm_f32(float *out, int64_t rows, int64_t k, int64_t cols,
 /* out[rows][cols] = a[rows][k] @ b[k][cols]  (no transposes; b is [k][cols]). */
 void cwick_gemm_f32_nn(float *out, int64_t rows, int64_t k, int64_t cols,
                       const float *a, const float *b);
+void cwick_gemm_f32_strided(float *out, int64_t rows, int64_t k, int64_t cols,
+                            const float *a, int64_t lda, const float *b,
+                            int64_t ldb, int64_t ldc, int transpose_b);
 void cwick_gemm_fp8(float *out, int64_t rows, int64_t k, int64_t cols,
                    const float *in, const void *w_fp8, const float *scale_inv,
                    int64_t nrb, int64_t ncb);
@@ -1025,6 +1055,11 @@ void cwick_linear(float *out, const float *in, int64_t rows, int64_t cols_in,
 /* MXFP4 expert GEMV: packed e2m1 nibbles + e8m0 scale per 32 values. */
 void mxfp4_gemv_rows(const uint8_t *p, const uint8_t *s, const float *x,
                      float *y, int row0, int row1, int cols);
+/* Multi-token form: Y[k][rows] = X[k][cols] * W[rows][cols]^T, K >= 1.
+ * X is [K][cols], Y is [K][row1-row0].  Decodes each weight row once for all
+ * K token vectors (grouped prefill experts). */
+void mxfp4_gemv_rows_k(const uint8_t *p, const uint8_t *s, const float *X,
+                       float *Y, int row0, int row1, int cols, int K);
 void mxfp4_gemv_rows_ref(const uint8_t *p, const uint8_t *s, const float *x,
                          float *y, int row0, int row1, int cols);
 
@@ -1252,6 +1287,9 @@ typedef struct cwick_sampler_cfg {
 
 typedef struct cwick_engine_options {
     const char *model_root;
+    /* Optional DFlash2 speculative drafter checkpoint (--drafter). NULL/empty
+     * disables speculative decoding; behavior then matches the CPU baseline. */
+    const char *drafter_root;
     const char *spine;       /* "bf16" or "int8" */
     int64_t max_new_tokens;
     int64_t seed;
@@ -1358,6 +1396,24 @@ typedef struct cwick_image_batch {
     int64_t *image_cols;
     size_t n_images;
 } cwick_image_batch;
+
+/* Muse-Glimmer media: the renderer emits one placeholder per attachment, the
+ * engine expands each into its token sequence (and keeps the decoder-width
+ * rows keyed to those positions). `mg_media_src` is defined in mg_prompt.h. */
+struct mg_media_src;
+cwick_status cwick_engine_muse_prompt_encode(
+    cwick_engine *eng, const cwick_tokenizer *tok,
+    const char *messages_json, const char *tools_json, const char *effort_level,
+    struct mg_media_src **media, size_t *n_media,
+    uint32_t **ids, int64_t *n_out, cwick_error *err);
+cwick_status cwick_engine_muse_media_prepare(
+    cwick_engine *eng, const cwick_tokenizer *tok,
+    const struct mg_media_src *media, size_t n_media, int strength, int budget,
+    cwick_error *err);
+cwick_status cwick_engine_muse_expand(cwick_engine *eng,
+                                      const uint32_t *ids, int64_t n_ids,
+                                      uint32_t **out, int64_t *n_out,
+                                      cwick_error *err);
 
 /* Decode normalized base64 payloads and run the vision tower once per image. */
 cwick_status cwick_engine_prepare_images(cwick_engine *eng,
@@ -1567,6 +1623,9 @@ typedef struct cwick_tokenizer {
      * DeepSeek one differ in digit runs, CJK isolation and the punctuation
      * class, and the difference changes the token stream. */
     bool pretok_ds;
+    /* The Llama-3 family regex: case-aware word runs and contraction suffixes
+     * ("It's" is one chunk, not "It" + "'s"). */
+    bool pretok_muse;
     int64_t vocab_cap;
     int64_t *index;      /* open-addressed token-string index (hash -> vocab slot) */
     size_t index_mask;
@@ -1671,6 +1730,8 @@ typedef struct {
     const char *close_mk;
     bool inkling;          /* message/content control records, not <think> */
     bool assistant_header; /* Inkling role marker: hold a possible tool name */
+    bool muse;             /* to=ROLE record grammar (Muse-Glimmer) */
+    const char *tool_mk;   /* tool-call opener; NULL means "<tool_call>" */
 } cwick_stream_state;
 
 /* Classify the next emit-ready slice of an accumulated answer. `st` carries the
@@ -1833,6 +1894,9 @@ typedef struct cwick_server_options {
      * into the server at startup, so a later hot switch can reopen the image
      * pipeline from the same directory. */
     const char *image_dir;
+    /* Optional DFlash2 speculative drafter checkpoint (--drafter /
+     * CWICK_DRAFTER). Copied into the server so a model switch keeps it. */
+    const char *drafter_dir;
     /* Directory holding the video checkpoint (--videos / CWICK_VIDEO_MODEL).
      * The video pipeline is a 134 GiB Ref2VA download: the transformer
      * (62 GiB) and the text encoder (62 GiB) cannot be resident together, so

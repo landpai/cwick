@@ -41,7 +41,8 @@
  * rows but only the first idx_npools[s] rows of slot s are meaningful. */
 typedef struct cwick_prefix_state {
     /* Which backend captured this. 0 = the mHC/KDA/DSA checkpoint described
-     * below; 1 = DeepSeek-V4.1, 2 = MiniMax-M3.1, 3 = Qwen3.5, whose
+     * below; 1 = DeepSeek-V4.1, 2 = MiniMax-M3.1, 3 = Qwen3.5, 4 = Qwen4 and
+ * 5 = Muse-Glimmer, whose
      * cross-token state is a different set of buffers and travels as an opaque
      * `blob` (built by ds_state_pack / mm_state_pack / q35_prefix_pack). The
      * file format carries the same flag, so one cache directory can hold all

@@ -8,16 +8,16 @@
 
 ## 1. 项目是什么
 
-CWICK 在 Apple Silicon Mac 上实现了 **十三个 checkpoint**：八个文本/多模态模型
+CWICK 在 Apple Silicon Mac 上实现了 **十四个 checkpoint**：九个文本/多模态模型
 （GLM-5.3-flash、DeepSeek-V4.1-Flash-1017、MiniMax-M3.1-Flash、Qwen3.5-9B、
-Qwen4-35B-A3B-FP8、Inkling-2-Mini、WeMM-Video-35BA3B、NemoChonk-Nano-95B-A7B-Uncensored）
+Qwen4-35B-A3B-FP8、Inkling-2-Mini、WeMM-Video-35BA3B、NemoChonk-Nano-95B-A7B-Uncensored、Muse-Glimmer-1.5-30B-Uncensored）
 和五条生成/语音管线（MiniMax-H3-Image、
 MiniMax-H3、MiniMax-Music3、YuE2-3B、Sophon-Realtime-32B-Tag）。一个 C 二进制按发布原样读
 checkpoint，不在运行时转换、不剪枝，内置 OpenAI 兼容服务端、单页控制台、模型库和五个
 H5 应用。
 大型文本模型的权重留在 SSD 上流式读，稠密及较小的多模态模型整份常驻。
 
-**十三个 checkpoint 同一时刻只常驻一个模型。** 文本/多模态 checkpoint 整份运行：
+**十四个 checkpoint 同一时刻只常驻一个模型。** 文本/多模态 checkpoint 整份运行：
 不剪枝、不降 top-k、不降精度。常驻模型可通过 OpenAI 兼容 API 使用；启用 `--jev` 后还可
 调用 `POST /v1/systemone`，从一次 prefill 的分布里读出类型化决策，不做 decode。图像、
 视频、音乐和语音管线共用同一常驻槽位，加载前先释放前一个模型。
@@ -25,7 +25,9 @@ H5 应用。
 GLM / DeepSeek / MiniMax 的本机实测 decode 为 3.63 / 2.78 / 1.48 tok/s
 （`--backend metal`，走完整 API 请求）。Qwen4 的 GPU 单步路径实测 800 token 上
 34.34–34.97 tok/s、8000 token 上 33.93 tok/s，838 token 的应用侧 prefill 为
-105.4 tok/s。WeMM 等当前实测数据见 `docs/PERF.md`，WeMM 数据汇总在第 3 节。
+105.4 tok/s。Muse-Glimmer 以 30B 稠密 BF16 常驻，实测文本 prefill ≈65–84 tok/s、
+稳态 decode ≈6.8 tok/s（约 400 GB/s 总线的 90%）。WeMM 等当前实测数据见
+`docs/PERF.md`，WeMM 数据汇总在第 3 节。
 NemoChonk-Nano 流式读它的 MXFP4 专家：`--backend metal` 实测 decode ≈10–12 tok/s、
 prefill ≈34–45 tok/s（490 token 的 prompt ≈13.6 s），瓶颈是 CPU 上的 MXFP4 专家 decode
 （`docs/NEMOCHONK*.md`）。
@@ -41,7 +43,7 @@ prefill ≈34–45 tok/s（490 token 的 prompt ≈13.6 s），瓶颈是 CPU 上
   （`Makefile:15-19`）。不引入第三方库、不用 Python、没有运行时权重转换步骤；
   Music3 使用预处理后的 checkpoint 布局。一次性验证工具也写纯 C（`tools/*.c`），
   shell 只负责驱动编译与运行。
-- **十三条 checkpoint 路径**：八个文本/多模态后端和五条生成/语音管线共享进程、采样器和
+- **十四条 checkpoint 路径**：九个文本/多模态后端和五条生成/语音管线共享进程、采样器和
   服务器。同一时刻只常驻一个 checkpoint 或管线；切换时先释放旧模型再加载新模型。
   各自持有加载器、前向路径及 prompt 或请求契约。加一个是「再加一条」，不是重写已有路径。
   - GLM-5.3-flash：`spine.c`（常驻权重/内存计划）、`engine.c`（请求→prefill/decode）、
@@ -100,6 +102,13 @@ prefill ≈34–45 tok/s（490 token 的 prompt ≈13.6 s），瓶颈是 CPU 上
     decode 装进一个 Metal command buffer、串行 encoder、激活零拷贝；
     `CWICK_Q4_GPU_STEP=0` 回落 CPU 池，`CWICK_Q4_GPU_CHECK=1` 对比两条路径，
     `CWICK_Q4_GPU_TIME=1` 打印每步 GPU 时间（§194/§196）。
+  - Muse-Glimmer-1.5-30B-Uncensored：`mg_model.c` / `mg_vision.c` / `mg_prompt.c` /
+    `mg_engine.c`（+ `mg.h`）。稠密 BF16（52 层、6656 宽、32 Q / 2 KV head，三层滑窗
+    后接一层全注意力 NoPE），中心化解码器 norm、逐 head Q/K RMSNorm（Q 再乘 3.87）、
+    sigmoid 输出门控、logit tanh softcap。50 层 ViT-G/14（1536 宽、14px patch、时间维
+    成对 2 帧、2×2 pixel shuffle）把图像与视频帧变成 6656 宽的行，放进 `to=ROLE`
+    记录模板的 `<|patch|>` / `<|video|>` 占位符。文本/图像/视频走 Chat Completions、
+    Responses、Anthropic Messages 与 System One；KV 快照是 kind 5（`docs/MUSE*.md`）。
   - Inkling-2-Mini：`ik.c` / `ik_engine.c` / `ik_prompt.c` / `ik_vision.c`（+ `ik.h`）。
     完整的 24 层、三轮循环模型和视觉塔常驻并 wired；NVFP4/MXFP8 打包专家保持
     常驻，图像 prefill 把激活专家即时反量化到临时 BF16 缓冲，decode 使用打包
@@ -118,6 +127,10 @@ prefill ≈34–45 tok/s（490 token 的 prompt ≈13.6 s），瓶颈是 CPU 上
     （`CWICK_NC_GPU_ENGINE`）**是 opt-in，生产必须关**：它自持的递推状态不会被分块
     prefill 播种，开启后图像描述退化、长「思考」跑成编号标题加外语乱码。`start.sh nc`
     绝不能设它。
+    DFlash2 草稿器（`--drafter` / `CWICK_DRAFTER`，`src/nc_drafter.c`）与 `CWICK_NC_SPEC`
+    投机解码已实现但**opt-in、默认关**（单独 `CWICK_NC_SPEC` 会被忽略，需同时
+    `CWICK_NC_SPEC_EXPERIMENTAL=1`）：verify 走分块 prefill 算术，与逐 token decode 非逐位
+    一致，所以非无损，且本机实测约 6.4× 更慢（`docs/NEMOCHONK*.md` §9）。生产不要开。
   - 生成/语音：MiniMax-H3-Image（`h3*.c/.m`，`/v1/images/generations` 与
     `/v1/images/edits`）、MiniMax-H3（`h3v*.c/.m`，`/v1/videos`）、MiniMax-Music3
     （`music.c`，`/v1/generate`）、YuE2-3B（`yue2*.c/.m`，`/v1/generate`）、
@@ -136,9 +149,10 @@ prefill ≈34–45 tok/s（490 token 的 prompt ≈13.6 s），瓶颈是 CPU 上
 
 ### ✅ 已落地
 
-- 十三个 checkpoint 已端到端接通：八个文本/多模态后端（GLM、DeepSeek、MiniMax-M3.1、
+- 十四个 checkpoint 已端到端接通：九个文本/多模态后端（GLM、DeepSeek、MiniMax-M3.1、
   Qwen3.5-9B、Qwen4-35B-A3B-FP8、Inkling-2-Mini、WeMM-Video-35BA3B、
-  NemoChonk-Nano-95B-A7B-Uncensored）加 MiniMax-H3-Image、MiniMax-H3、
+  NemoChonk-Nano-95B-A7B-Uncensored、Muse-Glimmer-1.5-30B-Uncensored）加
+  MiniMax-H3-Image、MiniMax-H3、
   MiniMax-Music3、YuE2-3B、Sophon-Realtime-32B-Tag。都走 `/v1/models` 和同一套校验后切换路径，
   同一时刻只常驻一个。DeepSeek 在已验证链路中逐位一致；GLM 走 `doctor` 结构校验
   （见 `docs/PRECISION*.md`）。
@@ -161,6 +175,16 @@ prefill ≈34–45 tok/s（490 token 的 prompt ≈13.6 s），瓶颈是 CPU 上
   （490 token 约 13.6 s）、decode ≈10–12 tok/s（每 token 读 ~9.3 GB，对 ~110 GB/s 上限）。
   device GPU 引擎与 GPU prefill GEMM 均为 opt-in、默认关——它们会破坏 logits（图像噪声、
   思考退化）；正确路径是 CPU。数据、内核 A/B 与 Qwen4 对比见 `docs/NEMOCHONK*.md`。
+- Muse-Glimmer-1.5-30B-Uncensored 以 BF16 ≈55.46 GiB 常驻并 wired（`mg_*.c`）：
+  稠密 52 层解码器（6656 宽、32 Q / 2 KV head、三层滑窗后接一层全注意力 NoPE）
+  加 50 层 ViT-G/14 视觉塔，文本+图像+视频走 Chat Completions、Responses、
+  Anthropic Messages 与 System One，KV 快照 kind 5。`--backend metal` 实测文本
+  prefill ≈65–84 tok/s（692 token 上 146 tok/s）、稳态 decode ≈6.8 tok/s
+  （`CWICK_MG_GDEC=0` 走 CPU 路径），整步 Metal decode 达到内存总线的约 90%。
+  它的 prompt/答案框架是 checkpoint 自带的 `to=ROLE` 记录语法，所以服务端保留
+  Muse 切分器（`muse_stream_segment`）；流式 delta 要扣留不完整 UTF-8 尾巴并跳过
+  前导闭合记录，否则汉字会变成 `◆`、关闭思考的答案会整体迟到一帧（数字与回归
+  测试见 `docs/MUSE*.md`）。
 - Qwen4-35B-A3B-FP8 整份运行（原生 FP8 专家 + BF16 稠密，不剪枝、不重量化），
   走完四条文本接口加 System One。GPU 单步 decode——一个 command buffer、串行
   encoder、激活零拷贝——实测 800 token 上 34.34–34.97 tok/s、8000 token 上
@@ -338,7 +362,7 @@ src/
   moe.c            路由 + 专家 GEMV/GEMM
   sample.c         采样（t<=0 argmax；top_k → top_p → 抽样，HF 顺序）
   pfx.c            前缀缓存快照（磁盘 KV checkpoint）
-  models.c         十三个 checkpoint 的模型发现 + 对外别名
+  models.c         十四个 checkpoint 的模型发现 + 对外别名
   tokenizer.c      BPE；log.c 日志；logcap.c 环形缓冲（/v1/logs）
   mem.c / pool.c   内存与 NEON 线程池；prof.c 分相计时（CWICK_PROFILE=1）
   metal*.c/.m      Metal 内核与零拷贝 arena
@@ -350,6 +374,10 @@ src/
   wemm_*.c/.h/.m   WeMM Qwen3.5-MoE、prompt/media、ViT、Whisper/Q-Former、原生解码
   nc_*.c/.h        NemoChonk-Nano-95B-A7B MoE：MXFP4 专家（NEON）、分块 prefill、
                    视觉塔、prompt 与 Tekken tokenizer；device GPU 引擎 opt-in
+  nc_drafter.c/.h  DFlash2 投机草稿器 loader + CPU block-diffusion 前向
+                   （--drafter、CWICK_NC_SPEC；opt-in、默认关、实测更慢）
+  mg_*.c/.h        Muse-Glimmer-1.5-30B 稠密 BF16 解码器 + ViT-G/14 视觉塔、
+                   to=ROLE 记录 prompt、整步 Metal decode（kernel 在 q35_shader.c）
   h3*.c/.m         MiniMax-H3-Image 管线
   h3v*.c/.m        MiniMax-H3 视频管线与 MP4 封装
   music.c/.h       MiniMax-Music3 global/depth LM、flow DiT 与 Flow-VAE
@@ -364,7 +392,7 @@ web/              控制台源码：index.html / app.js / app.css / login.html
 apps/             五个 H5 应用（tictactoe、kart、imagegen、teachme、music）+ manifest.json
 models/           在线下载的权重（gitignore，启动时扫描）
 docs/             架构、存储、性能、决策、服务端、精度、DeepSeek 移植、图像、实时语音、
-                  NemoChonk（中英各一份）
+                  NemoChonk、Muse-Glimmer（中英各一份）
 tests/test_cwick.c 完整回归套件
 tools/            独立 C 探针：内核基准、分层测试、模型运行器；
                  musicprobe（Music3）、wemmprobe 与 wemmmediaprobe（WeMM）
@@ -472,3 +500,16 @@ GEMM，近似并列的 argmax 会翻转（`short` -> `shorter`）。默认关闭
 - Qwen4 首个 decode 分叉是**每层 norm 小 buffer 在命令缓冲之间变旧**、读回成 0。
   把 40 层 norm 全放进一个常驻 MTLBuffer（`G.buf_normall`，§194）；
   不要一次绑一个 buffer 反复重绑。
+- Muse 的输出是 **`to=ROLE` 记录流，不是 `<think>` 标记**：`to=self` 是推理，
+  `to=user`/`to=commentary` 是正文，其他接收者是工具调用，`<|eom|>`/`<|eot|>`/
+  `<|start|>` 是框架。只有 `server.c` 里的 `muse_stream_segment` 知道这件事；
+  `muse_split_answer` 对缓冲回答跑同一个状态机，两条路径不会漂移。
+- 该切分器必须跨 delta 扣留**不完整的 UTF-8 尾巴**：byte-level BPE 会把一个汉字拆进
+  两个 token，JSON 写出器把半个字符换成 U+FFFD，控制台就显示成 `◆`
+  （`标准的◆◆圆曲线`）。它还必须跳过**前导 `<|eom|>`**——关闭思考会先注入
+  `<|eom|><|start|>assistant to=user<|message|>`，若把它当成不完整 header，整段
+  答案会被扣到 final（只有一个迟到 delta，TTFT = 整段生成时间）。
+  `test_muse_stream_split` 同时钉住两者；数字见 `docs/MUSE*.md`。
+- Muse 的 tokenizer 是 **Llama-3 byte-level BPE + `ignore_merges`**：解码是追加原始
+  字节，不要假设一个 token 就是一个字符。它的 `to=ROLE` 模板是 checkpoint 自带的，
+  由 `mg_prompt.c` 渲染，不能与其他后端的模板互换。KV 前缀快照是 kind 5。

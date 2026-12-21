@@ -203,10 +203,8 @@ uint16_t cwick_f32_to_bf16(float f) {
     uint32_t u;
     memcpy(&u, &f, 4);
     /* round-to-nearest-even on the retained 16 bits */
-    uint32_t lsb = (u >> 16) & 1u;
-    uint32_t round = ((u >> 15) & 1u) + lsb;
-    uint32_t r = u + round;
-    return (uint16_t)(r >> 16);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
 }
 
 bool cwick_lan_ipv4(char *out, size_t cap) {

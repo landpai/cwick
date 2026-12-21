@@ -209,6 +209,40 @@ static bool pattern_is_cjk(const char *re) {
                   strstr(re, "\xe4\xb8\x80"));
 }
 
+/* Muse-Glimmer ships the Llama-3 pre-tokenizer: its word rule is case-aware
+ * and carries contraction suffixes, which the GLM rule never produces. */
+static bool pattern_is_llama3(const char *re) {
+    return re && strstr(re, "\\p{Lu}") && strstr(re, "(?i:'s");
+}
+
+static bool pretok_is_muse(json_value *root) {
+    json_value *pt = cwick_json_get(root, "pre_tokenizer");
+    if (!pt) return false;
+    if (pt->kind == JSON_OBJECT) {
+        json_value *ty = cwick_json_get(pt, "type");
+        if (ty && ty->kind == JSON_STRING && strcmp(ty->string, "Split") == 0) {
+            json_value *pat = cwick_json_get(pt, "pattern");
+            json_value *re = pat ? cwick_json_get(pat, "Regex") : NULL;
+            return pattern_is_llama3(re ? re->string : NULL);
+        }
+        json_value *seq = cwick_json_get(pt, "pretokenizers");
+        if (seq && seq->kind == JSON_ARRAY) {
+            for (size_t i = 0; i < cwick_json_array_len(seq); i++) {
+                json_value *sub = cwick_json_array_at(seq, i);
+                if (!sub || sub->kind != JSON_OBJECT) continue;
+                json_value *ty = cwick_json_get(sub, "type");
+                if (!ty || ty->kind != JSON_STRING ||
+                    strcmp(ty->string, "Split") != 0)
+                    continue;
+                json_value *pat = cwick_json_get(sub, "pattern");
+                json_value *re = pat ? cwick_json_get(pat, "Regex") : NULL;
+                if (pattern_is_llama3(re ? re->string : NULL)) return true;
+            }
+        }
+    }
+    return false;
+}
+
 static bool pretok_is_deepseek(json_value *root) {
     json_value *pt = cwick_json_get(root, "pre_tokenizer");
     if (!pt) return false;
@@ -470,6 +504,7 @@ static cwick_status tokenizer_load_impl(const char *dir,
                 tok->special_first[(unsigned char)tok->special[i].key[0]] = true;
         }
         tok->pretok_ds = pretok_is_deepseek(root);
+        tok->pretok_muse = pretok_is_muse(root);
         cwick_json_free(root);
         vocab_index_build(tok);
         id_index_build(tok);
@@ -746,6 +781,100 @@ static size_t next_chunk(const char *s, size_t n, size_t i) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Muse-Glimmer / Llama-3 pre-tokenizer                                 */
+/*                                                                     */
+/*   [^\r\n\p{L}\p{N}]?[Lu Lt Lm Lo M]*[Ll Lm Lo M]+(contraction)? |       */
+/*   [^\r\n\p{L}\p{N}]?[Lu Lt Lm Lo M]+[Ll Lm Lo M]*(contraction)? |       */
+/*   \p{N}{1,3} | ?[^\s\p{L}\p{N}]+[\r\n/]* | \s*[\r\n]+ |           */
+/*   \s+(?!\S) | \s+                                                     */
+/*                                                                     */
+/* The difference from the GLM rule is the case-aware word run and the    */
+/* contraction suffix: "It's" is ONE chunk here and "It" + "'s" there,    */
+/* and a merge cannot cross a chunk boundary. Unicode categories are      */
+/* approximated (non-ASCII letters count as lowercase), which is exact    */
+/* for the prose these prompts carry.                                    */
+/* ------------------------------------------------------------------ */
+typedef enum { MC_SPACE, MC_UPPER, MC_LOWER, MC_DIGIT, MC_OTHER } mc_t;
+
+static mc_t mc_at(const char *s, size_t i) {
+    unsigned char c = (unsigned char)s[i];
+    if (c < 0x80) {
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f')
+            return MC_SPACE;
+        if (c >= '0' && c <= '9') return MC_DIGIT;
+        if (c >= 'a' && c <= 'z') return MC_LOWER;
+        if (c >= 'A' && c <= 'Z') return MC_UPPER;
+        return MC_OTHER;
+    }
+    return MC_LOWER;
+}
+
+static size_t mc_run(const char *s, size_t n, size_t i, mc_t want) {
+    size_t j = i;
+    while (j < n && mc_at(s, j) == want) j += cp_len_at(s, n, j);
+    return j;
+}
+
+static size_t mc_contraction(const char *s, size_t n, size_t i) {
+    static const char *const suf[] = {"'s", "'t", "'re", "'ve", "'m", "'ll", "'d"};
+    if (i >= n || s[i] != '\'') return i;
+    for (size_t k = 0; k < sizeof(suf) / sizeof(suf[0]); k++) {
+        size_t len = strlen(suf[k]);
+        if (i + len <= n && strncasecmp(s + i, suf[k], len) == 0) return i + len;
+    }
+    return i;
+}
+
+static size_t next_chunk_muse(const char *s, size_t n, size_t i) {
+    mc_t cls = mc_at(s, i);
+    if (cls == MC_DIGIT) return mc_run(s, n, i, MC_DIGIT);
+    if (cls == MC_OTHER) {
+        /* optional one leading symbol (not CR/LF) travels with the word */
+        size_t ln = cp_len_at(s, n, i);
+        if (i + ln < n) {
+            mc_t nx = mc_at(s, i + ln);
+            if (nx == MC_LOWER || nx == MC_UPPER) {
+                size_t p = mc_run(s, n, i + ln, MC_UPPER);
+                size_t q = mc_run(s, n, p, MC_LOWER);
+                if (q > p) return mc_contraction(s, n, q);
+                if (p > i + ln) return mc_contraction(s, n, p);
+            }
+        }
+    } else if (cls == MC_UPPER || cls == MC_LOWER) {
+        size_t p = mc_run(s, n, i, MC_UPPER);
+        size_t q = mc_run(s, n, p, MC_LOWER);
+        if (q > p) return mc_contraction(s, n, q);   /* alt 1 */
+        if (p > i) return mc_contraction(s, n, p);   /* alt 2 (all caps) */
+    }
+    if (cls == MC_SPACE) {
+        size_t k = i;
+        bool nl = false;
+        while (k < n && mc_at(s, k) == MC_SPACE) {
+            if (s[k] == '\n' || s[k] == '\r') nl = true;
+            k++;
+        }
+        if (nl || k >= n) return k;
+        /* only the last space joins what follows */
+        if (k - 1 > i) return k - 1;
+        mc_t nx = mc_at(s, k);
+        if (nx == MC_LOWER || nx == MC_UPPER) {
+            size_t p = mc_run(s, n, k, MC_UPPER);
+            size_t q = mc_run(s, n, p, MC_LOWER);
+            if (q > p) return mc_contraction(s, n, q);
+            if (p > k) return mc_contraction(s, n, p);
+        }
+        if (nx == MC_DIGIT) return mc_run(s, n, k, MC_DIGIT);
+        size_t j = mc_run(s, n, k, MC_OTHER);
+        while (j < n && (s[j] == '\n' || s[j] == '\r')) j++;
+        return j > k ? j : k;
+    }
+    /* punctuation/symbol run, with the trailing \r\n/ kept with it */
+    size_t j = mc_run(s, n, i, MC_OTHER);
+    while (j < n && (s[j] == '\n' || s[j] == '\r')) j++;
+    return j > i ? j : i + 1;
+}
+
+/* ------------------------------------------------------------------ */
 /* DeepSeek-V4.1 pre-tokenizer                                          */
 /*                                                                     */
 /*   Split(/\p{N}{1,3}/)                                                */
@@ -989,7 +1118,8 @@ cwick_status cwick_tokenizer_encode(const cwick_tokenizer *tok, const char *text
             continue;
         }
         size_t j = tok->pretok_ds ? next_chunk_ds(text, len, i)
-                                  : next_chunk(text, len, i);
+                  : tok->pretok_muse ? next_chunk_muse(text, len, i)
+                                     : next_chunk(text, len, i);
         if (j <= i) j = i + cp_len_at(text, len, i);
         size_t sp = next_special_at(tok, text, len, i + 1, j);
         if (sp != SIZE_MAX) j = sp;

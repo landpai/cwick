@@ -51,6 +51,9 @@
 #include <pthread.h>
 #include <sys/mman.h>
 #include <mach/mach_time.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 
 #include "cwick.h"
 #include "log.h"
@@ -130,11 +133,16 @@ static id<MTLComputePipelineState>  g_pso_f32_gemm; // plain f32, speech stages
 /* BF16 weight GEMM over m activation rows: the GPU twin of cwick_gemm_bf16,
  * which is the prefill walk's compute ceiling on the CPU. */
 static id<MTLComputePipelineState>  g_pso_bf16_mma;
+static id<MTLComputePipelineState>  g_pso_bf16_mma_h64;
+static id<MTLComputePipelineState>  g_pso_bf16_mma_h128;
+static id<MTLComputePipelineState>  g_pso_mg_bfround;
+static id<MTLComputePipelineState>  g_pso_mg_silumul;
 /* Block-scaled FP8 GEMM on the matrix units: the grouped routed-expert leaf. */
 static id<MTLComputePipelineState>  g_pso_fp8blk_gemm;
 static id<MTLComputePipelineState>  g_pso_fp8z_gemm;
 static id<MTLComputePipelineState>  g_pso_q4attn;
 static id<MTLComputePipelineState>  g_pso_q4attn_tc;
+static id<MTLComputePipelineState>  g_pso_mg_attn;
 /* How much of the 256-dim head one attention threadgroup owns, in 8-dim
  * blocks, and how many threadgroups that takes. Thirty-two keeps the whole
  * head in one threadgroup and drops the 1.5x score recomputation a 16-wide
@@ -165,6 +173,26 @@ static id<MTLComputeCommandEncoder> cwick_concurrent_encoder(id<MTLCommandBuffer
         if (e) return e;
     }
     return [cb computeCommandEncoder];
+}
+
+/* GPU busy time accounting (MTLCommandBuffer GPUStartTime..GPUEndTime) so the
+ * NemoChonk prefill stats can separate kernel execution from commit/wait and
+ * host-side overhead. Reset per prefill, summed over the GEMM paths. */
+static double g_gpu_busy_s[3] = {0, 0, 0};  /* 0 total, 1 single, 2 batch */
+/* host-side GEMM bookkeeping: 0 f32->f16 staging, 1 encode, 2 commit+wait,
+ * 3 output copy-out. */
+static double g_gemm_host_s[4] = {0, 0, 0, 0};
+static double g_now_s(void) { return (double)cwick_prof_ns() / 1e9; }
+void cwick_metal_gpu_busy_reset_bridge(void) {
+    g_gpu_busy_s[0] = g_gpu_busy_s[1] = g_gpu_busy_s[2] = 0.0;
+    for (int i = 0; i < 4; i++) g_gemm_host_s[i] = 0.0;
+}
+double cwick_metal_gpu_busy_ms_bridge(int which) { return g_gpu_busy_s[which] * 1000.0; }
+double cwick_metal_gemm_host_ms_bridge(int which) { return g_gemm_host_s[which] * 1000.0; }
+static inline void gpu_busy_add(id<MTLCommandBuffer> cb, int kind) {
+    if (!cb) return;
+    double a = cb.GPUStartTime, b = cb.GPUEndTime;
+    if (b > a && a > 0.0) { g_gpu_busy_s[0] += (b - a); g_gpu_busy_s[kind] += (b - a); }
 }
 
 /* ------------------------------------------------------------------ */
@@ -514,6 +542,26 @@ static int cwick_metal_compile(void) {
         if (bf16mm_fn)
             g_pso_bf16_mma = [g_dev newComputePipelineStateWithFunction:bf16mm_fn
                                                                   error:&err];
+        id<MTLFunction> bf16h64_fn =
+            [lib newFunctionWithName:@"kernel_cwick_bf16_gemm_mma_h64"];
+        if (bf16h64_fn)
+            g_pso_bf16_mma_h64 = [g_dev
+                newComputePipelineStateWithFunction:bf16h64_fn error:&err];
+        id<MTLFunction> bf16h128_fn =
+            [lib newFunctionWithName:@"kernel_cwick_bf16_gemm_mma_h128"];
+        if (bf16h128_fn)
+            g_pso_bf16_mma_h128 = [g_dev
+                newComputePipelineStateWithFunction:bf16h128_fn error:&err];
+        id<MTLFunction> bfr_fn =
+            [lib newFunctionWithName:@"kernel_cwick_mg_bfround"];
+        if (bfr_fn)
+            g_pso_mg_bfround = [g_dev
+                newComputePipelineStateWithFunction:bfr_fn error:&err];
+        id<MTLFunction> mgs_fn =
+            [lib newFunctionWithName:@"kernel_cwick_mg_silumul"];
+        if (mgs_fn)
+            g_pso_mg_silumul = [g_dev
+                newComputePipelineStateWithFunction:mgs_fn error:&err];
         id<MTLFunction> fp8blk_fn = [lib newFunctionWithName:@"kernel_cwick_fp8blk_gemm"];
         if (fp8blk_fn)
             g_pso_fp8blk_gemm = [g_dev newComputePipelineStateWithFunction:fp8blk_fn
@@ -530,6 +578,10 @@ static int cwick_metal_compile(void) {
         if (q4t_fn)
             g_pso_q4attn_tc = [g_dev newComputePipelineStateWithFunction:q4t_fn
                                                                    error:&err];
+        id<MTLFunction> mga_fn = [lib newFunctionWithName:@"kernel_cwick_mg_attn"];
+        if (mga_fn)
+            g_pso_mg_attn = [g_dev newComputePipelineStateWithFunction:mga_fn
+                                                                  error:&err];
         id<MTLFunction> ka_fn = [lib newFunctionWithName:@"kernel_cwick_keepalive"];
         if (ka_fn) {
             g_pso_ka = [g_dev newComputePipelineStateWithFunction:ka_fn error:&err];
@@ -971,7 +1023,7 @@ static int arena_view(const void *p, size_t len, id<MTLBuffer> __strong *buf, si
  * The cache is keyed by address, so each layer keeps its own window; the
  * smallest window that covers the request is used, which is what makes the
  * per-dispatch cost follow the live context rather than the capacity. */
-#define KAP_SLOTS 24
+#define KAP_SLOTS 256
 typedef struct {
     const void *addr;
     size_t len;
@@ -1016,16 +1068,22 @@ static id<MTLBuffer> kap_view_of(const void *p, size_t need, size_t cap_bytes,
                                              options:MTLResourceStorageModeShared
                                          deallocator:nil];
     if (!b) return nil;
-    int slot;
-    if (g_kap_n < KAP_SLOTS) slot = g_kap_n++;
-    else {
-        /* Replace the smallest window for this address so a long session does
-         * not keep nine buffers per layer alive. */
-        slot = 0;
-        for (int i = 1; i < g_kap_n; i++)
-            if (g_kap[i].addr == (const void *)base &&
-                g_kap[i].len < g_kap[slot].len) slot = i;
+    int slot = -1;
+    for (int i = 0; i < g_kap_n; i++)
+        if (g_kap[i].addr == (const void *)base &&
+            (slot < 0 || g_kap[i].len > g_kap[slot].len))
+            slot = i;
+    if (slot < 0) {
+        if (g_kap_n < KAP_SLOTS) slot = g_kap_n++;
+        else {
+            /* Replace the smallest window overall so a long session does not
+             * keep stale views alive for every layer it has touched. */
+            slot = 0;
+            for (int i = 1; i < g_kap_n; i++)
+                if (g_kap[i].len < g_kap[slot].len) slot = i;
+        }
     }
+    g_kap[slot].buf = nil;
     memset((void *)&g_kap[slot], 0, sizeof(g_kap[slot]));  /* ARC field */
     g_kap[slot].addr = (const void *)base;
     g_kap[slot].len = grow;
@@ -1852,6 +1910,7 @@ static int bf16_gemm_mma_run(const void *w_bf16, const float *x, float *out,
         id<MTLCommandBuffer> cb = [g_queue commandBuffer];
         if (!cb) return 0;
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        double _e0 = g_now_s();
         [enc setComputePipelineState:g_pso_bf16_mma];
         [enc setBytes:&args length:sizeof(args) atIndex:0];
         [enc setBuffer:bw offset:woff atIndex:1];
@@ -1860,35 +1919,107 @@ static int bf16_gemm_mma_run(const void *w_bf16, const float *x, float *out,
         [enc dispatchThreadgroups:MTLSizeMake(ntg, mtg, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         [enc endEncoding];
+        g_gemm_host_s[1] += g_now_s() - _e0;
+        double _c0 = g_now_s();
         [cb commit];
         [cb waitUntilCompleted];
+        g_gemm_host_s[2] += g_now_s() - _c0;
+        gpu_busy_add(cb, 1);
         if (cb.status != MTLCommandBufferStatusCompleted || cb.error) return 0;
         memcpy(out, bo.contents, obytes);
     }
     return 1;
 }
 
+/* ---- registered host output buffers ----------------------------------
+ * A page-aligned host scratch array (MG_CHUNK rows, rounded up to 64) can be
+ * adopted once as a no-copy Metal buffer, so a prefill GEMM stores straight
+ * into it and the host skips copying the projection out of the staging
+ * buffer. Only explicitly registered pointers take this path. */
+#define MGO_SLOTS 16
+typedef struct {
+    const void *addr;
+    size_t len;
+    id<MTLBuffer> __strong buf;
+} mgo_slot;
+static mgo_slot g_mgo[MGO_SLOTS];
+static int g_mgo_n;
+
+int cwick_metal_mg_out_register(void *p, size_t bytes) {
+    if (!g_dev || !g_pso_bf16_mma || !p || !bytes) return 0;
+    const uintptr_t page = 4096u;
+    if (((uintptr_t)p & (page - 1u))) return 0;
+    const size_t len = ((bytes + page - 1u) / page) * page;
+    for (int i = 0; i < g_mgo_n; i++)
+        if (g_mgo[i].addr == p && g_mgo[i].buf && g_mgo[i].len >= len)
+            return 1;
+    volatile const unsigned char *vp = (volatile const unsigned char *)p;
+    unsigned char sink = 0;
+    for (size_t o = 0; o < len; o += page) sink |= vp[o];
+    sink |= vp[len - 1];
+    (void)sink;
+    @autoreleasepool {
+        id<MTLBuffer> b = [g_dev newBufferWithBytesNoCopy:p
+                                                   length:len
+                                                  options:MTLResourceStorageModeShared
+                                              deallocator:nil];
+        if (!b) return 0;
+        int slot = -1;
+        for (int i = 0; i < g_mgo_n; i++)
+            if (g_mgo[i].addr == p) { slot = i; break; }
+        if (slot < 0) {
+            if (g_mgo_n >= MGO_SLOTS) return 0;
+            slot = g_mgo_n++;
+        }
+        g_mgo[slot].buf = nil;
+        memset((void *)&g_mgo[slot], 0, sizeof(g_mgo[slot]));
+        g_mgo[slot].addr = p;
+        g_mgo[slot].len = len;
+        g_mgo[slot].buf = b;
+    }
+    return 1;
+}
+
+void cwick_metal_mg_out_unregister(void *p) {
+    for (int i = 0; i < g_mgo_n; i++)
+        if (g_mgo[i].addr == p) {
+            g_mgo[i].buf = nil;
+            memset((void *)&g_mgo[i], 0, sizeof(g_mgo[i]));
+        }
+}
+
 /* ---- batched BF16 MMA ------------------------------------------------
  * Land a sublayer's independent GEMMs in ONE command buffer: one commit+wait
- * for the group instead of one per projection. Same MMA kernel and eligibility
- * as cwick_metal_gemm_bf16; any item that cannot be served marks the batch bad
- * and the caller redoes the group on the CPU. */
+ * for the group instead of one per projection. Any item that cannot be
+ * served marks the batch bad and the caller redoes the group on the CPU.
+ *
+ * Items use the half-activation direct-store kernels when available: the
+ * host converts the activation to half (lossless for bf16-rounded rows) and
+ * the kernel stores straight into a padded output region, which measured
+ * 8-25% faster than the staged variant across the Muse projection shapes.
+ * mode 0 keeps the staged kernel for shapes the fast ones cannot serve.
+ * When the caller asked for rounded outputs the same command buffer runs an
+ * in-place BF16 round dispatch right after each GEMM (before the copy for
+ * staged outputs, or in place on a registered host buffer). */
 typedef struct {
     __unsafe_unretained id<MTLBuffer> wb;
+    __unsafe_unretained id<MTLBuffer> obuf;
     size_t woff, xoff, ooff;
     float *out;
     size_t obytes;
-    uint32_t k, n, m;
+    uint32_t k, n, m, mode;
+    const float *xsrc;
+    uint32_t xk, xm;
 } gb_item;
 typedef struct {
-    size_t bx_cap, bo_cap, bx_used, bo_used;
-    int n, bad;
+    size_t bx_cap, bxh_cap, bo_cap, bx_used, bxh_used, bo_used;
+    int n, bad, round;
     gb_item it[64];
 } gb_batch;
 static gb_batch g_gb;
 /* Strong globals: a buffer stored in a C struct field would be released when the
  * local that created it goes out of scope (ARC does not retain id fields). */
-static id<MTLBuffer> g_gb_bx = nil, g_gb_bo = nil;
+static id<MTLBuffer> g_gb_bx = nil, g_gb_bxh = nil, g_gb_bo = nil;
 
 static int gb_grow(id<MTLBuffer> __strong *buf, size_t *cap, size_t need,
                    size_t keep) {
@@ -1903,11 +2034,36 @@ static int gb_grow(id<MTLBuffer> __strong *buf, size_t *cap, size_t need,
     return 1;
 }
 
+static void gb_f32_to_f16(const float *src, void *dstv, size_t n) {
+    uint16_t *dst = (uint16_t *)dstv;
+#ifdef __ARM_NEON
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        float16x8_t h = vcombine_f16(vcvt_f16_f32(vld1q_f32(src + i)),
+                                      vcvt_f16_f32(vld1q_f32(src + i + 4)));
+        vst1q_u16(dst + i, vreinterpretq_u16_f16(h));
+    }
+    for (; i < n; i++) {
+        _Float16 h = (_Float16)src[i];
+        memcpy(&dst[i], &h, 2);
+    }
+#else
+    for (size_t i = 0; i < n; i++) {
+        _Float16 h = (_Float16)src[i];
+        memcpy(&dst[i], &h, 2);
+    }
+#endif
+}
+
 void *cwick_metal_gemm_bf16_batch_begin_bridge(void) {
     if (!g_pso_bf16_mma) return NULL;
-    g_gb.bx_used = g_gb.bo_used = 0;
-    g_gb.n = 0; g_gb.bad = 0;
+    g_gb.bx_used = g_gb.bxh_used = g_gb.bo_used = 0;
+    g_gb.n = 0; g_gb.bad = 0; g_gb.round = 0;
     return &g_gb;
+}
+
+void cwick_metal_gemm_bf16_batch_set_round(void *vb, int on) {
+    if (vb) ((gb_batch *)vb)->round = on ? 1 : 0;
 }
 
 int cwick_metal_gemm_bf16_batch_add_bridge(void *vb, const void *w,
@@ -1915,26 +2071,73 @@ int cwick_metal_gemm_bf16_batch_add_bridge(void *vb, const void *w,
                                            uint32_t k, uint32_t n, uint32_t m) {
     gb_batch *b = (gb_batch *)vb;
     if (!b || b->bad || !w || !x || !out) return 0;
-    if (!g_pso_bf16_mma || (n % 64u) || m < 16u ||
+    if (!g_pso_bf16_mma || (n % 64u) || (k % 32u) || m == 0u ||
+        (b->round && !g_pso_mg_bfround) ||
         ((uintptr_t)w & 7u) || ((uintptr_t)x & 15u) || b->n >= 64) {
         b->bad = 1; return 0;
     }
-    const size_t wbytes = (size_t)n * k * 2, xbytes = (size_t)m * k * 4;
+    const size_t wbytes = (size_t)n * k * 2;
     const size_t obytes = (size_t)m * n * 4;
     id<MTLBuffer> wbuf = nil; size_t woff = 0;
     if (!arena_view(w, wbytes, &wbuf, &woff) &&
         !view_of(w, wbytes, &wbuf, &woff)) { b->bad = 1; return 0; }
-    size_t xoff = (b->bx_used + 63u) & ~(size_t)63u;
-    size_t ooff = (b->bo_used + 63u) & ~(size_t)63u;
-    if (!gb_grow(&g_gb_bx, &b->bx_cap, xoff + xbytes, b->bx_used) ||
-        !gb_grow(&g_gb_bo, &b->bo_cap, ooff + obytes, b->bo_used)) {
-        b->bad = 1; return 0;
+    const int hfast = g_pso_bf16_mma_h64 != nil;
+    const uint32_t mode =
+        !hfast ? 0u
+               : (g_pso_bf16_mma_h128 && (n % 128u) == 0 && n >= 8192u) ? 2u
+                                                                         : 1u;
+    const size_t mpad = ((size_t)m + 63u) & ~(size_t)63u;
+    const size_t opad = mode ? mpad * (size_t)n * 4 : obytes;
+    /* Share one converted activation across items that read the same x. */
+    size_t xoff = 0;
+    int reused = 0;
+    for (int i = 0; i < b->n; i++) {
+        gb_item *o = &b->it[i];
+        if (o->xsrc == x && o->xk == k && o->xm == m && o->mode == mode) {
+            xoff = o->xoff; reused = 1; break;
+        }
     }
-    memcpy((char *)g_gb_bx.contents + xoff, x, xbytes);
+    if (!reused) {
+        if (mode) {
+            xoff = (b->bxh_used + 63u) & ~(size_t)63u;
+            const size_t xhbytes = (size_t)m * k * 2;
+            if (!gb_grow(&g_gb_bxh, &b->bxh_cap, xoff + xhbytes, b->bxh_used)) {
+                b->bad = 1; return 0;
+            }
+            { double _c0 = g_now_s();
+              gb_f32_to_f16(x, (char *)g_gb_bxh.contents + xoff, (size_t)m * k);
+              g_gemm_host_s[0] += g_now_s() - _c0; }
+            b->bxh_used = xoff + xhbytes;
+        } else {
+            xoff = (b->bx_used + 63u) & ~(size_t)63u;
+            const size_t xbytes = (size_t)m * k * 4;
+            if (!gb_grow(&g_gb_bx, &b->bx_cap, xoff + xbytes, b->bx_used)) {
+                b->bad = 1; return 0;
+            }
+            memcpy((char *)g_gb_bx.contents + xoff, x, xbytes);
+            b->bx_used = xoff + xbytes;
+        }
+    }
+    /* Registered host output: store straight into the caller's array. */
+    id<MTLBuffer> obuf = nil;
+    size_t ooff = 0;
+    for (int i = 0; i < g_mgo_n; i++)
+        if (g_mgo[i].addr == (const void *)out && g_mgo[i].buf &&
+            g_mgo[i].len >= opad) {
+            obuf = g_mgo[i].buf; ooff = 0; break;
+        }
+    if (!obuf) {
+        ooff = (b->bo_used + 63u) & ~(size_t)63u;
+        if (!gb_grow(&g_gb_bo, &b->bo_cap, ooff + opad, b->bo_used)) {
+            b->bad = 1; return 0;
+        }
+        b->bo_used = ooff + opad;
+    }
     gb_item *it = &b->it[b->n++];
-    it->wb = wbuf; it->woff = woff; it->xoff = xoff; it->ooff = ooff;
+    it->wb = wbuf; it->obuf = obuf;
+    it->woff = woff; it->xoff = xoff; it->ooff = ooff;
     it->out = out; it->obytes = obytes; it->k = k; it->n = n; it->m = m;
-    b->bx_used = xoff + xbytes; b->bo_used = ooff + obytes;
+    it->mode = mode; it->xsrc = x; it->xk = k; it->xm = m;
     return 1;
 }
 
@@ -1945,27 +2148,172 @@ int cwick_metal_gemm_bf16_batch_end_bridge(void *vb) {
     if (b->n == 0) return 1;
     id<MTLCommandBuffer> cb = [g_queue commandBuffer];
     if (!cb) return 0;
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    /* Independent items overlap under a concurrent encoder; the optional
+     * in-encoder rounding pass depends on its own GEMM, so it keeps serial. */
+    double _e0 = g_now_s();
+    id<MTLComputeCommandEncoder> enc =
+        b->round ? [cb computeCommandEncoder] : cwick_concurrent_encoder(cb);
     if (!enc) return 0;
-    [enc setComputePipelineState:g_pso_bf16_mma];
     for (int i = 0; i < b->n; i++) {
         gb_item *it = &b->it[i];
         struct { uint32_t k, n, m, stride; } args = { it->k, it->n, it->m, it->k };
+        id<MTLComputePipelineState> pso =
+            it->mode == 2 ? g_pso_bf16_mma_h128
+            : it->mode == 1 ? g_pso_bf16_mma_h64
+                            : g_pso_bf16_mma;
+        id<MTLBuffer> dst = it->obuf ? it->obuf : g_gb_bo;
+        [enc setComputePipelineState:pso];
         [enc setBytes:&args length:sizeof(args) atIndex:0];
         [enc setBuffer:it->wb offset:it->woff atIndex:1];
-        [enc setBuffer:g_gb_bx offset:it->xoff atIndex:2];
-        [enc setBuffer:g_gb_bo offset:it->ooff atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake((it->n + 63u) / 64u,
+        [enc setBuffer:(it->mode ? g_gb_bxh : g_gb_bx) offset:it->xoff atIndex:2];
+        [enc setBuffer:dst offset:it->ooff atIndex:3];
+        const NSUInteger cols = it->mode == 2 ? (NSUInteger)(it->n / 128u)
+                                              : (NSUInteger)((it->n + 63u) / 64u);
+        const NSUInteger tp = it->mode == 2 ? 256u : 128u;
+        [enc dispatchThreadgroups:MTLSizeMake(cols,
                                               ((NSUInteger)it->m + 63u) / 64u, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            threadsPerThreadgroup:MTLSizeMake(tp, 1, 1)];
+        if (b->round) {
+            struct { uint32_t n; } ra = { it->n * it->m };
+            const uint32_t nelem = it->n * it->m;
+            NSUInteger ng = (NSUInteger)((nelem + 255u) / 256u);
+            if (ng > 1024u) ng = 1024u;
+            [enc setComputePipelineState:g_pso_mg_bfround];
+            [enc setBuffer:dst offset:it->ooff atIndex:0];
+            [enc setBytes:&ra length:sizeof(ra) atIndex:1];
+            [enc dispatchThreadgroups:MTLSizeMake(ng, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
     }
     [enc endEncoding];
+    g_gemm_host_s[1] += g_now_s() - _e0;
+    double _c0 = g_now_s();
     [cb commit];
     [cb waitUntilCompleted];
+    g_gemm_host_s[2] += g_now_s() - _c0;
+    gpu_busy_add(cb, 2);
     if (cb.status != MTLCommandBufferStatusCompleted || cb.error) return 0;
-    for (int i = 0; i < b->n; i++)
-        memcpy(b->it[i].out, (char *)g_gb_bo.contents + b->it[i].ooff,
-               b->it[i].obytes);
+    { double _o0 = g_now_s();
+      for (int i = 0; i < b->n; i++)
+        if (!b->it[i].obuf)
+            memcpy(b->it[i].out, (char *)g_gb_bo.contents + b->it[i].ooff,
+                   b->it[i].obytes);
+      g_gemm_host_s[3] += g_now_s() - _o0; }
+    return 1;
+}
+
+/* ---- fused Muse MLP ----------------------------------------------------
+ * gate/up GEMM -> SwiGLU -> down GEMM -> BF16 round in ONE command buffer.
+ * The intermediates stay on the device: bg/bu (f32, padded rows), bh (half
+ * activation for the down projection, exact for the bf16-rounded result) and
+ * the down output, stored straight into out_d when it is a registered host
+ * array or into a staging buffer otherwise. Returns 0 (caller keeps the
+ * batched path) on any shape, pipeline or weight-mapping miss. */
+int cwick_metal_mg_mlp(float *out_d, const void *w_gate, const void *w_up,
+                       const void *w_down, const float *x,
+                       int64_t k, int64_t inter, int64_t rows) {
+    if (!g_dev || !g_queue || !g_pso_bf16_mma_h64 || !g_pso_bf16_mma_h128 ||
+        !g_pso_mg_bfround || !g_pso_mg_silumul) return 0;
+    if (!out_d || !w_gate || !w_up || !w_down || !x) return 0;
+    if (rows < 16 || rows > 1024 || k <= 0 || inter <= 0) return 0;
+    if ((k % 64) || (inter % 64) || ((uintptr_t)x & 15u)) return 0;
+    if (((uintptr_t)w_gate & 7u) || ((uintptr_t)w_up & 7u) ||
+        ((uintptr_t)w_down & 7u)) return 0;
+    const uint32_t K = (uint32_t)k, I = (uint32_t)inter, M = (uint32_t)rows;
+    const int up_mode = (I % 128u == 0 && I >= 8192u) ? 2 : 1;
+    const int dn_mode = (K % 128u == 0 && K >= 8192u) ? 2 : 1;
+    const size_t mpad = ((size_t)M + 63u) & ~(size_t)63u;
+    const size_t xhbytes = (size_t)M * K * 2;
+    const size_t upbytes = mpad * (size_t)I * 4;
+    const size_t h2bytes = mpad * (size_t)I * 2;
+    const size_t dnbytes = mpad * (size_t)K * 4;
+    id<MTLBuffer> wg = nil, wu = nil, wd = nil;
+    size_t og = 0, ou = 0, od = 0;
+    if (!arena_view(w_gate, (size_t)I * K * 2, &wg, &og) &&
+        !view_of(w_gate, (size_t)I * K * 2, &wg, &og)) return 0;
+    if (!arena_view(w_up, (size_t)I * K * 2, &wu, &ou) &&
+        !view_of(w_up, (size_t)I * K * 2, &wu, &ou)) return 0;
+    if (!arena_view(w_down, (size_t)K * I * 2, &wd, &od) &&
+        !view_of(w_down, (size_t)K * I * 2, &wd, &od)) return 0;
+    @autoreleasepool {
+        static id<MTLBuffer> s_xh = nil, s_g = nil, s_u = nil, s_h = nil;
+        static id<MTLBuffer> s_d = nil;
+        static size_t s_xh_cap = 0, s_g_cap = 0, s_u_cap = 0, s_h_cap = 0;
+        static size_t s_d_cap = 0;
+        id<MTLBuffer> bxh = scratch(&s_xh, &s_xh_cap, xhbytes);
+        id<MTLBuffer> bg = scratch(&s_g, &s_g_cap, upbytes);
+        id<MTLBuffer> bu = scratch(&s_u, &s_u_cap, upbytes);
+        id<MTLBuffer> bh = scratch(&s_h, &s_h_cap, h2bytes);
+        id<MTLBuffer> bd = nil;
+        int direct = 0;
+        for (int i = 0; i < g_mgo_n; i++)
+            if (g_mgo[i].addr == (const void *)out_d && g_mgo[i].buf &&
+                g_mgo[i].len >= dnbytes) {
+                bd = g_mgo[i].buf; direct = 1; break;
+            }
+        if (!bd) bd = scratch(&s_d, &s_d_cap, dnbytes);
+        if (!bxh || !bg || !bu || !bh || !bd) return 0;
+        gb_f32_to_f16(x, bxh.contents, (size_t)M * K);
+
+        struct { uint32_t k, n, m, stride; } ag = { K, I, M, K };
+        struct { uint32_t k, n, m, stride; } ad = { I, K, M, I };
+        struct { uint32_t n; } as = { M * I };
+        struct { uint32_t n; } ar = { M * K };
+        id<MTLCommandBuffer> cb = [g_queue commandBuffer];
+        if (!cb) return 0;
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (!enc) return 0;
+        const NSUInteger grow = (NSUInteger)((M + 63u) / 64u);
+        const MTLSize up_tg = MTLSizeMake(up_mode == 2 ? I / 128u : I / 64u,
+                                          grow, 1);
+        const NSUInteger up_tp = up_mode == 2 ? 256u : 128u;
+        id<MTLComputePipelineState> ups =
+            up_mode == 2 ? g_pso_bf16_mma_h128 : g_pso_bf16_mma_h64;
+        [enc setComputePipelineState:ups];
+        [enc setBytes:&ag length:sizeof(ag) atIndex:0];
+        [enc setBuffer:wg offset:og atIndex:1];
+        [enc setBuffer:bxh offset:0 atIndex:2];
+        [enc setBuffer:bg offset:0 atIndex:3];
+        [enc dispatchThreadgroups:up_tg
+            threadsPerThreadgroup:MTLSizeMake(up_tp, 1, 1)];
+        [enc setBuffer:wu offset:ou atIndex:1];
+        [enc setBuffer:bu offset:0 atIndex:3];
+        [enc dispatchThreadgroups:up_tg
+            threadsPerThreadgroup:MTLSizeMake(up_tp, 1, 1)];
+        [enc setComputePipelineState:g_pso_mg_silumul];
+        [enc setBuffer:bg offset:0 atIndex:0];
+        [enc setBuffer:bu offset:0 atIndex:1];
+        [enc setBuffer:bh offset:0 atIndex:2];
+        [enc setBytes:&as length:sizeof(as) atIndex:3];
+        NSUInteger sg = (NSUInteger)((as.n + 255u) / 256u);
+        if (sg > 2048u) sg = 2048u;
+        if (sg < 1u) sg = 1u;
+        [enc dispatchThreadgroups:MTLSizeMake(sg, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        id<MTLComputePipelineState> dns =
+            dn_mode == 2 ? g_pso_bf16_mma_h128 : g_pso_bf16_mma_h64;
+        [enc setComputePipelineState:dns];
+        [enc setBytes:&ad length:sizeof(ad) atIndex:0];
+        [enc setBuffer:wd offset:od atIndex:1];
+        [enc setBuffer:bh offset:0 atIndex:2];
+        [enc setBuffer:bd offset:0 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(dn_mode == 2 ? K / 128u : K / 64u,
+                                              grow, 1)
+            threadsPerThreadgroup:MTLSizeMake(dn_mode == 2 ? 256u : 128u, 1, 1)];
+        [enc setComputePipelineState:g_pso_mg_bfround];
+        [enc setBuffer:bd offset:0 atIndex:0];
+        [enc setBytes:&ar length:sizeof(ar) atIndex:1];
+        NSUInteger rg = (NSUInteger)((ar.n + 255u) / 256u);
+        if (rg > 1024u) rg = 1024u;
+        if (rg < 1u) rg = 1u;
+        [enc dispatchThreadgroups:MTLSizeMake(rg, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error) return 0;
+        if (!direct) memcpy(out_d, bd.contents, (size_t)M * K * 4);
+    }
     return 1;
 }
 
@@ -2881,6 +3229,71 @@ int cwick_metal_q4_attn(const float *qg, const float *kc, const float *vc,
             return 0;
         }
         memcpy(out, bo.contents, obytes);
+    }
+    return 1;
+}
+
+/* ---- Muse-Glimmer prefill attention ---------------------------------
+ * One dispatch per layer covers every query row of the chunk: graph
+ * (ceil(rows/8), H/2, 1) with 128 threads. K/V live in the f32 layer cache
+ * laid out [kvh][cap][hd]; the two kv heads are resolved as two views of
+ * the same mmap arena so only the populated prefix of each is adopted. */
+int cwick_metal_mg_attn(const float *q, const float *kc, const float *vc,
+                        float *out, int64_t n, int64_t pos, int64_t kcap,
+                        int H, int KVH, int HD, int window, float scale) {
+    if (!g_pso_mg_attn || !g_queue) return 0;
+    if (HD != 128 || H < 2 || (H & 1) || KVH < 1 || KVH > 2 || H % KVH) return 0;
+    if (((H / KVH) & 1)) return 0;
+    if (n <= 0 || pos < 0 || kcap < pos + n) return 0;
+    if (((uintptr_t)kc & 4095u) || ((uintptr_t)vc & 4095u)) return 0;
+    const size_t kbytes = (size_t)kcap * (size_t)HD * sizeof(float);
+    if (kbytes & 4095u) return 0;   /* second kv head must start page-aligned */
+    @autoreleasepool {
+        const size_t qbytes = (size_t)n * (size_t)H * (size_t)HD * sizeof(float);
+        const size_t live = (size_t)(pos + n) * (size_t)HD * sizeof(float);
+        id<MTLBuffer> bk0 = nil, bk1 = nil, bv0 = nil, bv1 = nil;
+        size_t ko0 = 0, ko1 = 0, vo0 = 0, vo1 = 0;
+        if (!(bk0 = kap_view_of(kc, live, kbytes, &ko0))) return 0;
+        if (!(bv0 = kap_view_of(vc, live, kbytes, &vo0))) return 0;
+        if (KVH > 1) {
+            if (!(bk1 = kap_view_of(kc + (size_t)kcap * (size_t)HD, live, kbytes, &ko1)))
+                return 0;
+            if (!(bv1 = kap_view_of(vc + (size_t)kcap * (size_t)HD, live, kbytes, &vo1)))
+                return 0;
+        } else {
+            bk1 = bk0; bv1 = bv0; ko1 = ko0; vo1 = vo0;
+        }
+        static id<MTLBuffer> g_mga_q = nil, g_mga_o = nil;
+        static size_t g_mga_qcap = 0, g_mga_ocap = 0;
+        id<MTLBuffer> bq = scratch(&g_mga_q, &g_mga_qcap, qbytes);
+        id<MTLBuffer> bo = scratch(&g_mga_o, &g_mga_ocap, qbytes);
+        if (!bq || !bo) return 0;
+        memcpy(bq.contents, q, qbytes);
+
+        struct { int n, pos, nkeys, H, KVH, group, window; float scale; } args;
+        args.n = (int)n; args.pos = (int)pos; args.nkeys = (int)(pos + n);
+        args.H = H; args.KVH = KVH; args.group = H / KVH;
+        args.window = window; args.scale = scale;
+
+        id<MTLCommandBuffer> cb = [g_queue commandBuffer];
+        if (!cb) return 0;
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:g_pso_mg_attn];
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        [enc setBuffer:bq  offset:0   atIndex:1];
+        [enc setBuffer:bk0 offset:ko0 atIndex:2];
+        [enc setBuffer:bk1 offset:ko1 atIndex:3];
+        [enc setBuffer:bv0 offset:vo0 atIndex:4];
+        [enc setBuffer:bv1 offset:vo1 atIndex:5];
+        [enc setBuffer:bo  offset:0   atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((n + 7) / 8),
+                                              (NSUInteger)(H / 2), 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error) return 0;
+        memcpy(out, bo.contents, qbytes);
     }
     return 1;
 }
@@ -3815,6 +4228,10 @@ void cwick_metal_bridge_cleanup(void) {
     g_pso_ik_situ = nil;
     g_pso_f32_gemm = nil;
     g_pso_bf16_mma = nil;
+    g_pso_bf16_mma_h64 = nil;
+    g_pso_bf16_mma_h128 = nil;
+    g_pso_mg_bfround = nil;
+    g_pso_mg_silumul = nil;
     g_pso_ds_fp4 = nil;
     g_pso_ds_bf16 = nil;
     for (int i = 0; i < CWICK_IK_BATCH_SLOTS; i++) {

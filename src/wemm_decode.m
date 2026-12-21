@@ -677,7 +677,8 @@ static bool wemm_track_size_ok(AVAssetTrack *track) {
 }
 
 static int wemm_sample_video(AVAsset *asset, double duration,
-                             wemm_decoded_video *out, cwick_error *err) {
+                             wemm_decoded_video *out, int max_side,
+                             int max_frames, cwick_error *err) {
     NSArray<AVAssetTrack *> *tracks = wemm_tracks(asset, AVMediaTypeVideo);
     AVAssetTrack *track = nil;
     for (AVAssetTrack *candidate in tracks) {
@@ -702,6 +703,11 @@ static int wemm_sample_video(AVAsset *asset, double duration,
         ? CMTimeGetSeconds(track.timeRange.duration) : duration;
     if (!isfinite(track_seconds) || track_seconds <= 0.0) track_seconds = duration;
     int count = wemm_video_frame_count(track_seconds);
+    if (max_frames > 0 && count > max_frames) {
+        count = max_frames;
+        if (count & 1) count--;
+        if (count < 2) count = 2;
+    }
     double source_fps = track.nominalFrameRate;
     if (!isfinite(source_fps) || source_fps <= 0.0) source_fps = 30.0;
     int64_t total_frames = (int64_t)llround(track_seconds * source_fps);
@@ -720,7 +726,10 @@ static int wemm_sample_video(AVAsset *asset, double duration,
         [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
     generator.appliesPreferredTrackTransform = YES;
     generator.apertureMode = AVAssetImageGeneratorApertureModeProductionAperture;
-    generator.maximumSize = CGSizeZero;
+    /* A caller that only needs small frames (a 448px vision grid) asks the
+     * decoder to scale instead of paying 1080p RGB for every frame. */
+    generator.maximumSize = max_side > 0
+        ? CGSizeMake((CGFloat)max_side, (CGFloat)max_side) : CGSizeZero;
     generator.requestedTimeToleranceBefore = kCMTimeZero;
     generator.requestedTimeToleranceAfter = kCMTimeZero;
 
@@ -799,8 +808,9 @@ static int wemm_sample_video(AVAsset *asset, double duration,
     return 0;
 }
 
-int wemm_decode_video(const uint8_t *data, size_t bytes, wemm_decoded_video *out,
-                      cwick_error *err) {
+static int wemm_decode_video_ex(const uint8_t *data, size_t bytes,
+                                wemm_decoded_video *out, int max_side,
+                                int max_frames, cwick_error *err) {
     if (err) cwick_error_clear(err);
     if (out) memset(out, 0, sizeof(*out));
     if (!data || !bytes || !out || bytes > WEMM_MAX_INPUT_BYTES) {
@@ -819,7 +829,8 @@ int wemm_decode_video(const uint8_t *data, size_t bytes, wemm_decoded_video *out
             if (wemm_asset_duration(asset, &duration, err) == 0) {
                 decoded.audio.sample_rate = WEMM_AUDIO_RATE;
                 decoded.duration_sec = duration;
-                if (wemm_sample_video(asset, duration, &decoded, err) == 0)
+                if (wemm_sample_video(asset, duration, &decoded, max_side,
+                                      max_frames, err) == 0)
                     rc = wemm_decode_asset_audio(asset, NO, &decoded.audio, err);
             }
         } @catch (NSException *exception) {
@@ -830,6 +841,17 @@ int wemm_decode_video(const uint8_t *data, size_t bytes, wemm_decoded_video *out
         else wemm_decoded_video_free(&decoded);
         return rc;
     }
+}
+
+int wemm_decode_video(const uint8_t *data, size_t bytes, wemm_decoded_video *out,
+                      cwick_error *err) {
+    return wemm_decode_video_ex(data, bytes, out, 0, 0, err);
+}
+
+int wemm_decode_video_scaled(const uint8_t *data, size_t bytes,
+                             wemm_decoded_video *out, int max_side,
+                             int max_frames, cwick_error *err) {
+    return wemm_decode_video_ex(data, bytes, out, max_side, max_frames, err);
 }
 
 void wemm_decoded_video_free(wemm_decoded_video *video) {

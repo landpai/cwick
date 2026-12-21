@@ -183,11 +183,15 @@ int nc_vision_open(nc_vision *v, nc_model *m, cwick_error *err) {
     size_t tab = (size_t)v->rope_side * (size_t)v->rope_side * (size_t)half;
     v->rope_cos = (float *)cwick_xmalloc(tab * sizeof(float));
     v->rope_sin = (float *)cwick_xmalloc(tab * sizeof(float));
+    /* 2D RoPE (reference precompute_freqs_cis_2d): freqs = 1/theta^(2k/dim)
+     * for k in 0..half-1; row pairs take the even entries (k = 2i), column
+     * pairs the odd entries (k = 2i+1). The exponent is therefore 4i/dim for
+     * rows and (4i+2)/dim for columns -- not 2i/dim. */
     for (int64_t i = 0; i < nh; i++) {
         double freq = 1.0 / pow((double)v->rope_theta,
-                               (double)(2 * i) / (double)v->head_dim);
+                               (double)(4 * i) / (double)v->head_dim);
         double freq_w = 1.0 / pow((double)v->rope_theta,
-                                 (double)(2 * i + 1) / (double)v->head_dim);
+                                 (double)(4 * i + 2) / (double)v->head_dim);
         for (int64_t r = 0; r < v->rope_side; r++)
             for (int64_t c = 0; c < v->rope_side; c++) {
                 size_t base = ((size_t)r * (size_t)v->rope_side + (size_t)c) *
@@ -268,7 +272,7 @@ static void ncv_rope(float *q, float *k, int64_t n, int64_t hidden,
 
 static void ncv_attn_range(void *arg, int64_t lo, int64_t hi) {
     ncv_attn_job *a = (ncv_attn_job *)arg;
-    const int64_t n = a->n, hd = a->hd, heads = a->heads;
+    const int64_t n = a->n, hd = a->hd, heads = a->heads, H = a->v->hidden;
     for (int64_t h = lo; h < hi && h < heads; h++) {
         float *scores = a->scores + (size_t)h * (size_t)a->n_blocks *
                         (size_t)NCV_ATTN_BLOCK * (size_t)n;
@@ -277,7 +281,8 @@ static void ncv_attn_range(void *arg, int64_t lo, int64_t hi) {
             const float *qb = a->q + b * a->v->hidden + h * hd;
             const float *kh = a->k + h * hd;
             const float *vh = a->value + h * hd;
-            cwick_gemm_f32(scores, bb, hd, n, qb, kh);
+            /* q/k/v are token-major [n][H]; each head slice has row stride H. */
+            cwick_gemm_f32_strided(scores, bb, hd, n, qb, H, kh, H, n, 1);
             for (int64_t i = 0; i < bb; i++)
                 for (int64_t j = 0; j < n; j++) scores[i * n + j] *= a->scale;
             for (int64_t i = 0; i < bb; i++) {
@@ -293,7 +298,7 @@ static void ncv_attn_range(void *arg, int64_t lo, int64_t hi) {
                 for (int64_t j = 0; j < n; j++) p[j] *= inv;
             }
             float *ob = a->out + b * a->v->hidden + h * hd;
-            cwick_gemm_f32(ob, bb, n, hd, scores, vh);
+            cwick_gemm_f32_strided(ob, bb, n, hd, scores, n, vh, H, H, 0);
         }
     }
 }

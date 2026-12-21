@@ -640,6 +640,88 @@ static char *translate_function(const char *text) {
     return sb_take(&b);
 }
 
+/* Muse-Glimmer writes calls in the <atem:...> dialect:
+ *
+ *   <atem:function_calls>
+ *   <atem:invoke name="ns.fn">
+ *   <atem:parameter name="k">v</atem:parameter>
+ *   </atem:invoke>
+ *   </atem:function_calls>
+ *
+ * One invoke per record, so it is rewritten to the flat grammar the single
+ * extractor reads. NULL means "not this dialect" or a half-written block,
+ * which must reach the extractor unchanged so it can refuse the turn. */
+static char *translate_atem(const char *text) {
+    static const char fc_open[] = "<atem:function_calls>";
+    static const char fc_close[] = "</atem:function_calls>";
+    static const char inv_open[] = "<atem:invoke name=\"";
+    static const char p_open[] = "<atem:parameter name=\"";
+    if (!strstr(text, fc_open)) return NULL;
+    if (strstr(text, CWICK_ARG_KEY_OPEN)) return NULL;
+    const char *p = text;
+    while ((p = strstr(p, fc_open)) != NULL) {
+        if (!strstr(p, fc_close)) return NULL;
+        p += sizeof(fc_open) - 1;
+    }
+    strbuf b;
+    sb_init(&b);
+    p = text;
+    while (*p) {
+        const char *fo = strstr(p, fc_open);
+        if (!fo) {
+            sb_put(&b, p);
+            break;
+        }
+        sb_putn(&b, p, (size_t)(fo - p));
+        const char *body_end = strstr(fo + sizeof(fc_open) - 1, fc_close);
+        if (!body_end) return NULL;
+        const char *q = fo + sizeof(fc_open) - 1;
+        int any = 0;
+        while (q < body_end) {
+            const char *io = strstr(q, inv_open);
+            if (!io || io >= body_end) break;
+            const char *nm = io + sizeof(inv_open) - 1;
+            const char *nm_end = strchr(nm, '"');
+            if (!nm_end || nm_end >= body_end) return NULL;
+            const char *gt = strchr(nm_end, '>');
+            if (!gt || gt >= body_end) return NULL;
+            const char *close_inv = strstr(gt, "</atem:invoke>");
+            if (!close_inv) return NULL;
+            sb_put(&b, CWICK_TOOL_CALL_OPEN);
+            sb_putn(&b, nm, (size_t)(nm_end - nm));
+            const char *r = gt + 1;
+            while (r < close_inv) {
+                const char *po = strstr(r, p_open);
+                if (!po || po >= close_inv) break;
+                const char *key = po + sizeof(p_open) - 1;
+                const char *key_end = strchr(key, '"');
+                if (!key_end || key_end >= close_inv) return NULL;
+                const char *vgt = strchr(key_end, '>');
+                if (!vgt || vgt >= close_inv) return NULL;
+                const char *vclose = strstr(vgt, "</atem:parameter>");
+                if (!vclose || vclose > close_inv) return NULL;
+                const char *v0 = vgt + 1;
+                const char *v1 = vclose;
+                while (v0 < v1 && (*v0 == '\n' || *v0 == '\r' || *v0 == ' ' || *v0 == '\t')) v0++;
+                while (v1 > v0 && (v1[-1] == '\n' || v1[-1] == '\r' || v1[-1] == ' ' || v1[-1] == '\t')) v1--;
+                sb_put(&b, CWICK_ARG_KEY_OPEN);
+                sb_putn(&b, key, (size_t)(key_end - key));
+                sb_put(&b, CWICK_ARG_KEY_CLOSE);
+                sb_put(&b, CWICK_ARG_VAL_OPEN);
+                sb_putn(&b, v0, (size_t)(v1 - v0));
+                sb_put(&b, CWICK_ARG_VAL_CLOSE);
+                r = vclose + strlen("</atem:parameter>");
+            }
+            sb_put(&b, CWICK_TOOL_CALL_CLOSE);
+            q = close_inv + strlen("</atem:invoke>");
+            any = 1;
+        }
+        if (!any) return NULL;
+        p = body_end + sizeof(fc_close) - 1;
+    }
+    return sb_take(&b);
+}
+
 static int extract_impl(const char *text, cwick_tool_call **calls, size_t *n,
                         char **visible, cwick_error *err);
 
@@ -659,12 +741,15 @@ int cwick_tools_extract(const char *text, cwick_tool_call **calls, size_t *n,
     char *clean = strstr(text, MM_NS_TOKEN) ? strip_ns_all(text) : NULL;
     const char *base = clean ? clean : text;
 
-    char *tr = translate_invoke(base);
-    const char *after_invoke = tr ? tr : base;
+    char *ta = translate_atem(base);
+    const char *after_atem = ta ? ta : base;
+    char *tr = translate_invoke(after_atem);
+    const char *after_invoke = tr ? tr : after_atem;
     char *tf = translate_function(after_invoke);
     int rc = extract_impl(tf ? tf : after_invoke, calls, n, visible, err);
     free(tf);
     free(tr);
+    free(ta);
     free(clean);
     return rc;
 }

@@ -11,17 +11,17 @@ Deep documentation lives in `docs/`, where every page has an English `X.md` and 
 
 ## 1. What this is
 
-CWICK implements **thirteen checkpoints** on Apple Silicon Macs: eight text/multimodal models
+CWICK implements **fourteen checkpoints** on Apple Silicon Macs: nine text/multimodal models
 (GLM-5.3-flash, DeepSeek-V4.1-Flash-1017, MiniMax-M3.1-Flash, Qwen3.5-9B,
-Qwen4-35B-A3B-FP8, Inkling-2-Mini, WeMM-Video-35BA3B and
-NemoChonk-Nano-95B-A7B-Uncensored) and five generation/speech pipelines
+Qwen4-35B-A3B-FP8, Inkling-2-Mini, WeMM-Video-35BA3B,
+NemoChonk-Nano-95B-A7B-Uncensored and Muse-Glimmer-1.5-30B-Uncensored) and five generation/speech pipelines
 (MiniMax-H3-Image, MiniMax-H3, MiniMax-Music3, YuE2-3B and Sophon-Realtime-32B-Tag). One C
 binary reads its checkpoints without runtime conversion or pruning, with an
 OpenAI-compatible server, a single-page console, a model library and five H5 apps.
 The large text models keep their weights on the SSD and stream them; the dense and
 smaller multimodal models are resident.
 
-**One model is resident at a time across all thirteen checkpoints.** Text/multimodal
+**One model is resident at a time across all fourteen checkpoints.** Text/multimodal
 checkpoints run whole: no pruning, no reduced top-k and no lowered precision. The
 resident model is reachable through the OpenAI-compatible APIs and, with `--jev`,
 `POST /v1/systemone`, which reads a typed decision from one prefill's distribution
@@ -31,7 +31,9 @@ and release the previous model before loading.
 Measured decode for GLM / DeepSeek / MiniMax is 3.63 / 2.78 / 1.48 tok/s
 (`--backend metal`, full API request). Qwen4's GPU single-step path measured
 34.34–34.97 tok/s over 800 tokens and 33.93 over 8000, with 838-token prefill at
-105.4 tok/s at the application boundary. WeMM and the other current measurements are
+105.4 tok/s at the application boundary. Muse-Glimmer keeps its 30B dense BF16
+checkpoint resident and measures ~65–84 tok/s text prefill and ~6.8 tok/s steady decode
+(≈90% of the 400 GB/s bus). WeMM and the other current measurements are
 recorded in `docs/PERF.md`; the WeMM figures are summarized in §3. NemoChonk-Nano streams
 its MXFP4 experts: on `--backend metal` it measures ~10–12 tok/s decode and ~34–45 tok/s
 prefill (a 490-token prompt in ≈13.6 s), with the CPU MXFP4 expert decode as the wall
@@ -49,7 +51,7 @@ prefill (a 490-token prompt in ≈13.6 s), with the CPU MXFP4 expert decode as t
   runtime weight-conversion step; Music3 uses its prepared checkpoint layout. One-off
   verification tools are plain C too (`tools/*.c`); shell only drives the compiler and
   the runs.
-- **Thirteen checkpoint paths**: eight text/multimodal backends and five generation/speech
+- **Fourteen checkpoint paths**: nine text/multimodal backends and five generation/speech
   pipelines share the process, sampler and server. Exactly one checkpoint or pipeline
   is resident; switching releases the old one before loading the new one. Each has its
   own loader, forward path and prompt or request contract. Adding one is another entry,
@@ -136,6 +138,15 @@ prefill (a 490-token prompt in ≈13.6 s), with the CPU MXFP4 expert decode as t
     experts top-8, plus ViT and Whisper/Q-Former audio towers with native video decode.
     Text/image/audio/video share one ordered prompt path through Chat Completions,
     Responses, Anthropic Messages and System One.
+  - Muse-Glimmer-1.5-30B-Uncensored: `mg_model.c` / `mg_vision.c` / `mg_prompt.c` /
+    `mg_engine.c` (+ `mg.h`). Dense BF16 (52 layers, 6656 wide, 32 Q / 2 KV heads,
+    three sliding-window layers then one full-attention NoPE layer), centred decoder
+    norms, per-head Q/K RMSNorm with Q scaled by 3.87, sigmoid output gate, tanh
+    logit softcap. A 50-layer ViT-G/14 tower (1536 wide, 14px patches, temporal pair 2,
+    2x2 pixel shuffle) turns images and video frames into 6656-wide rows placed at the
+    `<|patch|>` / `<|video|>` placeholders of the `to=ROLE` record template. Text,
+    image and video go through Chat Completions, Responses, Anthropic Messages and
+    System One; the KV snapshot is prefix kind 5.
   - NemoChonk-Nano-95B-A7B-Uncensored: `nc_model.c` / `nc_forward.c` / `nc_engine.c` /
     `nc_vision.c` / `nc_prompt.c` / `nc_tok.c` (+ `nc*.h`). Mistral-style 95B-A7B MoE with
     MXFP4 experts decoded natively on NEON and BF16 elsewhere, plus a vision tower for
@@ -144,6 +155,12 @@ prefill (a 490-token prompt in ≈13.6 s), with the CPU MXFP4 expert decode as t
     must stay off** in production: it owns recurrent state the chunked prefill does not
     seed, so enabling it makes image descriptions degrade and long "thinking" runs
     degenerate into numbered headings plus foreign text. `start.sh nc` must not set it.
+    A DFlash2 drafter (`--drafter` / `CWICK_DRAFTER`, `src/nc_drafter.c`) and
+    `CWICK_NC_SPEC` speculative decode are implemented but **opt-in and default off** (a
+    plain `CWICK_NC_SPEC` is ignored unless `CWICK_NC_SPEC_EXPERIMENTAL=1` is also set):
+    verification runs the batched prefill arithmetic, which is not bit-identical to the
+    per-token decode path, so it is not lossless and measured ~6.4x slower on this machine
+    (`docs/NEMOCHONK*.md` §9). Do not enable it in production.
   - Generation/speech: MiniMax-H3-Image (`h3*.c/.m`, `/v1/images/generations` and
     `/v1/images/edits`), MiniMax-H3 (`h3v*.c/.m`, `/v1/videos`), MiniMax-Music3
     (`music.c`, `/v1/generate`), YuE2-3B (`yue2*.c/.m`, `/v1/generate`) and
@@ -165,9 +182,9 @@ prefill (a 490-token prompt in ≈13.6 s), with the CPU MXFP4 expert decode as t
 
 ### ✅ Landed
 
-- Thirteen checkpoints are wired end to end: eight text/multimodal backends (GLM, DeepSeek,
-  MiniMax-M3.1, Qwen3.5-9B, Qwen4-35B-A3B-FP8, Inkling-2-Mini, WeMM-Video-35BA3B and
-  NemoChonk-Nano-95B-A7B-Uncensored) plus MiniMax-H3-Image,
+- Fourteen checkpoints are wired end to end: nine text/multimodal backends (GLM, DeepSeek,
+  MiniMax-M3.1, Qwen3.5-9B, Qwen4-35B-A3B-FP8, Inkling-2-Mini, WeMM-Video-35BA3B,
+  NemoChonk-Nano-95B-A7B-Uncensored and Muse-Glimmer-1.5-30B-Uncensored) plus MiniMax-H3-Image,
   MiniMax-H3, MiniMax-Music3, YuE2-3B and Sophon-Realtime-32B-Tag. All use `/v1/models` and the
   same validated switch path; only one is resident at a time. DeepSeek is bit-exact
   across the verified chain; GLM gets a structural check from `doctor` (see
@@ -194,6 +211,17 @@ prefill (a 490-token prompt in ≈13.6 s), with the CPU MXFP4 expert decode as t
   GPU engine and GPU prefill GEMM are opt-in and OFF by default — they corrupt logits
   (image noise, degenerate thinking); the CPU path is the correct one. Numbers, kernel A/B
   and the Qwen4 comparison are in `docs/NEMOCHONK*.md`.
+- Muse-Glimmer-1.5-30B-Uncensored is resident and wired as BF16 ≈55.46 GiB (`mg_*.c`):
+  a dense 52-layer decoder (6656 wide, 32 Q / 2 KV heads, three sliding-window layers
+  then one full-attention NoPE layer) plus a 50-layer ViT-G/14 tower, text+image+video
+  through Chat Completions, Responses, Anthropic Messages and System One, KV snapshot
+  kind 5. Measured on `--backend metal`: ≈65–84 tok/s text prefill (146 tok/s at 692
+  tokens), ≈6.8 tok/s steady decode (`CWICK_MG_GDEC=0` selects the CPU path), and a
+  whole-step Metal decode at ≈90% of the memory bus. Its prompt/answer framing is the
+  checkpoint's own `to=ROLE` record grammar, so the server keeps a Muse segmenter
+  (`muse_stream_segment`); streaming deltas hold an incomplete UTF-8 tail and skip a
+  leading close record, or a CJK character arrives as `◆` and thinking-off answers
+  arrive in one late delta (numbers and the regression test are in `docs/MUSE*.md`).
 - Qwen4-35B-A3B-FP8 runs whole (native FP8 experts + BF16 dense, no pruning or
   requantisation) through all four text interfaces plus System One. Its GPU
   single-step decode — one command buffer, serial encoder, zero-copy activations —
@@ -412,7 +440,7 @@ src/
   moe.c            routing + expert GEMV/GEMM
   sample.c         sampling (t<=0 argmax; top_k → top_p → draw, HF order)
   pfx.c            prefix-cache snapshots (KV checkpoints on disk)
-  models.c         model discovery + served aliases for all thirteen checkpoints
+  models.c         model discovery + served aliases for all fourteen checkpoints
   tokenizer.c      BPE; log.c logging; logcap.c the ring behind /v1/logs
   mem.c / pool.c   memory and the NEON thread pool; prof.c phase timing (CWICK_PROFILE=1)
   metal*.c/.m      Metal kernels and the zero-copy arena
@@ -424,6 +452,10 @@ src/
   wemm_*.c/.h/.m   WeMM Qwen3.5-MoE, prompt/media, ViT, Whisper/Q-Former, native decode
   nc_*.c/.h        NemoChonk-Nano-95B-A7B MoE: MXFP4 experts (NEON), chunked prefill,
                    vision tower, prompt and Tekken tokenizer; device GPU engine opt-in
+  mg_*.c/.h        Muse-Glimmer-1.5-30B dense BF16 decoder + ViT-G/14 tower, to=ROLE
+                   record prompt, whole-step Metal decode (kernels live in q35_shader.c)
+  nc_drafter.c/.h  DFlash2 speculative drafter loader + CPU block-diffusion forward
+                   (--drafter, CWICK_NC_SPEC; opt-in, default off, measured slower)
   h3*.c/.m         MiniMax-H3-Image pipeline
   h3v*.c/.m        MiniMax-H3 video pipeline and MP4 muxing
   music.c/.h       MiniMax-Music3 global/depth LM, flow DiT and Flow-VAE
@@ -439,7 +471,8 @@ web/              console source: index.html / app.js / app.css / login.html
 apps/             five H5 apps (tictactoe, kart, imagegen, teachme, music) + manifest.json
 models/           downloaded checkpoints (gitignored, scanned at startup)
 docs/             architecture, storage, performance, decisions, server, precision,
-                  DeepSeek port, image, realtime and NemoChonk (each in English and Chinese)
+                  DeepSeek port, image, realtime, NemoChonk and Muse-Glimmer
+                  (each in English and Chinese)
 tests/test_cwick.c full regression suite
 tools/            standalone C probes: kernel benchmarks, layer tests, model runners;
                  musicprobe (Music3), wemmprobe and wemmmediaprobe (WeMM)
@@ -570,3 +603,19 @@ step, so a drafter needs > 2.5 tokens per forward on ordinary text to pay.
 - Qwen4's first decode divergence was **small per-layer norm buffers going stale across
   command buffers** and reading back as zero. Keep all 40 layers' norms in one resident
   MTLBuffer (`G.buf_normall`, §194); never rebind them one buffer at a time.
+- Muse's output is a **`to=ROLE` record stream, not a `<think>` marker**: `to=self` is
+  reasoning, `to=user`/`to=commentary` is content, any other recipient is a tool call, and
+  `<|eom|>`/`<|eot|>`/`<|start|>` are framing. `muse_stream_segment` in `server.c` is the
+  only place that knows this; `muse_split_answer` runs the same state machine over a
+  buffered answer so the two paths cannot drift.
+- That segmenter must hold an **incomplete UTF-8 tail** across deltas: byte-level BPE
+  splits one CJK character into two tokens, and the JSON writer turns the half into
+  U+FFFD, which the console shows as `◆` (`标准的◆◆圆曲线`). It must also skip a
+  **leading `<|eom|>`** — thinking off injects
+  `<|eom|><|start|>assistant to=user<|message|>` before the answer, and treating it as a
+  partial header holds the whole answer to the final flush (one late delta, TTFT = full
+  generation). `test_muse_stream_split` pins both; numbers are in `docs/MUSE*.md`.
+- Muse's tokenizer is **Llama-3 byte-level BPE with `ignore_merges`**: decoding appends
+  raw bytes, so never assume one token is one character. Its `to=ROLE` template is the
+  checkpoint's own and is rendered by `mg_prompt.c`; it is not interchangeable with any
+  other backend's template. The KV prefix snapshot is kind 5.
