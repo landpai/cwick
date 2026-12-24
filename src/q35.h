@@ -113,6 +113,7 @@ typedef struct {
     int conv_kernel;         /* 4 */
     int n_lin_layers;        /* 24 */
     int n_full_layers;       /* 8 */
+    int lin_kv_group;        /* value heads per key head: 2 (9B), 1 (2B Ace) */
 
     int attn_gate;           /* 1: q_proj carries a second half for the gate */
     float rms_eps;           /* 1e-6 */
@@ -201,6 +202,10 @@ typedef struct {
 
 typedef struct q35_model {
     q35_config cfg;
+    /* Weight-name prefixes: the LM uses model.language_model for both; a
+     * DiT text encoder uses e.g. prompt_encoder.transformer / prompt_encoder. */
+    char layer_prefix[64];
+    char io_prefix[48];
     cwick_safetensors saf;
     int loaded;
 
@@ -288,6 +293,30 @@ typedef struct q35_model {
     /* Set by q35_model_forward when it runs a planning chunk: the last
      * position's logits are written here. */
     float *logits;
+
+    /* ---- looped transformer (ACE-Music-V1-Flash) ----
+     * A looped checkpoint runs its core layers several times, and the reference
+     * keeps a *separate* DeltaNet/KV state for every logical visit of a core
+     * layer (the weights are shared, the caches are not). `slot_phys[s]` maps a
+     * state slot s to the physical layer whose weights it uses; when NULL the
+     * model is not looped and slot s == physical layer s. `n_state` is the
+     * number of slots (== n_layers when not looped). */
+    int loop_depth;          /* 0 when not looped */
+    int loop_start;          /* first core layer (8 for ACE) */
+    int loop_core;           /* core layer count (8) */
+    int n_state;             /* state-slot count */
+    int *slot_phys;          /* [n_state] physical layer per slot, or NULL */
+    int loop_order_len;      /* n_state when looped */
+    const uint16_t *loop_proj;   /* [dim][dim] bf16 projection */
+    float *loop_scale;       /* [dim] softplus(dt_bias) */
+    float *loop_decay;       /* [dim] exp(-softplus(dt_bias)*exp(log_a)) */
+    float *loop_initial;     /* [rows][dim] f32 per-position base state */
+    int64_t loop_initial_rows;
+    float loop_eps;          /* orthoinj epsilon */
+    float *loop_write;       /* [Q35_CHUNK][dim] per-call scratch */
+    cwick_safetensors loop_saf;   /* lm/loop/weights.safetensors (projection, dt_bias, log_a) */
+    cwick_safetensors istate_saf; /* lm/loop/istate/weights.safetensors (initial_state) */
+    int loop_saf_open, istate_open;
 } q35_model;
 
 /* Fill a cwick_model_spec from config.json (called by model.c so the model
@@ -298,6 +327,18 @@ cwick_status q35_spec_fill(void *root, void *cfg, const char *dir,
 
 int q35_model_open(q35_model *m, const char *root, int max_seq,
                    cwick_error *err);
+
+/* Open a causal Qwen3.5 tower at a custom config node and weight prefixes (a
+ * DiT text encoder: subkey "text_tower", layer_prefix "prompt_encoder.transformer",
+ * io_prefix "prompt_encoder"). The LM path is q35_model_open above. */
+int q35_model_open_enc(q35_model *m, const char *root, const char *cfg_path,
+                       const char *subkey, const char *layer_prefix,
+                       const char *io_prefix, int max_seq, cwick_error *err);
+
+/* Run a causal pass over `n` token ids and write the final-normed hidden state
+ * for every position into hidden[n][dim]. */
+int q35_model_encoder_forward(q35_model *m, const int32_t *ids, int n,
+                              float *hidden, cwick_error *err);
 void q35_model_close(q35_model *m);
 
 /* Run `n` positions starting at absolute `pos`. Writes the logits of the LAST

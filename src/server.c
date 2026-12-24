@@ -265,7 +265,7 @@ typedef struct {
      * between music_model_open() and worker startup. */
     music_model *music;
     char music_dir[CWICK_MODEL_ROOT_MAX];       /* active target, if loaded */
-    char music_dirs[2][CWICK_MODEL_ROOT_MAX];  /* configured/discovered targets */
+    char music_dirs[3][CWICK_MODEL_ROOT_MAX];  /* configured/discovered targets */
     int music_dirs_n;
     music_book mbook;
     pthread_mutex_t music_start_lock;
@@ -7039,9 +7039,12 @@ static const char *srv_music_target_id(server_ctx *srv, int idx) {
         cwick_error_clear(&e);
         json_value *j = cwick_json_parse(text, n, &e);
         const char *mt = j ? cwick_json_str(cwick_json_get(j, "model_type")) : NULL;
+        const char *am = j ? cwick_json_str(cwick_json_get(j, "model")) : NULL;
         bool yue2 = mt && strcmp(mt, "yue2") == 0;
+        bool ace = am && strcmp(am, "ace-music-v1-flash") == 0;
         cwick_json_free(j);
         if (yue2) return MUSIC_YUE2_ID;
+        if (ace) return MUSIC_ACE_ID;
     }
     return MUSIC_SERVED_ID;
 }
@@ -7069,7 +7072,7 @@ static int srv_music_target_find(server_ctx *srv, const char *id) {
 }
 
 static int srv_music_target_add(server_ctx *srv, const char *dir) {
-    if (!dir || !*dir || srv->music_dirs_n >= 2) return -1;
+    if (!dir || !*dir || srv->music_dirs_n >= 3) return -1;
     for (int i = 0; i < srv->music_dirs_n; i++)
         if (strcmp(srv->music_dirs[i], dir) == 0) return i;
     int idx = srv->music_dirs_n;
@@ -7083,8 +7086,10 @@ static int srv_music_target_add(server_ctx *srv, const char *dir) {
 }
 
 static const char *srv_music_backend_name(server_ctx *srv, int idx) {
-    return strcmp(srv_music_target_id(srv, idx), MUSIC_YUE2_ID) == 0
-               ? "yue2" : "music3";
+    const char *id = srv_music_target_id(srv, idx);
+    if (strcmp(id, MUSIC_YUE2_ID) == 0) return "yue2";
+    if (strcmp(id, MUSIC_ACE_ID) == 0) return "ace";
+    return "music3";
 }
 
 static const char *status_text_for(int code) {
@@ -8351,7 +8356,7 @@ static int srv_discover_music_dir(server_ctx *srv, const char *id,
                                  char *msg, size_t msgcap) {
     int idx = srv_music_target_find(srv, id);
     if (idx >= 0) return 200;
-    if (srv->music_dirs_n >= 2 || !srv->hub) {
+    if (srv->music_dirs_n >= 3 || !srv->hub) {
         snprintf(msg, msgcap, "no %s directory configured: pass --music DIR or "
                               "download it into the model library", id);
         return 400;
@@ -8378,7 +8383,8 @@ static int srv_discover_music_dir(server_ctx *srv, const char *id,
 static int srv_switch_music(server_ctx *srv, const char *id, char *msg, size_t msgcap,
                             bool *already, bool reserve) {
     if (already) *already = false;
-    if (strcmp(id, MUSIC_SERVED_ID) != 0 && strcmp(id, MUSIC_YUE2_ID) != 0) {
+    if (strcmp(id, MUSIC_SERVED_ID) != 0 && strcmp(id, MUSIC_YUE2_ID) != 0 &&
+        strcmp(id, MUSIC_ACE_ID) != 0) {
         snprintf(msg, msgcap, "unsupported music model '%s'", id);
         return 400;
     }
@@ -10655,7 +10661,9 @@ static unsigned char *music_copy_job_reference(server_ctx *srv, const char *task
 
 static double music_phase_progress(const char *phase, double frac) {
     double base = 0.0, span = 0.05;
-    if (strcmp(phase, MUSIC_PHASE_TOKENIZE) == 0) { base = 0.05; span = 0.05; }
+    if (strcmp(phase, MUSIC_PHASE_LOAD) == 0) { base = 0.00; span = 0.01; }
+    else if (strcmp(phase, MUSIC_PHASE_PLAN) == 0) { base = 0.01; span = 0.04; }
+    else if (strcmp(phase, MUSIC_PHASE_TOKENIZE) == 0) { base = 0.05; span = 0.05; }
     else if (strcmp(phase, MUSIC_PHASE_REFERENCE) == 0) { base = 0.10; span = 0.10; }
     else if (strcmp(phase, MUSIC_PHASE_GLOBAL) == 0) { base = 0.20; span = 0.15; }
     else if (strcmp(phase, MUSIC_PHASE_DEPTH) == 0) { base = 0.35; span = 0.15; }
@@ -11154,11 +11162,13 @@ static int srv_music_route(server_ctx *srv, int fd, const http_req *req,
                                       : (srv->music_dirs_n > 0
                                          ? srv_music_target_id(srv, 0) : MUSIC_SERVED_ID));
         if (strcmp(selected_model, MUSIC_SERVED_ID) != 0 &&
-            strcmp(selected_model, MUSIC_YUE2_ID) != 0) {
+            strcmp(selected_model, MUSIC_YUE2_ID) != 0 &&
+            strcmp(selected_model, MUSIC_ACE_ID) != 0) {
             cwick_json_free(root);
             return music_send_error(fd, 400, "unsupported music model");
         }
         bool is_yue2 = strcmp(selected_model, MUSIC_YUE2_ID) == 0;
+        bool is_ace = strcmp(selected_model, MUSIC_ACE_ID) == 0;
         char selected_model_buf[64];
         snprintf(selected_model_buf, sizeof(selected_model_buf), "%s", selected_model);
         selected_model = selected_model_buf;
@@ -11182,7 +11192,7 @@ static int srv_music_route(server_ctx *srv, int fd, const http_req *req,
         const char *const audio_id_names[] = {"audioId"};
         const char *style = NULL, *title = NULL;
         double duration = is_yue2 ? 0.0 : 15.0, seed_d = 0.0;
-        double steps_d = is_yue2 ? 32.0 : MUSIC_DEFAULT_STEPS;
+        double steps_d = is_yue2 ? 32.0 : (is_ace ? 50.0 : MUSIC_DEFAULT_STEPS);
         double cfg_d = is_yue2 ? 1.0 : 1.7, ar_cfg_d = 1.5, temperature_d = 1.0;
         double topk_d = 50.0, ar_topk_d = 50.0, audio_weight_d = 0.85;
         bool custom_mode = false, instrumental = false;
@@ -11310,6 +11320,24 @@ static int srv_music_route(server_ctx *srv, int fd, const http_req *req,
             }
             if (valid && (task_s && strcmp(task_s, "cover") == 0)) {
                 snprintf(err, sizeof(err), "cover is not supported by YuE2");
+                valid = false;
+            }
+        }
+        if (valid && is_ace) {
+            static const char *const ace_unsupported[] = {
+                "audio", "reference", "reference_audio", "audio_url", "uploadUrl",
+                "taskId", "audioId"
+            };
+            for (size_t i = 0; valid && i < sizeof(ace_unsupported) / sizeof(ace_unsupported[0]); i++) {
+                json_value *v = cwick_json_get(root, ace_unsupported[i]);
+                if (v && v->kind != JSON_NULL) {
+                    snprintf(err, sizeof(err), "%s is not supported by ACE-Music-V1-Flash",
+                             ace_unsupported[i]);
+                    valid = false;
+                }
+            }
+            if (valid && task_s && strcmp(task_s, "cover") == 0) {
+                snprintf(err, sizeof(err), "cover is not supported by ACE-Music-V1-Flash");
                 valid = false;
             }
         }
@@ -11524,14 +11552,15 @@ static int srv_music_route(server_ctx *srv, int fd, const http_req *req,
         j->title = title_copy;
         j->style = style_copy;
         snprintf(j->model, sizeof(j->model), "%s", selected_model);
-        snprintf(j->backend, sizeof(j->backend), "%s", is_yue2 ? "yue2" : "music3");
+        snprintf(j->backend, sizeof(j->backend), "%s",
+                 is_yue2 ? "yue2" : is_ace ? "ace" : "music3");
         snprintf(j->cot, sizeof(j->cot), "%s", is_yue2 ? cot_s : "off");
         j->abc = abc_copy;
         j->abc_sampling_json = abc_sampling_json;
         j->semantic_sampling_json = semantic_sampling_json;
         j->abc_sampling = abc_sampling;
         j->semantic_sampling = semantic_sampling;
-        j->output_rate = is_yue2 ? 48000 : MUSIC_SAMPLE_RATE;
+        j->output_rate = (is_yue2 || is_ace) ? 48000 : MUSIC_SAMPLE_RATE;
         j->task = task;
         j->seconds = (int)duration;
         j->seed = (uint64_t)seed_d;
@@ -12087,7 +12116,8 @@ static void handle_client(server_ctx *srv, int fd, uint64_t rid) {
             DONE(vst);
         }
 
-        if (strcmp(wanted, MUSIC_SERVED_ID) == 0 || strcmp(wanted, MUSIC_YUE2_ID) == 0) {
+        if (strcmp(wanted, MUSIC_SERVED_ID) == 0 || strcmp(wanted, MUSIC_YUE2_ID) == 0 ||
+            strcmp(wanted, MUSIC_ACE_ID) == 0) {
             char msg[512];
             bool already = false;
             int mst = srv_switch_music(srv, wanted, msg, sizeof(msg), &already, false);
@@ -13215,11 +13245,13 @@ cwick_status cwick_server_run(cwick_engine *eng, const cwick_server_options *opt
         /* A downloaded music pipeline has no config.json for the text scanner.
          * Resolve its fixed served id once so /v1/models and /v1/config advertise
          * it even before the first lazy open; the weights remain unloaded. */
-        if (srv.music_dirs_n < 2) {
+        if (srv.music_dirs_n < 3) {
             char music_msg[256];
             if (srv_music_target_find(&srv, MUSIC_SERVED_ID) < 0)
                 (void)srv_discover_music_dir(&srv, MUSIC_SERVED_ID, music_msg, sizeof(music_msg));
-            if (srv.music_dirs_n < 2 && srv_music_target_find(&srv, MUSIC_YUE2_ID) < 0)
+            if (srv.music_dirs_n < 3 && srv_music_target_find(&srv, MUSIC_ACE_ID) < 0)
+                (void)srv_discover_music_dir(&srv, MUSIC_ACE_ID, music_msg, sizeof(music_msg));
+            if (srv.music_dirs_n < 3 && srv_music_target_find(&srv, MUSIC_YUE2_ID) < 0)
                 (void)srv_discover_music_dir(&srv, MUSIC_YUE2_ID, music_msg, sizeof(music_msg));
         }
         if (srv.hub && srv.models_dirs_n < 8) {

@@ -335,16 +335,28 @@ pause/resume/retry/cancel, `.incomplete` files resumed with a `Range` request, 6
 sizes throughout, and a read-only catalog search. Its five endpoints answer before the
 generation slot, so a 400 GiB download never blocks a chat request.
 
-App5 (`apps/music/`) is an H5 client over two resident paths. WeMM expands a topic or
+App5 (`apps/music/`) is an H5 client over the shared resident slot. WeMM expands a topic or
 analyzes uploaded reference audio into a duration-aware Structured Caption and, in vocal
-mode, original lyrics. The selected MiniMax-Music3 or YuE2-3B backend then generates the
-track through `/v1/generate`. Because the resident slot is single, the app switches models
-explicitly between captioning, generation and review. YuE2 vocal jobs carry explicit ABC;
-instrumental jobs use `cot:"off"`. After generation it switches back to WeMM: System One
-reads clean, coherent and pleasant probabilities from the generated audio, and vocal jobs
-also require audible-vocal presence. A chat request supplies a written quality summary and
-correction suggestion. Review failure leaves the generated artifact available; applying a
-suggestion updates the caption but requires a manual new submission.
+mode, original lyrics. The selected MiniMax-Music3, YuE2-3B or ACE-Music-V1-Flash backend
+then generates the track through `/v1/generate`. Because the resident slot is single, the
+app switches models explicitly between captioning, generation and review. YuE2 vocal jobs
+carry explicit ABC; instrumental jobs use `cot:"off"`. ACE jobs are text-to-music only
+(cover and reference-audio requests are refused). After generation it switches back to
+WeMM: System One reads clean, coherent and pleasant probabilities from the generated
+audio, and vocal jobs also require audible-vocal presence. A chat request supplies a
+written quality summary and correction suggestion. Review failure leaves the generated
+artifact available; applying a suggestion updates the caption but requires a manual new
+submission.
+
+The ACE-Music-V1-Flash pipeline is split into `ace_lm.c` (looped Qwen3.5-2B language
+model: a plan stage then music tokens at 25 per second, with the checkpoint's per-stage
+sampling), `ace_dit.c` (three 24-layer text/audio/refiner towers, 18 refiner tensors on
+layers 18–23 and a flow solver integrating the Euler ODE) and `ace_decoder.c` (folded
+2×2/3×3 upsampling convolutions, a centred 4096/480 STFT head and inverse STFT to 48 kHz
+stereo). `music.c` orchestrates the stages, maps them to `/v1/generate` phases (`load` /
+`plan` / `global_lm` / `tokenize` / `flow` / `vocoder` / `wav`) and reports per-stage
+timing. Weights stay BF16; the DiT is wired resident while the LM, text encoders and
+decoder stay mapped.
 
 The YuE2 pipeline is split into `yue2_text.m` (tokenizer, phase masks and request-local
 sampling), `yue2_model.c` (28-layer MoT with separate AR/NAR branches and midpoint flow

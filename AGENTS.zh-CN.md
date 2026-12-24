@@ -8,16 +8,16 @@
 
 ## 1. 项目是什么
 
-CWICK 在 Apple Silicon Mac 上实现了 **十四个 checkpoint**：九个文本/多模态模型
+CWICK 在 Apple Silicon Mac 上实现了 **十五个 checkpoint**：九个文本/多模态模型
 （GLM-5.3-flash、DeepSeek-V4.1-Flash-1017、MiniMax-M3.1-Flash、Qwen3.5-9B、
 Qwen4-35B-A3B-FP8、Inkling-2-Mini、WeMM-Video-35BA3B、NemoChonk-Nano-95B-A7B-Uncensored、Muse-Glimmer-1.5-30B-Uncensored）
-和五条生成/语音管线（MiniMax-H3-Image、
-MiniMax-H3、MiniMax-Music3、YuE2-3B、Sophon-Realtime-32B-Tag）。一个 C 二进制按发布原样读
+和六条生成/语音管线（MiniMax-H3-Image、
+MiniMax-H3、MiniMax-Music3、YuE2-3B、ACE-Music-V1-Flash、Sophon-Realtime-32B-Tag）。一个 C 二进制按发布原样读
 checkpoint，不在运行时转换、不剪枝，内置 OpenAI 兼容服务端、单页控制台、模型库和五个
 H5 应用。
 大型文本模型的权重留在 SSD 上流式读，稠密及较小的多模态模型整份常驻。
 
-**十四个 checkpoint 同一时刻只常驻一个模型。** 文本/多模态 checkpoint 整份运行：
+**十五个 checkpoint 同一时刻只常驻一个模型。** 文本/多模态 checkpoint 整份运行：
 不剪枝、不降 top-k、不降精度。常驻模型可通过 OpenAI 兼容 API 使用；启用 `--jev` 后还可
 调用 `POST /v1/systemone`，从一次 prefill 的分布里读出类型化决策，不做 decode。图像、
 视频、音乐和语音管线共用同一常驻槽位，加载前先释放前一个模型。
@@ -43,7 +43,7 @@ prefill ≈34–45 tok/s（490 token 的 prompt ≈13.6 s），瓶颈是 CPU 上
   （`Makefile:15-19`）。不引入第三方库、不用 Python、没有运行时权重转换步骤；
   Music3 使用预处理后的 checkpoint 布局。一次性验证工具也写纯 C（`tools/*.c`），
   shell 只负责驱动编译与运行。
-- **十四条 checkpoint 路径**：九个文本/多模态后端和五条生成/语音管线共享进程、采样器和
+- **十五条 checkpoint 路径**：九个文本/多模态后端和六条生成/语音管线共享进程、采样器和
   服务器。同一时刻只常驻一个 checkpoint 或管线；切换时先释放旧模型再加载新模型。
   各自持有加载器、前向路径及 prompt 或请求契约。加一个是「再加一条」，不是重写已有路径。
   - GLM-5.3-flash：`spine.c`（常驻权重/内存计划）、`engine.c`（请求→prefill/decode）、
@@ -134,8 +134,9 @@ prefill ≈34–45 tok/s（490 token 的 prompt ≈13.6 s），瓶颈是 CPU 上
   - 生成/语音：MiniMax-H3-Image（`h3*.c/.m`，`/v1/images/generations` 与
     `/v1/images/edits`）、MiniMax-H3（`h3v*.c/.m`，`/v1/videos`）、MiniMax-Music3
     （`music.c`，`/v1/generate`）、YuE2-3B（`yue2*.c/.m`，`/v1/generate`）、
-    Sophon-Realtime-32B-Tag（`rt_*.c`，`/v1/realtime`）。它们与八个文本/多模态后端
-    共用同一单常驻槽位。
+    ACE-Music-V1-Flash（`music.c` 后面的 `ace_lm.c` / `ace_dit.c` / `ace_decoder.c`，
+    `/v1/generate`）与 Sophon-Realtime-32B-Tag（`rt_*.c`，`/v1/realtime`）。它们与
+    九个文本/多模态后端共用同一单常驻槽位。
   接一个新 checkpoint = 新加载器 + 所需反量化 + 新 prompt 或请求契约 + 新内核，
   **不是改一个 config**。
 - **质量铁律**：top-k 取 checkpoint 自己的 `num_experts_per_token`，专家不剪、
@@ -149,12 +150,12 @@ prefill ≈34–45 tok/s（490 token 的 prompt ≈13.6 s），瓶颈是 CPU 上
 
 ### ✅ 已落地
 
-- 十四个 checkpoint 已端到端接通：九个文本/多模态后端（GLM、DeepSeek、MiniMax-M3.1、
+- 十五个 checkpoint 已端到端接通：九个文本/多模态后端（GLM、DeepSeek、MiniMax-M3.1、
   Qwen3.5-9B、Qwen4-35B-A3B-FP8、Inkling-2-Mini、WeMM-Video-35BA3B、
   NemoChonk-Nano-95B-A7B-Uncensored、Muse-Glimmer-1.5-30B-Uncensored）加
   MiniMax-H3-Image、MiniMax-H3、
-  MiniMax-Music3、YuE2-3B、Sophon-Realtime-32B-Tag。都走 `/v1/models` 和同一套校验后切换路径，
-  同一时刻只常驻一个。DeepSeek 在已验证链路中逐位一致；GLM 走 `doctor` 结构校验
+  MiniMax-Music3、YuE2-3B、ACE-Music-V1-Flash、Sophon-Realtime-32B-Tag。都走
+  `/v1/models` 和同一套校验后切换路径，同一时刻只常驻一个。DeepSeek 在已验证链路中逐位一致；GLM 走 `doctor` 结构校验
   （见 `docs/PRECISION*.md`）。
 - Inkling-2-Mini 走 Metal：完整循环模型与视觉塔常驻并 wired，Chat Completions、
   Responses、Anthropic Messages 和 `/v1/systemone` 支持文本/图像理解，支持流式/
@@ -199,14 +200,31 @@ prefill ≈34–45 tok/s（490 token 的 prompt ≈13.6 s），瓶颈是 CPU 上
 - 内置 Web 输入区支持多张本地图片、多个音频和视频，使用有容量上限的 IndexedDB
   保存 blob，并按顺序在 Chat Completions、Responses、Anthropic Messages 中回放。
   System One 接收有序媒体数组，也可提交带问题和选项的仅含图片选择题。
-- MiniMax-Music3、YuE2-3B 与 App5（`apps/music/`）支持纯音乐和带人声生成。源音频先由
-  WeMM 生成时长感知的 Structured Caption，随后单常驻槽位切到所选音乐模型。Music3 的
-  两种模式均有已验收的 10 s 产物；固定样本 YuE2 10 s 纯音乐为 100 分，带人声为 99 分
-  （人声存在概率 0.9994）。生成音频交给 WeMM System One 质量门禁（clean /
-  coherent / pleasant，目标 90 分）回评，建议只用于改写描述，不自动重生成。带人声任务
-  还必须通过可听人声存在性检查。RVQ depth active-row QKV workspace bug 已修复：残差流
-  保留八 codebook stride，打包 QKV/MLP workspace 使用 `B*n`；旧布局会让前六个 residual
-  codebook 读到零 V。一致性为 hidden 0.9999915 / logits 0.9999950。
+- MiniMax-Music3、YuE2-3B、ACE-Music-V1-Flash 与 App5（`apps/music/`）支持纯音乐和带
+  人声生成。源音频先由 WeMM 生成时长感知的 Structured Caption，随后单常驻槽位切到所选
+  音乐模型。App5 默认选择 ACE（50 步），实时显示 `plan` / `global_lm` / `flow` /
+  `vocoder` 进度、在线播放与下载。Music3 的两种模式均有已验收的 10 s 产物；固定样本
+  YuE2 10 s 纯音乐为 100 分，带人声为 99 分（人声存在概率 0.9994）。生成音频交给 WeMM
+  System One 质量门禁（clean / coherent / pleasant 加人声存在性，目标 **99** 分）回评，
+  建议只用于改写描述，不自动重生成。带人声任务还必须通过可听人声存在性检查（≥ 0.5）。
+  RVQ depth active-row QKV workspace bug 已修复：残差流保留八 codebook stride，打包
+  QKV/MLP workspace 使用 `B*n`；旧布局会让前六个 residual codebook 读到零 V。一致性为
+  hidden 0.9999915 / logits 0.9999950。
+- ACE-Music-V1-Flash（`music.c` 后面的 `ace_lm.c` / `ace_dit.c` / `ace_decoder.c`）是经
+  `/v1/generate` 接通的三段式 C 管线：循环 Qwen3.5-2B LM（24 层，18 线性注意力 + 6
+  全注意力，循环深度 2）写出规划并按 25 帧/秒生成最多 4500 个音乐 token；两个 24 层
+  Qwen3.5 文本塔编码描述与定时歌词；24 层 DiT（三塔、18–23 层上的 18 个 refiner
+  张量、flow head）以分块 Accelerate BLAS GEMM 与按头并行注意力执行 50 步 Euler；
+  decoder 把转置卷积折叠成 2×2/3×3 相位核，再逆变换 4096/480 居中 STFT 输出 48 kHz
+  立体声 PCM。权重保持 BF16，DiT 权重 wired 常驻（5.47 GiB）；逐层帧嵌入与循环状态在
+  加载时校验。经 App5（`input/sample.mp3`，请求 180 秒带人声、50 步、seed 20260101）
+  的验收运行生成耗时 991.94 秒（16.53 分钟）：规划 15.18 秒 + 全局 LM 204.98 秒
+  （4120 token，20.1 tok/s）+ 分词/编码 1.78 秒 + DiT flow 611.09 秒（6 窗口 × 50 步）
+  + 解码器 174.07 秒 + WAV 0.02 秒。LM 在 4120/4500 token 提前结束，所以 WAV 为
+  164.8 秒（48 kHz 立体声、削波样本 0、峰值 -1.19 dBFS）；热切到 WeMM 用 21.8 秒，
+  System One 回评得 **99** 分（clean 0.9687、coherent 0.9984、pleasant 0.9966、
+  vocals 0.9998；耗时 287.7 秒），首版描述为 98 分（1126.06 秒、180.000 秒、
+  clean 0.9592）。
 - YuE2-3B（`yue2*.c/.m`）保持 BF16 MoT 权重与 FP32 激活/VAE，AR 与双向 NAR 使用独立
   cache，输出精确时长的 48 kHz stereo WAV。NAR 遵循发布协议 chunk 公式，使用连续
   K/V 行与并行 softmax 的 FP32 Accelerate attention；固定 10 秒纯音乐复测耗时
@@ -219,7 +237,7 @@ prefill ≈34–45 tok/s（490 token 的 prompt ≈13.6 s），瓶颈是 CPU 上
   最终单次 180 秒人声耗时 24.81 分钟、削顶 0，WeMM 100 分、人声存在概率 0.9999；
   详细回评指出结尾硬切，尾奏时机仍在迭代。
   配套 decoder 从 `CWICK_YUE2_VAE` 或 `../YuE2-Vae` 解析；
-  两个音乐目标都由 `/v1/config` 列出，并共用校验后单常驻切换闸门。
+  三个音乐目标都由 `/v1/config` 列出，并共用校验后单常驻切换闸门。
 - Realtime 语音（`--rt`，`Sophon-Realtime-32B-Tag`）：WebSocket `/v1/realtime`，
   音频前端 + 64 层 thinker + talker/flow/HiFT，流式 PCM16 回复并逐轮给耗时；
   Metal 实机端到端验证（53 个音频 delta / 10.44 s 非静音语音，热轮 prefill
@@ -308,7 +326,7 @@ prefill ≈34–45 tok/s（490 token 的 prompt ≈13.6 s），瓶颈是 CPU 上
 - `apps/` 下有五个 H5 应用：井字棋（人先手，问「哪格赢的概率最大」，右侧栏画出各格
   读数）、3D 卡丁车（莫比乌斯环，实时洗牌的 12 选 1 决策以难度最大为目标，右侧栏是
   路障与车身统计）、imagegen（图像生成/编辑）、teachme（实时语音）、music
-  （App5：Music3 + WeMM 描述/回评）。井字棋和卡丁车各自一个 sqlite（`store.c`，
+  （App5：ACE / Music3 / YuE2 + WeMM 描述/回评）。井字棋和卡丁车各自一个 sqlite（`store.c`，
   `--store DIR`，默认 `~/.cwick/apps`），都通过 `/v1/systemone` 决策；状态在服务端
   而不是 localStorage。
 - 模型库（`hub.c`）：权重落 `./models/<owner>/<name>/`，`.incomplete` + Range 断点续传，
@@ -362,7 +380,7 @@ src/
   moe.c            路由 + 专家 GEMV/GEMM
   sample.c         采样（t<=0 argmax；top_k → top_p → 抽样，HF 顺序）
   pfx.c            前缀缓存快照（磁盘 KV checkpoint）
-  models.c         十四个 checkpoint 的模型发现 + 对外别名
+  models.c         十五个 checkpoint 的模型发现 + 对外别名
   tokenizer.c      BPE；log.c 日志；logcap.c 环形缓冲（/v1/logs）
   mem.c / pool.c   内存与 NEON 线程池；prof.c 分相计时（CWICK_PROFILE=1）
   metal*.c/.m      Metal 内核与零拷贝 arena
@@ -380,8 +398,11 @@ src/
                    to=ROLE 记录 prompt、整步 Metal decode（kernel 在 q35_shader.c）
   h3*.c/.m         MiniMax-H3-Image 管线
   h3v*.c/.m        MiniMax-H3 视频管线与 MP4 封装
-  music.c/.h       MiniMax-Music3 global/depth LM、flow DiT 与 Flow-VAE
+  music.c/.h       MiniMax-Music3 global/depth LM、flow DiT 与 Flow-VAE，以及 ACE 门面
   yue2*.c/.h/.m    YuE2-3B tokenizer/sampler、MoT AR/NAR、flow matching 与 Oobleck VAE
+  ace_lm.c/.h      ACE 循环 Qwen3.5-2B prompt、plan/music 阶段与采样
+  ace_dit.c/.h     ACE 文本塔、音频/refiner 塔与 flow 求解器
+  ace_decoder.c/.h ACE 折叠卷积 decoder 与逆 STFT
   rt_*.c/.h        Sophon 实时音频前端、thinker、talker、flow 与 HiFT
   jev.c            决策端点：按家族选 prompt 语法、字母读出、请求内共享前缀
   hub.c            模型库：可续传下载（libcurl）+ 目录检索
@@ -396,7 +417,7 @@ docs/             架构、存储、性能、决策、服务端、精度、DeepS
 tests/test_cwick.c 完整回归套件
 tools/            独立 C 探针：内核基准、分层测试、模型运行器；
                  musicprobe（Music3）、wemmprobe 与 wemmmediaprobe（WeMM）
-start.sh          推荐入口：前缀缓存 + web + 局域网 + 八个文本/模型别名 + 四条管线目录
+start.sh          推荐入口：前缀缓存 + web + 局域网 + 八个文本/模型别名 + 五组管线目录
                   + 密码
 ```
 

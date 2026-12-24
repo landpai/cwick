@@ -43,6 +43,9 @@
 #include "../src/h3v_gpu.h"
 #include "../src/h3v_internal.h"
 #include "../src/music.h"
+#include "../src/ace_decoder.h"
+#include "../src/ace_lm.h"
+#include "../src/ace_dit.h"
 #include "../src/metrics.h"
 #include "../src/rt_realtime.h"
 #include "../src/rt_vad.h"
@@ -5638,7 +5641,7 @@ static void test_webui(void) {
           strstr((const char *)musicjs->data, "input_audio") != NULL &&
           strstr((const char *)musicjs->data, "generateAudioCaption") != NULL &&
           strstr((const char *)musicjs->data, "reviewGeneratedAudio") != NULL &&
-          strstr((const char *)musicjs->data, "QUALITY_TARGET = 90") != NULL &&
+          strstr((const char *)musicjs->data, "QUALITY_TARGET = 99") != NULL &&
           strstr((const char *)musicjs->data, "wavObjectiveStats") != NULL &&
           strstr((const char *)musicjs->data, "Do not invent defects") != NULL &&
           strstr((const char *)musicjs->data, "${seconds}-second") != NULL &&
@@ -5678,7 +5681,7 @@ static void test_webui(void) {
           strstr((const char *)musichtml->data, "id=\"analyzeAudio\"") != NULL &&
           strstr((const char *)musichtml->data, "id=\"qualityPanel\"") != NULL &&
           strstr((const char *)musichtml->data, "id=\"qualityBtn\"") != NULL &&
-          strstr((const char *)musichtml->data, "目标 90") != NULL &&
+          strstr((const char *)musichtml->data, "目标 99") != NULL &&
           strstr((const char *)musichtml->data, "id=\"playbackNote\"") != NULL &&
           strstr((const char *)musichtml->data, "id=\"formatLyrics\"") == NULL &&
           strstr((const char *)musichtml->data, "id=\"lyrics\"") != NULL &&
@@ -5712,8 +5715,15 @@ static void test_webui(void) {
           "webui: the music app switches YuE2 and requires audible vocals for vocal jobs");
     CHECK(musichtml &&
           strstr((const char *)musichtml->data, "id=\"musicModel\"") != NULL &&
-          strstr((const char *)musichtml->data, "YuE2-3B") != NULL,
-          "webui: the music app exposes the YuE2 model selector");
+          strstr((const char *)musichtml->data, "YuE2-3B") != NULL &&
+          strstr((const char *)musichtml->data, "ACE-Music-V1-Flash") != NULL,
+          "webui: the music app exposes the YuE2 and ACE model selectors");
+    CHECK(musicjs &&
+          strstr((const char *)musicjs->data, "const ACE_ID") != NULL &&
+          strstr((const char *)musicjs->data, "ACE_ID) return 10") != NULL &&
+          strstr((const char *)musicjs->data, "plan: '音乐规划'") != NULL &&
+          strstr((const char *)musicjs->data, "ace flow") != NULL,
+          "webui: the music app selects ACE with 15 steps and live plan progress");
 
     const cwick_webui_blob *login = cwick_webui_lookup("/login");
     const cwick_webui_blob *login2 = cwick_webui_lookup("/login.html");
@@ -6877,6 +6887,10 @@ static void test_music_contract(void) {
     CHECK(yue2_pipeline_selftest(), "yue2: WAV writer invariants");
     CHECK(yue2_vae_selftest(), "yue2: VAE length, SnakeBeta and weight-norm invariants");
     CHECK(music_conv_selftest(), "music: strided convolution places every kernel tap correctly");
+    CHECK(ace_istft_selftest(), "ace: inverse STFT reproduces a windowed interior signal");
+    CHECK(ace_lm_selftest(), "ace: prompt/lyric framing, plan duration rewrite and language fallback");
+    CHECK(ace_dit_selftest(), "ace: Threefry noise prefix, streaming timeline and AB3 weights");
+    CHECK(music_ace_audio_selftest(), "ace: K-weighted track gain and 24-bit 48 kHz WAV export");
     CHECK(music_latent_frames_selftest(), "music: zero AR offset maps to zero latent offset");
     CHECK(music_audio_valid_selftest(), "music: non-finite and digital-silence output are rejected");
     CHECK(music_flow_layout_selftest(), "music: conditional batch copy stays inside the two-row latent buffer");

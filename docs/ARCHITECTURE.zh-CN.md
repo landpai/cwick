@@ -294,13 +294,22 @@ prefill 之前被移出队列。详见 [SERVER.zh-CN.md](SERVER.zh-CN.md)。
 用 `Range` 续传的 `.incomplete` 文件、全程 64 位尺寸、只读的目录检索。五个端点都在
 生成槽位之前应答，所以一个 400 GiB 的下载不会挡住聊天请求。
 
-App5（`apps/music/`）是建立在两条常驻路径上的 H5 客户端。WeMM 把主题或上传的参考音频
+App5（`apps/music/`）是建立在共享常驻槽位上的 H5 客户端。WeMM 把主题或上传的参考音频
 展开成按时长设计的 Structured Caption，带人声模式还会生成原创歌词。随后由所选的
-MiniMax-Music3 或 YuE2-3B 后端通过 `/v1/generate` 生成曲目。由于常驻槽位只有一个，
+MiniMax-Music3、YuE2-3B 或 ACE-Music-V1-Flash 后端通过 `/v1/generate` 生成曲目。由于常驻槽位只有一个，
 应用在写描述、生成与回评之间显式切换模型。YuE2 带人声任务附带显式 ABC，纯音乐任务
-使用 `cot:"off"`。生成完成后切回 WeMM：System One 从生成音频读取 clean、coherent、
+使用 `cot:"off"`。ACE 任务只支持文本生成音乐（cover 与参考音频请求会被拒绝）。
+生成完成后切回 WeMM：System One 从生成音频读取 clean、coherent、
 pleasant 概率，带人声任务还要求可听人声存在；chat 请求提供书面质量摘要与修正建议。
 回评失败不影响成品；应用建议只更新 caption，再次生成必须手动提交。
+
+ACE-Music-V1-Flash 管线分为 `ace_lm.c`（循环 Qwen3.5-2B 语言模型：plan 阶段后每秒 25 个
+music token，使用 checkpoint 自带的逐阶段采样）、`ace_dit.c`（三座 24 层文本/音频/refiner
+塔，18 个 refiner 张量位于 18–23 层，以及用 Euler ODE 积分的 flow 求解器）和
+`ace_decoder.c`（折叠的 2×2/3×3 上采样卷积、居中的 4096/480 STFT 头与逆 STFT 输出
+48 kHz 立体声）。`music.c` 编排各阶段，映射到 `/v1/generate` 进度阶段（`load` / `plan` /
+`global_lm` / `tokenize` / `flow` / `vocoder` / `wav`）并汇报逐阶段计时。权重保持 BF16；
+DiT 锁为常驻 wired，LM、文本编码器与 decoder 保持映射。
 
 YuE2 管线分为 `yue2_text.m`（tokenizer、阶段掩码与请求局部采样）、`yue2_model.c`
 （28 层 MoT、独立 AR/NAR 分支与 midpoint flow matching）和 `yue2_vae.c`（FP32 Oobleck

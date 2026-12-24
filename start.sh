@@ -39,6 +39,10 @@
 # once in the auth: startup line. HTTP only; use a trusted Wi-Fi or a TLS proxy.
 cd "$(dirname "$0")" || exit 1
 
+# The music model the server pre-registers for /v1/generate. MiniMax-Music3,
+# YuE2-3B and ACE-Music-V1-Flash are all hot-switchable from the settings page.
+MUSIC_DIR=./models/m-a-p/YuE2-3B
+
 case "$1" in
     glm|glm-5.3-flash)
         ROOT=./models/zai-org/GLM-5.3-Flash
@@ -103,8 +107,16 @@ case "$1" in
         CTX=131072 ;;
     yue2|music)
         # Keep WeMM resident for App5 source-audio captioning and quality review;
-        # both music backends are registered for lazy hot switching.
+        # all music backends are registered for lazy hot switching.
         ROOT=./models/m-a-p/
+        MUSIC_DIR=./models/m-a-p/YuE2-3B
+        CTX=500000 ;;
+    ace|ace-music|ACE-Music-V1-Flash|ace-music-v1-flash)
+        # Keep WeMM resident for App5 source-audio captioning and quality review;
+        # ACE-Music-V1-Flash (looped Qwen3.5-2B LM + DiT + audio decoder) is
+        # registered for lazy hot switching on the first /v1/generate call.
+        ROOT=./models/tencent/WeMM-Video-35BA3B
+        MUSIC_DIR=./models/ACE-Music/ACE-Music-V1-Flash
         CTX=500000 ;;
     ""|ds|deepseek|deepSeek-v4.1-flash-1017)
         ROOT=./models/deepseek-ai/DeepSeek-V4.1-Flash-1017
@@ -117,12 +129,15 @@ esac
 # NemoChonk's GPU engine (device GDP mixer / GPU prefill GEMM) corrupts logits
 # -- with it on, "你好" thinks itself into a numbered-heading / Persian document.
 # It is opt-in in code; do NOT re-enable it here. The CPU path is the correct one.
+# ACE-Music DiT flow runs its BF16 GEMMs on Metal by default, in <=384-row
+# chunks (a single 768-row window is mis-computed by the GPU kernel); this takes
+# a 3-minute song from ~50 min of flow to ~6 min. Set ACE_GEMM_GPU=0 to force CPU.
 CWICK_SEED=42  ./cwick serve --root "$ROOT" --host 0.0.0.0 --lan --web --jev --port 8001 \
     --verbose --backend metal --trace \
     --rt ./models/adventists-ai/Sophon-Realtime-32B-Tag \
     --img ./models/MiniMaxAI/MiniMax-H3-Image \
     --videos ./models/MiniMaxAI/MiniMax-H3 \
-    --music ./models/m-a-p/YuE2-3B \
+    --music "$MUSIC_DIR" \
     --context "$CTX"  --max-tokens 50000 --warmup 32 \
     --prefix-cache-dir ./pfxcache --password "${CWICK_PASSWORD:-cwick-local}" \
     --store ./dbs/  \

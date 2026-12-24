@@ -1910,11 +1910,11 @@ typedef struct cwick_server_options {
      * /v1/realtime serves it; the text endpoints answer 503 until a switch
      * back to a text checkpoint. */
     const char *realtime_dir;
-    /* Music targets (--music, repeatable up to twice). The first entry is the
+    /* Music targets (--music, repeatable up to three times). The first entry is the
      * legacy music_dir default; CWICK_MUSIC_MODEL supplies it when no flag was
      * given. Both targets share one lazy music_model and one resident slot. */
     const char *music_dir;
-    const char *music_dirs[2];
+    const char *music_dirs[3];
     int music_dirs_n;
     /* The --root the operator launched with, kept so the catalog can still
      * offer it as a switch-back target when no text engine was built (a

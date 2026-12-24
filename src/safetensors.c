@@ -369,11 +369,12 @@ cwick_status cwick_safetensors_open(const char *root, cwick_safetensors *saf,
              * map is enough to open it the same way. */
             /* `save_pretrained` also writes the unsplit weight file under the
              * component's own name, so probe both spellings before giving up. */
-            static const char *single_names[2] = {"model.safetensors",
-                                                 "diffusion_pytorch_model.safetensors"};
+            static const char *single_names[3] = {"model.safetensors",
+                                                 "diffusion_pytorch_model.safetensors",
+                                                 "weights.safetensors"};
             const char *hit = NULL;
             char single[1152];
-            for (int i = 0; i < 2 && !hit; i++) {
+            for (int i = 0; i < 3 && !hit; i++) {
                 cwick_path_join(single, sizeof(single), root, single_names[i]);
                 FILE *probe = fopen(single, "rb");
                 if (probe) { fclose(probe); hit = single_names[i]; }

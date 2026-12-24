@@ -11,17 +11,18 @@ Deep documentation lives in `docs/`, where every page has an English `X.md` and 
 
 ## 1. What this is
 
-CWICK implements **fourteen checkpoints** on Apple Silicon Macs: nine text/multimodal models
+CWICK implements **fifteen checkpoints** on Apple Silicon Macs: nine text/multimodal models
 (GLM-5.3-flash, DeepSeek-V4.1-Flash-1017, MiniMax-M3.1-Flash, Qwen3.5-9B,
 Qwen4-35B-A3B-FP8, Inkling-2-Mini, WeMM-Video-35BA3B,
-NemoChonk-Nano-95B-A7B-Uncensored and Muse-Glimmer-1.5-30B-Uncensored) and five generation/speech pipelines
-(MiniMax-H3-Image, MiniMax-H3, MiniMax-Music3, YuE2-3B and Sophon-Realtime-32B-Tag). One C
+NemoChonk-Nano-95B-A7B-Uncensored and Muse-Glimmer-1.5-30B-Uncensored) and six generation/speech pipelines
+(MiniMax-H3-Image, MiniMax-H3, MiniMax-Music3, YuE2-3B, ACE-Music-V1-Flash and
+Sophon-Realtime-32B-Tag). One C
 binary reads its checkpoints without runtime conversion or pruning, with an
 OpenAI-compatible server, a single-page console, a model library and five H5 apps.
 The large text models keep their weights on the SSD and stream them; the dense and
 smaller multimodal models are resident.
 
-**One model is resident at a time across all fourteen checkpoints.** Text/multimodal
+**One model is resident at a time across all fifteen checkpoints.** Text/multimodal
 checkpoints run whole: no pruning, no reduced top-k and no lowered precision. The
 resident model is reachable through the OpenAI-compatible APIs and, with `--jev`,
 `POST /v1/systemone`, which reads a typed decision from one prefill's distribution
@@ -51,7 +52,7 @@ prefill (a 490-token prompt in ≈13.6 s), with the CPU MXFP4 expert decode as t
   runtime weight-conversion step; Music3 uses its prepared checkpoint layout. One-off
   verification tools are plain C too (`tools/*.c`); shell only drives the compiler and
   the runs.
-- **Fourteen checkpoint paths**: nine text/multimodal backends and five generation/speech
+- **Fifteen checkpoint paths**: nine text/multimodal backends and six generation/speech
   pipelines share the process, sampler and server. Exactly one checkpoint or pipeline
   is resident; switching releases the old one before loading the new one. Each has its
   own loader, forward path and prompt or request contract. Adding one is another entry,
@@ -163,9 +164,10 @@ prefill (a 490-token prompt in ≈13.6 s), with the CPU MXFP4 expert decode as t
     (`docs/NEMOCHONK*.md` §9). Do not enable it in production.
   - Generation/speech: MiniMax-H3-Image (`h3*.c/.m`, `/v1/images/generations` and
     `/v1/images/edits`), MiniMax-H3 (`h3v*.c/.m`, `/v1/videos`), MiniMax-Music3
-    (`music.c`, `/v1/generate`), YuE2-3B (`yue2*.c/.m`, `/v1/generate`) and
-    Sophon-Realtime-32B-Tag (`rt_*.c`, `/v1/realtime`). They occupy the same single
-    resident slot as the eight backends.
+    (`music.c`, `/v1/generate`), YuE2-3B (`yue2*.c/.m`, `/v1/generate`),
+    ACE-Music-V1-Flash (`ace_lm.c` / `ace_dit.c` / `ace_decoder.c` behind `music.c`,
+    `/v1/generate`) and Sophon-Realtime-32B-Tag (`rt_*.c`, `/v1/realtime`). They
+    occupy the same single resident slot as the nine backends.
   Supporting a new checkpoint means a new loader + any required dequantisation + a
   new prompt or request contract + new kernels. **It is not a config change.**
 - **Quality rules are non-negotiable**: top-k comes from the checkpoint's own
@@ -182,11 +184,11 @@ prefill (a 490-token prompt in ≈13.6 s), with the CPU MXFP4 expert decode as t
 
 ### ✅ Landed
 
-- Fourteen checkpoints are wired end to end: nine text/multimodal backends (GLM, DeepSeek,
+- Fifteen checkpoints are wired end to end: nine text/multimodal backends (GLM, DeepSeek,
   MiniMax-M3.1, Qwen3.5-9B, Qwen4-35B-A3B-FP8, Inkling-2-Mini, WeMM-Video-35BA3B,
   NemoChonk-Nano-95B-A7B-Uncensored and Muse-Glimmer-1.5-30B-Uncensored) plus MiniMax-H3-Image,
-  MiniMax-H3, MiniMax-Music3, YuE2-3B and Sophon-Realtime-32B-Tag. All use `/v1/models` and the
-  same validated switch path; only one is resident at a time. DeepSeek is bit-exact
+  MiniMax-H3, MiniMax-Music3, YuE2-3B, ACE-Music-V1-Flash and Sophon-Realtime-32B-Tag.
+  All use `/v1/models` and the same validated switch path; only one is resident at a time. DeepSeek is bit-exact
   across the verified chain; GLM gets a structural check from `doctor` (see
   `docs/PRECISION*.md`).
 - Inkling-2-Mini on Metal: full loop model + vision tower resident and wired, text and
@@ -239,16 +241,36 @@ prefill (a 490-token prompt in ≈13.6 s), with the CPU MXFP4 expert decode as t
   bounded blobs in IndexedDB, and replays them in order through Chat Completions,
   Responses and Anthropic Messages. System One accepts ordered media arrays and
   image-only choices with a question and option list.
-- MiniMax-Music3, YuE2-3B and App5 (`apps/music/`) support instrumental and vocal
-  generation. Source audio is captioned by WeMM into duration-aware Structured Captions
-  before the single resident slot switches to the selected music model. Accepted 10 s
-  Music3 artifacts exist for both modes; fixed-sample YuE2 10 s artifacts score 100
-  instrumental and 99 vocal (vocal presence 0.9994). Generated audio is reviewed by a WeMM
-  System One quality gate (clean / coherent / pleasant, target 90), and review suggestions can rewrite
-  the caption without an automatic regeneration. Vocal jobs also require audible-vocal
-  presence. The RVQ depth active-row QKV workspace bug is fixed: the residual stream keeps
-  its eight-codebook stride while packed QKV/MLP workspaces use `B*n`; the old layout read
-  zero V for the first six residual codebooks. Parity is hidden 0.9999915 / logits 0.9999950.
+- MiniMax-Music3, YuE2-3B, ACE-Music-V1-Flash and App5 (`apps/music/`) support instrumental
+  and vocal generation. Source audio is captioned by WeMM into duration-aware Structured
+  Captions before the single resident slot switches to the selected music model. App5
+  defaults to ACE at 50 steps and shows live `plan` / `global_lm` / `flow` / `vocoder`
+  progress, playback and download. Accepted 10 s Music3 artifacts exist for both modes;
+  fixed-sample YuE2 10 s artifacts score 100 instrumental and 99 vocal (vocal presence
+  0.9994). Generated audio is reviewed by a WeMM System One quality gate (clean / coherent
+  / pleasant plus vocal presence, target **99**), and review suggestions can rewrite the
+  caption without an automatic regeneration. Vocal jobs also require audible-vocal
+  presence (≥ 0.5). The RVQ depth active-row QKV workspace bug is fixed: the residual
+  stream keeps its eight-codebook stride while packed QKV/MLP workspaces use `B*n`; the
+  old layout read zero V for the first six residual codebooks. Parity is hidden
+  0.9999915 / logits 0.9999950.
+- ACE-Music-V1-Flash (`ace_lm.c` / `ace_dit.c` / `ace_decoder.c` behind `music.c`) is a
+  three-stage C port wired through `/v1/generate`: a looped Qwen3.5-2B LM (24 layers, 18
+  linear-attention + 6 full-attention, loop depth 2) writes a plan and up to 4500 music
+  tokens at 25 fps; two 24-layer Qwen3.5 text towers encode caption and timed lyrics; a
+  24-layer DiT (three towers, 18 refiner tensors on layers 18–23, flow head) integrates
+  50 Euler steps in tiled Accelerate BLAS GEMMs with per-head parallel attention; the
+  decoder folds transposed convolutions into 2×2/3×3 phase kernels and inverts a
+  centred 4096/480 STFT to 48 kHz stereo PCM. Weights stay BF16 and the DiT weights are
+  wired resident (5.47 GiB); per-layer frame embeddings and the loop state are validated
+  on load. Through App5 (`input/sample.mp3`, requested 180 s vocal, 50 steps, seed
+  20260101) the accepted run generated 991.94 s (16.53 min): plan 15.18 s + global LM
+  204.98 s (4120 tokens, 20.1 tok/s) + tokenize/encode 1.78 s + DiT flow 611.09 s
+  (6 windows × 50 steps) + decoder 174.07 s + WAV 0.02 s. The LM ended early at
+  4120/4500 tokens, so the WAV is 164.8 s (48 kHz stereo, 0 clipped samples, peak
+  -1.19 dBFS); the hot-switch to WeMM took 21.8 s and the System One review scored
+  **99** (clean 0.9687, coherent 0.9984, pleasant 0.9966, vocals 0.9998; 287.7 s
+  wall), from 98 on the first caption (1126.06 s, 180.000 s, clean 0.9592).
 - YuE2-3B (`yue2*.c/.m`) keeps BF16 MoT weights and FP32 activations/VAE, uses separate
   AR and bidirectional NAR caches, and emits exact-duration 48 kHz stereo WAV. NAR
   follows the release chunk formula and uses FP32 Accelerate attention with contiguous
@@ -264,7 +286,7 @@ prefill (a 490-token prompt in ≈13.6 s), with the CPU MXFP4 expert decode as t
   resulting single-pass 180 s vocal run took 24.81 min, had zero clipped samples and
   scored WeMM 100 with vocal presence 0.9999; its detailed review found a final hard
   cut, so outro timing remains under iteration.
-  Its companion decoder resolves from `CWICK_YUE2_VAE` or `../YuE2-Vae`; both music targets are listed by `/v1/config`
+  Its companion decoder resolves from `CWICK_YUE2_VAE` or `../YuE2-Vae`; all three music targets are listed by `/v1/config`
   and share the validated single-resident switch gate.
 - Realtime speech (`--rt`, `Sophon-Realtime-32B-Tag`): WebSocket `/v1/realtime`,
   audio frontend + 64-layer thinker + talker/flow/HiFT, streaming PCM16 replies
@@ -375,7 +397,7 @@ prefill (a 490-token prompt in ≈13.6 s), with the CPU MXFP4 expert decode as t
   cell has the highest win probability, sidebar shows every cell's readout), 3D kart
   (Mobius loop; real-time shuffled 12-way decisions aimed at maximum difficulty,
   sidebar shows obstacle + kart statistics), imagegen (image generation/editing),
-  teachme (realtime speech) and music (App5: Music3 plus WeMM caption/review).
+  teachme (realtime speech) and music (App5: ACE / Music3 / YuE2 plus WeMM caption/review).
   Tic-tac-toe and kart each have their own sqlite (`store.c`, `--store DIR`, default
   `~/.cwick/apps`) and decide through `/v1/systemone`; their state lives server-side
   rather than in localStorage.
@@ -440,7 +462,7 @@ src/
   moe.c            routing + expert GEMV/GEMM
   sample.c         sampling (t<=0 argmax; top_k → top_p → draw, HF order)
   pfx.c            prefix-cache snapshots (KV checkpoints on disk)
-  models.c         model discovery + served aliases for all fourteen checkpoints
+  models.c         model discovery + served aliases for all fifteen checkpoints
   tokenizer.c      BPE; log.c logging; logcap.c the ring behind /v1/logs
   mem.c / pool.c   memory and the NEON thread pool; prof.c phase timing (CWICK_PROFILE=1)
   metal*.c/.m      Metal kernels and the zero-copy arena
@@ -458,8 +480,11 @@ src/
                    (--drafter, CWICK_NC_SPEC; opt-in, default off, measured slower)
   h3*.c/.m         MiniMax-H3-Image pipeline
   h3v*.c/.m        MiniMax-H3 video pipeline and MP4 muxing
-  music.c/.h       MiniMax-Music3 global/depth LM, flow DiT and Flow-VAE
+  music.c/.h       MiniMax-Music3 global/depth LM, flow DiT and Flow-VAE, plus ACE facade
   yue2*.c/.h/.m    YuE2-3B tokenizer/sampler, MoT AR/NAR, flow matching and Oobleck VAE
+  ace_lm.c/.h      ACE looped Qwen3.5-2B prompt, plan/music stages and sampling
+  ace_dit.c/.h     ACE text towers, audio/refiner towers and flow solver
+  ace_decoder.c/.h ACE folded convolution decoder and inverse STFT
   rt_*.c/.h        Sophon realtime audio frontend, thinker, talker, flow and HiFT
   jev.c            decision endpoint: per-family prompt grammar, letter readout,
                    in-request shared prefix
@@ -477,7 +502,7 @@ tests/test_cwick.c full regression suite
 tools/            standalone C probes: kernel benchmarks, layer tests, model runners;
                  musicprobe (Music3), wemmprobe and wemmmediaprobe (WeMM)
 start.sh          recommended entry point: prefix cache + web + LAN + eight text/model
-                  aliases + four pipeline dirs + password
+                  aliases + five pipeline groups + password
 ```
 
 ## 5. Conventions an agent must keep

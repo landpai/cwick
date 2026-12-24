@@ -1660,3 +1660,357 @@ holds an incomplete UTF-8 tail and skips the injected close record — see
 [MUSE.md](MUSE.md) and `test_muse_stream_split`). GPU attention (`mgattnprobe`
 max|d| ≤ 8.9e-8) and the half-activation MMA kernels (bit-identical, d = 0.0)
 are documented with their A/B switches in [MUSE.md](MUSE.md).
+
+
+## ACE-Music-V1-Flash through App5: requested 180 s vocal (2026-12-23)
+
+The three-stage music backend on the same single-resident slot, measured on an
+M3 Max 128 GiB with `--backend metal`. App5 uploaded `input/sample.mp3`, set
+vocal / 180 s / 50 steps / seed 20260101, used WeMM to caption the source, and
+reviewed the generated WAV through WeMM System One (clean / coherent / pleasant
+plus vocal presence). The caption was then revised from the first review's
+suggestion (dry close vocal, short room ambience, smooth consonants, controlled
+peaks, clean noise floor) and regenerated with the same settings.
+
+| run | generation | emitted | clean | coherent | pleasant | vocals | score |
+|---|---|---|---|---|---|---|---|
+| 1: fresh 2323 B caption, 863 B lyrics | 1126.06 s (18.77 min) | 180.000 s (4500 tokens) | 0.9592 | 0.9958 | 0.9947 | 0.9997 | 98 |
+| 2: review-revised 2482 B caption, 704 B lyrics | 991.94 s (16.53 min) | 164.800 s (4120 tokens, early EOS) | 0.9687 | 0.9984 | 0.9966 | 0.9998 | **99** |
+
+Run 2 breakdown from the job timing: plan 15.18 s, global LM 204.98 s
+(plan+music 4120 tokens at 20.1 tok/s), tokenize + text towers 1.78 s, DiT flow
+611.09 s (6 windows × 50 Euler steps = 300), decoder/vocoder 174.07 s (43
+chunks), WAV 0.02 s; total 991.94 s with zero clipped samples (peak -1.19 dBFS).
+The language model ended at token 4120 of the 4500-token (180 s at 25 fps)
+budget, so the file is 164.8 s; the quality gate still scored it 99. Run 1 took
+1126.06 s: global LM 234.14 s (4500 tokens at 19.2 tok/s), encode 1.65 s, flow
+704.51 s (7 windows × 50 steps), decoder 185.73 s (47 chunks).
+
+The single resident slot held the ACE weights (BF16: LM 3.63 GiB + loop state
+0.19 GiB + DiT 5.47 GiB + decoder 0.67 GiB ≈ 10 GiB) during generation and
+released them before loading WeMM for review: the switch took 21.8 s. Run 2
+System One review used 4 questions / 12,687 prefill tokens in 287.7 s wall
+(44.09 tok/s prefill); from submit to finished review took 1439 s (23.98 min),
+of which generation was 991.94 s (16.53 min, under the 30-minute budget).
+Output is a 48 kHz 16-bit stereo WAV, 31,641,644 bytes, 7,910,400 frames.
+
+
+## ACE-Music-V1-Flash through App5: 180 s instrumental, review-driven iteration (2026-12-24)
+
+Same single-resident-slot chain on M3 Max 128 GiB with `--backend metal`, starting
+from `sh ./start.sh ace` (WeMM resident, ACE hot-switchable). App5 uploaded
+`input/sample.mp3` (212.544 s), requested 180 s / 50 steps / seed 20260101,
+instrumental mode, and reviewed the generated WAV through WeMM System One plus
+a detailed chat review.
+
+Two code fixes came directly out of this run:
+
+1. `apps/music/app.js` `parseIdea()`: WeMM sometimes promotes `Instrumental Focus`,
+   `Vocals` and `Vocal FX` out of the `style` string into top-level JSON keys.
+   `addSections()` only merged the three headings, so `validateCaption()` rejected
+   the caption and App5 paid for a second full WeMM captioning pass (~3.4 min).
+   `addSections()` now merges those top-level field lines back under `Vocal Details`
+   when absent; first-pass caption validation now succeeds.
+2. `start.sh` `ace` branch: `ROOT` pointed at `./models/ACE-Music/`, which has no
+   `config.json`, so startup failed with `no config.json or params.json`. It now
+   keeps `./models/tencent/WeMM-Video-35BA3B` resident for App5 source-audio
+   captioning and quality review, with `MUSIC_DIR` set to ACE for lazy hot switch.
+
+Run 1 (fresh WeMM caption, 3255 B, "Echoes of Autumn", 118 BPM E-flat minor):
+WeMM source-audio analysis 3m24s; ACE generation 1105.69 s (18.43 min, under the
+30-minute budget): global LM 225.58 s, tokenize + text towers 1.79 s, DiT flow
+694.64 s, decoder/vocoder 183.67 s, WAV 0.02 s. Output 4348 frames = 173.920 s
+(25 fps, no early EOS), 48 kHz 16-bit stereo WAV, 33,392,684 bytes, sample peak
+-1.19 dBFS, 0 clipped samples. Hot switch back to WeMM took 21 s; System One
+(3 questions, 9727 prefill tokens) took 213 s: clean 0.994651, coherent 0.998556,
+pleasant 0.997686 -> **100/100** (App5 gate >= 99). Detailed review (129 s)
+still listed five minor issues (filter-sweep harshness, hi-hat masking, slight
+drum quantization drift, low-level noise floor in quiet sections, mild transient
+distortion at the 01:15 drum entry) and suggested side-chain compression,
+16-18 kHz low-pass and tighter noise gating.
+
+Run 2 feeds that suggestion back into `buildAudioCaptionPrompt()` via App5's
+`correctCaptionFromReview()` path; the new WeMM caption (3130 B style, 2770 B
+validated, "Echoes of Wandering Souls", 128 BPM D minor, lo-fi synthwave with
+`side-chain compression`, `16-18kHz low-pass filter`, `noise gating` verbatim)
+generated 1140.38 s (19.01 min) of 4775 frames = 191.000 s (no early EOS,
+36,672,044 bytes, peak -1.19 dBFS, 0 clipped). System One at the time read clean
+0.855999 / coherent 0.536751 / pleasant 0.826012 -> 74/100 and the detailed
+review degenerated into garbled text; **that conclusion was overturned** by the
+Metal concurrency fix below (the low score and gibberish were a GPU race, not a
+caption-content problem).
+
+Run 3 keeps Run 1's validated 3255 B caption structure (118 BPM E-flat minor)
+and changes only five mild wording phrases that correspond to the audible
+issues (restrained filter movement, warm mid-range support instead of high
+sparkle, sparse soft hi-hat accents, unforced drum entry, natural reverb), same
+seed and 50 steps: 1115219.886 ms (18.59 min), global LM 228.25 s, tokenize
+1.85 s, DiT flow 701.15 s, decoder 183.95 s, WAV 0.02 s; 4337 frames = 173.480 s
+(no early EOS), 33,308,204 bytes, peak -1.19 dBFS, 0 clipped. Its contemporaneous
+54/100 and garbled review had the same root cause; after the fix it scored 100/100
+with `issues: []`.
+
+Observed stability risk: one `/v1/systemone` prefill died with SIGSEGV inside
+`IOGPUMetalCommandBufferStorageDealloc` (report
+`~/Library/Logs/DiagnosticReports/cwick-2026-12-24-161305.ips`) while the worker
+threads were in `wemm_conv_channels`; restarting and replaying the identical
+request succeeded in 213 s. The crash was reproduced later and fixed; see the
+last section below.
+
+
+## Metal concurrent batch page-view race: root cause of WeMM review variance (2026-12-24)
+
+The exact same Run 1 WAV and identical `/v1/systemone` request scored 100/100
+with valid JSON and five minor issues on the first pass, then 77/100 with garbled
+detailed review when replayed an hour later. A 20-second slice (300 audio
+embedding rows, 568 prompt tokens) isolated the non-determinism:
+
+| configuration | repeated identical requests | prefill tok/s |
+|---|---|---|
+| default (concurrent encoder, fresh no-copy MTLBuffer per wrap) | clean 0.847914 / 0.922206 (0.978625 also seen) | 39.5 |
+| `CWICK_METAL_BF16_BATCH=0` (WeMM Metal prefill off) | 0.977302 / 0.977302, identical embedding SHA256 | 25.6 |
+| `CWICK_H3V_BATCH_SERIAL=1` (serial encoder probe) | 0.978625 x3, identical embedding SHA256 | 16.3 |
+| **fix: cache `h3vm_wrap` views per 4 KiB page + concurrent encoder** | **0.978625 x3, identical embedding SHA256** | **37.4** |
+
+Root cause: `h3vm_wrap()` in `src/h3v_gpu.m` created a new
+`newBufferWithBytesNoCopy` MTLBuffer for every call over the same CPU page.
+Metal hazard tracking is per buffer object, not per physical page, so when two
+items of a single concurrent batch mapped `a`/`c` views onto the same 4 KiB page
+(e.g. router output and the next layer's activation), the driver saw no
+dependency and overlapping dispatches raced. Caching and reusing one MTLBuffer
+per page (`H3VM_VIEW_CACHE 512`, cleared in `h3vm_views_release()`) makes the
+hazard explicit: concurrency stays intact at ~5% throughput cost (39.5 ->
+37.4 tok/s) and results become bit-identical. `make test` passes, zero-warning
+build.
+
+Re-reviewing all three full 180 s outputs after the fix (System One 200-231 s,
+detailed review 110-121 s each):
+
+| run | clean | coherent | pleasant | score | detailed issues |
+|---|---|---|---|---|---|
+| 1 | 0.994808 | 0.998322 | 0.997954 | **100** | `[]` (production-ready as-is) |
+| 2 | 0.996699 | 0.998522 | 0.998256 | **100** | `[]` (no noise/clip/crackle/harshness/muddiness/dynamic issues) |
+| 3 | 0.995019 | 0.998901 | 0.997017 | **100** | `[]` (clean and free of audible defects) |
+
+Thus the five "minor issues" in Run 1's first detailed review, Run 2's 74/100
+and Run 3's 54/100 were all manifestations of the same GPU race, not audio or
+caption defects. Final accepted output is Run 3
+(`output/app5-ace-perfect-instrumental-180s.wav`, 173.480 s, 18.59 min
+generation, 100/100 with `issues: []`).
+
+## Metal command-buffer completion race and 180 s vocal generation (2026-12-24)
+
+The `IOGPUMetalCommandBufferStorageDealloc` / `IOGPUMetalCommandBufferStorageReset`
+SIGSEGV was reproduced on the exact same transition (ACE generation complete ->
+hot switch to WeMM -> `/v1/systemone` prefill), report
+`~/Library/Logs/DiagnosticReports/cwick-2026-12-24-183953.ips`. The bounded
+retain rings in `src/h3v_gpu.m` (64 command buffers, 256 buffers) were too small
+for thousands of tiny GEMM submissions during a long audio prefill: a still
+in-flight command buffer could be evicted from the ring while
+`IOGPUMetalCommandBufferStorageReset` was walking its resource list. Clearing the
+rings in `h3vm_views_release()` on a model switch had the same hazard.
+
+Fix: grow the rings to 256 / 1024 and drain a slot only when its command buffer
+is still in flight (`status < MTLCommandBufferStatusCompleted` ->
+`waitUntilCompleted`), both on slot reuse and in `h3vm_cb_ring_clear()`. The
+common case remains fully asynchronous; zero-warning build, `make test` PASS.
+After the fix, three identical `/v1/systemone` calls on the same WAV returned
+bit-identical probabilities with no crash.
+
+A second crash on the same transition (report
+`cwick-2026-12-24-225809.ips`, again on a long prefill after a hot switch) came
+from the fixed 512-slot page-view cache in `h3vm_wrap()`: once a long audio
+prefill mapped more than 512 pages, older slots were overwritten while their
+MTLBuffer was still referenced by in-flight command buffers. Replaced with an
+unbounded open-addressing hash cache (load factor 0.7, doubles on growth,
+cleared after draining in `h3vm_views_release()` / `h3vm_shutdown()`). After
+that fix, V3 re-review via `/v1/systemone` (274 s) returned 100 with
+`issues: []`.
+
+Vocal 180 s iteration (same `input/sample.mp3`, same WeMM reviewer, seed
+20260101, 50 steps, `--backend metal`):
+
+| run | caption / lyrics | generation | duration | clean / coherent / pleasant | vocals | score | detailed issues | low 20 ms / abrupt windows |
+|---|---|---|---|---|---|---|---|---|
+| V1 | WeMM caption + Chinese lyrics (garbled wording) | 1048.5 s (17.48 min) | 169.960 s | 0.977461 / 0.998813 / 0.998541 | 0.999880 | **99** | 5 (digital crackle, rhythmic stuttering, segmented vocal phrasing) | 6.44% / 1.44% |
+| V2 | smooth legato / steady pulse wording + concise English lyrics | 1152.7 s (19.21 min) | 180.000 s | 0.979322 / 0.998462 / 0.997165 | 0.999722 | **99** | `[]` (professional-level vocal clarity, natural phrasing) | 5.07% / 0.47% |
+
+V1 already met the 99-point probability threshold but failed the audible-defect
+review; the objective drop/abrupt-window counts agreed with the reviewer's
+"stuttering / segmented phrasing" finding (about 7-9x the clean instrumental
+baseline). V2 changed only caption wording and lyric language/density and cut
+abrupt windows by 3x (max adjacent-window jump 19.79x -> 7.73x), reaching
+99/100 with `issues: []`. The effective wording -- original concise English
+lyrics, smooth legato phrasing, even breath support, steady pulse without
+stuttering or abrupt cut-offs -- was folded into the vocal caption prompt.
+Accepted output: `output/app5-ace-perfect-vocal-180s.wav` (180.000 s, 48 kHz
+16-bit stereo, 34,560,044 bytes, peak -1.19 dBFS, 0 clipped).
+
+
+## ACE-Music-V1-Flash through App5: plan-caption conditioning, streamed 10-window timeline and 24-bit master (2026-12-24)
+
+V3 keeps the V2 request fixed (`input/sample.mp3`, WeMM caption style 2814 B,
+concise English lyrics 645 B / 117 lyric units, vocal, 180 s, 50 steps, seed
+20260101) and changes only the inference/output implementation:
+
+1. DiT condition caption follows the plan metadata: when the LM plan carries a
+   usable caption it becomes the prompt condition, with the request caption as
+   the fallback; BPM, key, time signature and duration are normalized before
+   wrapping. The DiT prompt condition dropped from 601 tokens (V2) to 180
+   tokens (V3).
+2. Streamed flow timeline runs 51 forwards per window at 50 steps (one extra
+   boundary forward per window), producing 10 windows x 51 = 510 forwards for
+   4363 frames.
+3. PCM export applies K-weighted track gain, a 4x-oversampled exponential-knee
+   limiter (knee -2 dB, ceiling -0.01 dBFS) and writes 24-bit 48 kHz stereo
+   WAV instead of 16-bit.
+
+Measured V3: total 1,175,254 ms (19.59 min, under the 30-minute budget) --
+plan + LM 221,888 ms (4363 tokens, 19.7 tok/s), tokenize + encode 990 ms, DiT
+flow 767,079 ms (10 windows x 51 forwards, 50 steps), decoder/vocoder 182,621
+ms, WAV 2,677 ms. Output 174.520 s (4363 frames, 97.0% of the 180 s request),
+50,261,804 bytes, 24-bit stereo, peak -0.14 dBFS, 0 clipped samples. Hot
+switch to WeMM and System One review (274 s): clean 0.999558, coherent
+0.999878, pleasant 0.999908, vocals 0.999932 -> **100/100**; detailed review
+(113 s) returned `issues: []`.
+
+Musegauge 0.1.4 (`aesthetics.audiobox@1` + `clapscore.laion-music@1`, four
+clips, 692.8 s total audio, CPU plugins, `--allow-unlocked` because the arm64
+wheels ship no lock file, `--no-fetch` after weights were cached) rates V3
+above V2 on the primary axes:
+
+| metric | V2 vocal | V3 vocal | direction |
+|---|---|---|---|
+| Audiobox CE | 6.987 | **7.786** | +0.80 |
+| Audiobox CU | 7.678 | **7.862** | +0.18 |
+| Audiobox PC | **6.431** | 6.290 | -0.14 |
+| Audiobox PQ | 8.236 | **8.266** | +0.03 |
+| LAION-CLAP cosine | 0.365 | **0.536** | +0.17 |
+
+The four-clip run means are CE 7.000, CU 7.455, PC 6.250, PQ 7.953 and
+CLAP 0.389. Objective PCM analysis shows the tradeoff behind the plan-caption
+conditioning and limiter: V3 is louder and more compressed (RMS -18.25 vs
+-23.34 dBFS, crest 18.11 vs 22.15 dB), narrower (stereo correlation 0.908 vs
+0.483, side RMS -25.61 vs -23.20 dBFS) and darker (spectral centroid 433.2 vs
+1860.2 Hz, air >8 kHz energy 0.0059 vs 0.0992), with more adjacent-20 ms jumps
+>12 dB (0.49% vs 0.12%, max 23.50 vs 18.39 dB). The reviewer gate and
+musegauge both improve, while production complexity and transient/dynamics
+metrics regress; accepted as V3 with that tradeoff recorded explicitly.
+Accepted output: `output/app5-ace-v3-vocal-180s.wav` (174.520 s, 24-bit stereo,
+50,261,804 bytes, peak -0.14 dBFS, 0 clipped).
+
+## audio-aes comparison, score calibration, strict review prompt and the 15-minute budget (2026-12-24)
+
+Environment: `--backend metal`, M3 Max (12P+4E / 40-core GPU / 128 GB). The App5
+full chain is tested with the fixed `input/sample.mp3` (212.544 s, about
+3.5 minutes of non-instrumental audio) through WeMM captioning -> ACE
+generation -> hot switch to `WeMM-Video-35BA3B` for System One and detailed
+review. External scorer: `/opt/anaconda3/bin/audio-aes <jsonl> --batch-size 8
+--ckpt models/facebook/audiobox-aesthetics/checkpoint.pt`; each input line is
+`{"path": ...}` and each
+output line carries CE / CU / PC / PQ (1-10, 16 kHz mono 10 s windows). Results
+are deterministic (V2 returned CE 6.987476825714111 in two separate runs).
+
+| file | description | CE | CU | PC | PQ |
+|---|---|---|---|---|---|
+| `vocal2.wav` | V2 vocal 180 s, 50 steps, 16-bit | 6.987 | 7.678 | 6.431 | 8.236 |
+| `vocal1.wav` | V1 vocal 170 s, 50 steps | 6.735 | 7.475 | 6.444 | 7.983 |
+| `run1/2/3.wav` | instrumental 180 s, three runs | 6.434 / 7.604 / 6.870 | 7.273 / 8.108 / 7.615 | 5.843 / 6.149 / 6.115 | 7.732 / 8.450 / 8.070 |
+| `input/sample.mp3` | reference input 212.5 s | 7.630 | 8.002 | 6.613 | 8.358 |
+| `vocal3_s30.wav` | 30 steps, plan caption conditioning, 24-bit | 7.787 | 7.861 | 6.277 | 8.259 |
+| `vocal4_s15.wav` | 15 steps (final), otherwise same as V3 | 7.789 | 7.849 | 6.241 | 8.234 |
+
+Conclusions:
+- audio-aes agrees with WeMM on ordering: V3/V4 beat V2 (CE +0.80, PQ +0.02),
+  matching WeMM 100 vs 99; the V2 -> V3 tradeoff (louder/more compressed,
+  darker spectrum) costs only 0.15 PC while CE/PQ gain.
+- 50 -> 30 -> 15 steps: all four audio-aes axes move by <= 0.04 (CE +0.002,
+  CU -0.012, PC -0.036, PQ -0.025), WeMM stays at 100, and generation time
+  falls 19.59 -> 14.71 -> 10.83 minutes, meeting the 15-minute budget at 15 steps.
+- audio-aes is insensitive to localized digital defects: degrading V2 with
+  -30 dB broadband noise / 1.8x hard clipping / 1.2 kHz low-pass / a 60 ms
+  dropout every 2 s / cutting to 60 s gives PQ 7.965 / 8.184 / 8.138 / 8.182 /
+  8.116 (baseline 8.236, max drop 0.27) and CE mostly rises. It is a holistic
+  aesthetic/production scorer, not a defect detector. WeMM's old 3 questions
+  likewise returned `issues: []` for all 20 s degraded clips, and the added
+  `artifacts` question reacts only to dropouts (0.527 vs 0.09-0.12 for the
+  others, 0.118 clean). Pure-C objective PCM diagnostics (`wavstats` peak and
+  clipping; `glitch2` and `rms1s` 20 ms low-energy/abrupt windows, per-second
+  RMS and maximum single-sample jump) therefore remain an independent gate.
+
+App5 scoring update (`apps/music/app.js`): System One now asks an additional
+independent `artifacts` question (clicks, crackle, stuttering, brief dropouts,
+glitches, abrupt cut-offs, hard clipping) alongside clean / coherent / pleasant
+(plus vocals for vocal mode): `round((0.75 * mean(clean, coherent, pleasant) +
+0.25 * (1 - artifacts)) * 100)`. Tightening the clean wording to "completely
+free of audible defects, even brief ones" dropped clean from 0.98 to 0.127 and
+the total to about 74 on clean audio, so that change was reverted and the
+separate `artifacts` question kept (recorded, do not retry). V4 measured: clean
+0.999528 / coherent 0.999885 / pleasant 0.999925 / artifacts 0.004068
+(artifactFree 0.995932) / vocals 0.999942 -> **100/100**; System One took 375 s.
+
+Strict detailed-review prompt calibration: the first strict QA prompt included
+the title and the full caption and demanded not to default to an empty list; on
+V4 it returned four issues ("0:00-0:28 silent intro / abrupt start", "missing
+instrumental layer / lack of piano intro", "0:29-0:30 soft transition",
+"1:52-1:53 subtle click"). Objective checks contradict them: per-second RMS over
+0:00-0:28 is -19.6 to -26.6 dBFS (only 0:20-0:27 is a musical breakdown at -33
+to -51 dBFS), and 1:52-1:53 RMS is -16.6 / -18.8 dBFS with a maximum
+single-sample jump of 0.43 (-7.33 dBFS) at 113.56 s. The caption's arrangement
+timeline made the model treat absent planned instruments and quiet passages as
+defects. Calibration: blind review with no title or caption; explicitly do not
+count arrangement, breakdowns, fades, or musical start/end at file boundaries
+as defects; report only clearly audible technical defects; when none,
+`issues: []` and `suggestion: "none"`. V4 re-review (94 s) returned
+`issues: []` with suggestion `"none"`. On degraded clips the same prompt gives
+`[]` for clean, -30 dB noise, 1.8x clipping and 1.2 kHz low-pass, and reports
+"0:00-0:20 broadband background hiss" for the dropout clip (detects an anomaly
+but misattributes it), consistent with the sensitivity limits above.
+
+Final accepted output: `output/app5-ace-v4-vocal-180s.wav` (174.520 s, 48 kHz
+24-bit stereo, 50,261,804 bytes, peak -0.16 dBFS, 0 clipped; generation 649,604
+ms = 10.83 min: tokenize 1,000 ms / global LM 221,341 ms / DiT flow 238,924 ms /
+vocoder 185,602 ms / WAV 2,736 ms, 4363 frames, flow_steps 15). The sibling
+`app5-ace-v4-vocal-180s.review.json` stores the WeMM System One answers, the
+detailed review, audio-aes and degraded-clip scores.
+
+## 10-minute budget at 10 flow steps and ACE Metal view release (2026-12-25)
+
+The budget tightened to 10 minutes. V4 (15 steps) took 10.83 minutes, so V5
+kept the same caption, lyrics, seed 20260101, 180 s request and WeMM reviewer
+and cut only the DiT flow to 10 steps. Result: generation 579,331 ms = 9.66
+minutes (wall 583 s including submit); breakdown tokenize 1,039 ms / global LM
+224,683 ms / DiT flow 164,640 ms / vocoder 186,282 ms / WAV 2,687 ms, 4363
+semantic tokens, flow_steps 10. Output `output/app5-ace-v5-vocal-180s.wav`
+(174.520 s, 48 kHz 24-bit stereo, 50,261,804 bytes, peak -0.18 dBFS, 0
+clipped; glitch2 low20ms 11.80% / abrupt 1.13%, vs V4 11.78% / 1.08%).
+
+Quality held at 10 steps:
+- WeMM System One (356 s): clean 0.999651 / coherent 0.999903 / pleasant
+  0.999890 / artifacts 0.003986 (artifactFree 0.996014) / vocals 0.999937
+  -> **100/100**.
+- Strict blind detailed review (104 s): `issues: []`, suggestion `"none"`,
+  summary describes a clean studio-quality vocal with no hiss, clipping,
+  distortion or dropouts.
+- audio-aes in one run (V4 -> V5): CE 7.7890 -> 7.7859, CU 7.8494 -> 7.8428,
+  PC 6.2412 -> 6.2074, PQ 8.2340 -> 8.2165 (all deltas <= 0.034), so the
+  step reduction 15 -> 10 does not register as an aesthetic regression.
+
+Stability root cause found while reviewing V5: the first `/v1/systemone` after
+generation and the hot switch back to WeMM aborted with SIGABRT inside
+`h3vm_wrap` -> `newBufferWithBytesNoCopy` -> IOGPUMetalBuffer init ->
+`objc_storeWeak`. `music_model_close()` returned early for the ACE backend
+before `if (m->gpu_adopted) h3v_gpu_views_release()`, and ACE never sets
+`gpu_adopted` (it wraps weight pointers on demand). Its no-copy weight and
+scratch views, the scratch buffer/command-buffer rings and the adopted-span
+table therefore survived the unmapping of ACE shards; WeMM's next prefill
+reused those virtual addresses and hit stale cache entries. Fix in
+`src/music.c`: call `h3v_gpu_views_release()` for ACE (and adopted models)
+before any backend closes or unmaps its shards. After rebuild and restart the
+same review completed without a crash; `make test` 994 ok PASS.
+
+`app5-ace-v5-vocal-180s.review.json` stores the V5 timing, WeMM System One
+answers, strict detailed review, same-run audio-aes V4/V5 values and PCM stats.
+`apps/music/app.js` `defaultSteps()` now returns 10 for ACE (UI text updated to
+10 steps / 11 forwards per window), so the App5 default also fits the 10-minute
+budget; `tests/test_cwick.c` asserts the new default.

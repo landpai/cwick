@@ -13,6 +13,8 @@
 #define MUSIC_YUE2_ID YUE2_MODEL_ID
 #define MUSIC_BACKEND_MINIMAX 0
 #define MUSIC_BACKEND_YUE2 1
+#define MUSIC_BACKEND_ACE 2
+#define MUSIC_ACE_ID "ACE-Music-V1-Flash"
 #define MUSIC_SAMPLE_RATE 32000
 #define MUSIC_CHANNELS 2
 #define MUSIC_MAX_PROMPT_TOKENS 5000
@@ -78,6 +80,7 @@ typedef void (*music_progress_fn)(void *ctx, const char *phase,
                                   int64_t done, int64_t total, double frac);
 
 #define MUSIC_PHASE_LOAD      "load"
+#define MUSIC_PHASE_PLAN      "plan"
 #define MUSIC_PHASE_TOKENIZE  "tokenize"
 #define MUSIC_PHASE_REFERENCE "reference_encode"
 #define MUSIC_PHASE_GLOBAL    "global_lm"
@@ -153,6 +156,7 @@ bool music_lyric_stats_selftest(void);
 /* Lyric tags are reduced to the checkpoint's documented section set; see the
  * comment on music_canonical_tag in music.c. */
 bool music_lyrics_selftest(void);
+bool music_ace_audio_selftest(void);
 bool music_lyrics_are_instrumental(const char *lyrics);
 bool music_has_sung_text(const char *lyrics);
 

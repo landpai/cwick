@@ -181,9 +181,11 @@ static uint8_t *f32_from_bf16(const uint16_t *src, int64_t n) {
     return (uint8_t *)d;
 }
 
-static int read_config(q35_config *c, const char *root, cwick_error *err) {
+static int read_config(q35_config *c, const char *root, const char *cfg_path,
+                       const char *subkey, cwick_error *err) {
     char path[1200];
-    snprintf(path, sizeof(path), "%s/config.json", root);
+    if (cfg_path && *cfg_path) snprintf(path, sizeof(path), "%s", cfg_path);
+    else snprintf(path, sizeof(path), "%s/config.json", root);
     char *text = NULL;
     size_t len = 0;
     if (cwick_read_file(path, &text, &len) != 0) {
@@ -199,7 +201,8 @@ static int read_config(q35_config *c, const char *root, cwick_error *err) {
                         cwick_error_message(&jerr));
         return -1;
     }
-    json_value *tc = cwick_json_get(root_v, "text_config");
+    json_value *tc = subkey && *subkey ? cwick_json_get(root_v, subkey)
+                                       : cwick_json_get(root_v, "text_config");
     json_value *o = (tc && tc->kind == JSON_OBJECT) ? tc : root_v;
 
     c->dim = (int)cfg_int(o, "hidden_size", 0);
@@ -252,12 +255,14 @@ static int read_config(q35_config *c, const char *root, cwick_error *err) {
         cwick_json_free(root_v);
         return -1;
     }
-    if (c->lin_v_heads != c->lin_k_heads * Q35_LIN_KV_GROUP) {
+    c->lin_kv_group = (c->lin_k_heads > 0 && c->lin_v_heads % c->lin_k_heads == 0)
+                          ? c->lin_v_heads / c->lin_k_heads
+                          : 0;
+    if (c->lin_kv_group < 1 ||
+        c->lin_v_heads != c->lin_k_heads * c->lin_kv_group) {
         cwick_error_set(err, CWICK_ERR_CONTRACT,
-                        "qwen3_5: %d value heads is not %d key heads x %d; the "
-                        "grouped value-head layout this build assumes does not "
-                        "apply", c->lin_v_heads, c->lin_k_heads,
-                        Q35_LIN_KV_GROUP);
+                        "qwen3_5: %d value heads is not a whole multiple of %d "
+                        "key heads", c->lin_v_heads, c->lin_k_heads);
         cwick_json_free(root_v);
         return -1;
     }
@@ -384,18 +389,15 @@ static int bind_layer(q35_model *m, int l, cwick_error *err) {
 
 #define BIND(field, fmt, r, cc)                                               \
     do {                                                                      \
-        snprintf(name, sizeof(name), "model.language_model.layers.%d." fmt,    \
-                 l);                                                          \
+        snprintf(name, sizeof(name), "%s.layers.%d." fmt, m->layer_prefix, l);                                                          \
         L->field = bind_mat(m, name, (r), (cc), 1, err);                      \
         if (!L->field) return -1;                                             \
     } while (0)
 
-    snprintf(name, sizeof(name),
-             "model.language_model.layers.%d.input_layernorm.weight", l);
+    snprintf(name, sizeof(name), "%s.layers.%d.input_layernorm.weight", m->layer_prefix, l);
     L->in_norm = bind_vec(m, name, c->dim, err);
     if (!L->in_norm) return -1;
-    snprintf(name, sizeof(name),
-             "model.language_model.layers.%d.post_attention_layernorm.weight", l);
+    snprintf(name, sizeof(name), "%s.layers.%d.post_attention_layernorm.weight", m->layer_prefix, l);
     L->post_norm = bind_vec(m, name, c->dim, err);
     if (!L->post_norm) return -1;
 
@@ -414,21 +416,17 @@ static int bind_layer(q35_model *m, int l, cwick_error *err) {
         BIND(lin.w_b, "linear_attn.in_proj_b.weight", c->lin_v_heads, c->dim);
         BIND(lin.w_o, "linear_attn.out_proj.weight", c->dim, val_dim);
 
-        snprintf(name, sizeof(name),
-                 "model.language_model.layers.%d.linear_attn.conv1d.weight", l);
+        snprintf(name, sizeof(name), "%s.layers.%d.linear_attn.conv1d.weight", m->layer_prefix, l);
         L->lin.conv = bind_conv(m, name, qkv_dim, c->conv_kernel, err);
         if (!L->lin.conv) return -1;
 
-        snprintf(name, sizeof(name),
-                 "model.language_model.layers.%d.linear_attn.A_log", l);
+        snprintf(name, sizeof(name), "%s.layers.%d.linear_attn.A_log", m->layer_prefix, l);
         L->lin.a_log = bind_vec(m, name, c->lin_v_heads, err);
         if (!L->lin.a_log) return -1;
-        snprintf(name, sizeof(name),
-                 "model.language_model.layers.%d.linear_attn.dt_bias", l);
+        snprintf(name, sizeof(name), "%s.layers.%d.linear_attn.dt_bias", m->layer_prefix, l);
         L->lin.dt_bias = bind_vec(m, name, c->lin_v_heads, err);
         if (!L->lin.dt_bias) return -1;
-        snprintf(name, sizeof(name),
-                 "model.language_model.layers.%d.linear_attn.norm.weight", l);
+        snprintf(name, sizeof(name), "%s.layers.%d.linear_attn.norm.weight", m->layer_prefix, l);
         L->lin.norm = bind_vec(m, name, c->lin_v_dim, err);
         if (!L->lin.norm) return -1;
     } else {
@@ -439,12 +437,10 @@ static int bind_layer(q35_model *m, int l, cwick_error *err) {
         BIND(attn.wv, "self_attn.v_proj.weight", kv, c->dim);
         BIND(attn.wo, "self_attn.o_proj.weight", c->dim, c->n_heads * c->head_dim);
 
-        snprintf(name, sizeof(name),
-                 "model.language_model.layers.%d.self_attn.q_norm.weight", l);
+        snprintf(name, sizeof(name), "%s.layers.%d.self_attn.q_norm.weight", m->layer_prefix, l);
         L->attn.q_norm = bind_vec(m, name, c->head_dim, err);
         if (!L->attn.q_norm) return -1;
-        snprintf(name, sizeof(name),
-                 "model.language_model.layers.%d.self_attn.k_norm.weight", l);
+        snprintf(name, sizeof(name), "%s.layers.%d.self_attn.k_norm.weight", m->layer_prefix, l);
         L->attn.k_norm = bind_vec(m, name, c->head_dim, err);
         if (!L->attn.k_norm) return -1;
     }
@@ -540,7 +536,7 @@ static uint64_t q35_state_bytes(const q35_config *c) {
 static uint64_t q35_lock_state(q35_model *m) {
     const q35_config *c = &m->cfg;
     uint64_t bytes = 0;
-    for (int l = 0; l < c->n_layers; l++) {
+    for (int l = 0; l < m->n_state; l++) {
         if (m->kcache && m->kcache[l]) {
             size_t n = q35_kv_layer_bytes(c);
             if (cwick_mem_lock_range(m->kcache[l], n, "q35 KV keys")) bytes += n;
@@ -590,6 +586,7 @@ size_t q35_prefix_bytes(const q35_model *m, int64_t pos) {
 
 int q35_prefix_pack(const q35_model *m, int64_t pos, void *buf, size_t cap) {
     if (!m || !buf || pos < 0) return -1;
+    if (m->slot_phys) return -1; /* looped checkpoints do not snapshot a prefix */
     const q35_config *c = &m->cfg;
     if (pos > c->max_seq_len) return -1;
     if (cap < q35_prefix_bytes(m, pos)) return -1;
@@ -622,6 +619,7 @@ int q35_prefix_pack(const q35_model *m, int64_t pos, void *buf, size_t cap) {
 int q35_prefix_apply(q35_model *m, const void *buf, size_t len, int64_t want,
                      int64_t *pos_out) {
     if (!m || !buf || !pos_out) return -1;
+    if (m->slot_phys) return -1;
     const q35_config *c = &m->cfg;
     const size_t fixed = q35_prefix_fixed_bytes(c);
     const size_t per = q35_prefix_per_pos(c);
@@ -886,24 +884,146 @@ bad:
     return -1;
 }
 
-int q35_model_open(q35_model *m, const char *root, int max_seq,
-                   cwick_error *err) {
+/* Physical layer whose weights state slot s uses. NULL slot_phys means the
+ * model is not looped and slot s is physical layer s. */
+static inline int q35_slot_phys(const q35_model *m, int s) {
+    return m->slot_phys ? m->slot_phys[s] : s;
+}
+
+/* A looped checkpoint (ACE-Music-V1-Flash) runs its core layers `depth` times
+ * with an orthoinj state injection at each core entry. Load its loop weights
+ * (projection, dt_bias->scale, log_a->decay) and per-position initial_state,
+ * and build the state-slot -> physical-layer map. Returns 0 with loop_depth=0
+ * when the checkpoint is not looped, so the 9B path is untouched. */
+static int load_loop(q35_model *m, const char *root, cwick_error *err) {
+    const q35_config *c = &m->cfg;
+    m->loop_depth = 0;
+    m->n_state = c->n_layers;
+    m->slot_phys = NULL;
+    char p[1200];
+    snprintf(p, sizeof(p), "%s/loop/config.json", root);
+    char *text = NULL;
+    size_t len = 0;
+    if (cwick_read_file(p, &text, &len) != 0) return 0; /* not looped */
+    cwick_error je;
+    cwick_error_clear(&je);
+    json_value *rc = cwick_json_parse(text, len, &je);
+    free(text);
+    if (!rc) return 0;
+    int depth = (int)cfg_int(rc, "depth", 1);
+    json_value *lay = cwick_json_get(rc, "layout");
+    const char *inj = cwick_json_str(cwick_json_get(rc, "injection"));
+    double eps = cfg_num(rc, "ortho_eps", 0.0);
+    int start = 8, core = 8;
+    if (!lay || lay->kind != JSON_ARRAY || lay->count < 2) { cwick_json_free(rc); return 0; }
+    start = (int)cwick_json_int(cwick_json_array_at(lay, 0), 8);
+    core = (int)cwick_json_int(cwick_json_array_at(lay, 1), 8);
+    if (depth <= 1) { cwick_json_free(rc); return 0; }
+    if (!inj || strcmp(inj, "orthoinj") != 0 || !(eps > 0.0) || start < 0 ||
+        core <= 0 || start + core > c->n_layers) {
+        cwick_json_free(rc);
+        cwick_error_set(err, CWICK_ERR_CONTRACT, "loop config is not the supported orthoinj layout");
+        return -1;
+    }
+    cwick_json_free(rc);
+    m->loop_depth = depth;
+    m->loop_start = start;
+    m->loop_core = core;
+    m->loop_eps = (float)eps;
+    int n_state = start + core * depth + (c->n_layers - start - core);
+    m->n_state = n_state;
+    m->loop_order_len = n_state;
+    m->slot_phys = (int *)cwick_xmalloc((size_t)n_state * sizeof(int));
+    int oi = 0;
+    for (int i = 0; i < start; i++) m->slot_phys[oi++] = i;
+    for (int v = 0; v < depth; v++)
+        for (int i = 0; i < core; i++) m->slot_phys[oi++] = start + i;
+    for (int i = start + core; i < c->n_layers; i++) m->slot_phys[oi++] = i;
+
+    char lp[1200];
+    snprintf(lp, sizeof(lp), "%s/loop", root);
+    if (cwick_safetensors_open(lp, &m->loop_saf, err) != CWICK_OK) return -1;
+    m->loop_saf_open = 1;
+    cwick_st_tensor t;
+    if (cwick_safetensors_get(&m->loop_saf, "projection.weight", &t, err) != CWICK_OK) return -1;
+    if (t.dtype != CWICK_ST_BF16 || t.rows != c->dim || t.cols != c->dim) {
+        cwick_error_set(err, CWICK_ERR_CONTRACT, "loop projection is %lldx%lld, expected %dx%d",
+                        (long long)t.rows, (long long)t.cols, c->dim, c->dim);
+        return -1;
+    }
+    m->loop_proj = (const uint16_t *)t.data;
+    const uint16_t *dtb = NULL, *log_a = NULL;
+    cwick_st_tensor b;
+    if (cwick_safetensors_get(&m->loop_saf, "dt_bias", &b, err) != CWICK_OK) return -1;
+    if (b.dtype != CWICK_ST_BF16 || b.rows * b.cols != c->dim) {
+        cwick_error_set(err, CWICK_ERR_CONTRACT, "loop dt_bias shape"); return -1;
+    }
+    dtb = (const uint16_t *)b.data;
+    if (cwick_safetensors_get(&m->loop_saf, "log_a", &b, err) != CWICK_OK) return -1;
+    if (b.dtype != CWICK_ST_BF16 || b.rows * b.cols != c->dim) {
+        cwick_error_set(err, CWICK_ERR_CONTRACT, "loop log_a shape"); return -1;
+    }
+    log_a = (const uint16_t *)b.data;
+    m->loop_scale = cwick_xmalloc((size_t)c->dim * sizeof(float));
+    m->loop_decay = cwick_xmalloc((size_t)c->dim * sizeof(float));
+    for (int i = 0; i < c->dim; i++) {
+        float step = softplus_f(cwick_bf16_to_f32(dtb[i]));
+        m->loop_scale[i] = step;
+        m->loop_decay[i] = expf(-step * expf(cwick_bf16_to_f32(log_a[i])));
+    }
+
+    char ip[1200];
+    snprintf(ip, sizeof(ip), "%s/loop/istate", root);
+    if (cwick_safetensors_open(ip, &m->istate_saf, err) != CWICK_OK) {
+        cwick_error_set(err, CWICK_ERR_CONTRACT,
+                        "looped checkpoint needs lm/loop/istate/weights.safetensors (initial_state)");
+        return -1;
+    }
+    m->istate_open = 1;
+    cwick_st_tensor it;
+    if (cwick_safetensors_get(&m->istate_saf, "initial_state", &it, err) != CWICK_OK) return -1;
+    if (it.dtype != CWICK_ST_F32 || it.cols != c->dim || it.rows < (int64_t)c->max_seq_len) {
+        cwick_error_set(err, CWICK_ERR_CONTRACT,
+                        "initial_state is %lldx%lld f32, need >= %d rows of %d",
+                        (long long)it.rows, (long long)it.cols, c->max_seq_len, c->dim);
+        return -1;
+    }
+    m->loop_initial = (float *)it.data;
+    m->loop_initial_rows = it.rows;
+    m->loop_write = cwick_xmalloc((size_t)Q35_CHUNK * (size_t)c->dim * sizeof(float));
+    CWICK_INFO("q35", "looped transformer: depth %d, core %d..%d over %d slots, ortho %.1e",
+               m->loop_depth, m->loop_start, m->loop_start + m->loop_core - 1, m->n_state,
+               (double)m->loop_eps);
+    return 0;
+}
+
+static int q35_open_common(q35_model *m, const char *root, const char *cfg_path,
+                           const char *subkey, const char *lp, const char *iop,
+                           int max_seq, int force_resident, cwick_error *err) {
     memset(m, 0, sizeof(*m));
-    if (read_config(&m->cfg, root, err) != 0) return -1;
+    snprintf(m->layer_prefix, sizeof(m->layer_prefix), "%s", lp);
+    snprintf(m->io_prefix, sizeof(m->io_prefix), "%s", iop);
+    if (read_config(&m->cfg, root, cfg_path, subkey, err) != 0) return -1;
     if (max_seq > 0 && max_seq < m->cfg.max_seq_len)
         m->cfg.max_seq_len = max_seq;
 
     if (cwick_safetensors_open(root, &m->saf, err) != CWICK_OK) return -1;
 
+    /* A looped checkpoint (ACE) adds its loop weights and state-slot map; a
+     * plain checkpoint leaves loop_depth = 0 and n_state = n_layers. */
+    if (load_loop(m, root, err) != 0) goto fail;
+
     const q35_config *c = &m->cfg;
     char name[256];
-    snprintf(name, sizeof(name), "model.language_model.embed_tokens.weight");
+    snprintf(name, sizeof(name), "%s.embed_tokens.weight", m->io_prefix);
     m->embed = bind_mat(m, name, c->vocab_size, c->dim, 1, err);
     if (!m->embed) goto fail;
     snprintf(name, sizeof(name), "lm_head.weight");
-    m->head = bind_mat(m, name, c->vocab_size, c->dim, 1, err);
-    if (!m->head) goto fail;
-    snprintf(name, sizeof(name), "model.language_model.norm.weight");
+    /* A tied checkpoint (e.g. ACE's Qwen3.5-2B) ships no lm_head: the output
+     * projection reuses the embedding table. */
+    m->head = bind_mat(m, name, c->vocab_size, c->dim, 0, err);
+    if (!m->head) m->head = m->embed;
+    snprintf(name, sizeof(name), "%s.norm.weight", m->io_prefix);
     m->final_norm = bind_vec(m, name, c->dim, err);
     if (!m->final_norm) goto fail;
 
@@ -933,9 +1053,11 @@ int q35_model_open(q35_model *m, const char *root, int max_seq,
         uint64_t ceiling = host ? (uint64_t)((double)host * frac) : 0;
         if (limit && (!ceiling || limit < ceiling)) ceiling = limit;
 
-        int want = q35_env_flag("CWICK_Q35_RESIDENT",
-                                q35_resident_wanted(weights, state, host,
-                                                    ceiling));
+        int want;
+        { int envf = q35_env_flag("CWICK_Q35_RESIDENT", -1);
+          want = envf >= 0 ? envf
+                 : (force_resident >= 0 ? force_resident
+                    : q35_resident_wanted(weights, state, host, ceiling)); }
         if (want) {
             uint64_t t0 = cwick_prof_ns();
             uint64_t got = cwick_safetensors_make_resident(&m->saf, NULL,
@@ -966,21 +1088,22 @@ int q35_model_open(q35_model *m, const char *root, int max_seq,
 
     build_rope(m);
 
-    /* ---- caches ---- */
-    m->kcache = xcalloc((size_t)c->n_layers, sizeof(float *));
-    m->vcache = xcalloc((size_t)c->n_layers, sizeof(float *));
-    m->conv_state = xcalloc((size_t)c->n_layers, sizeof(float *));
-    m->ssm_state = xcalloc((size_t)c->n_layers, sizeof(float *));
+    /* ---- caches (one per state slot; slot == physical layer unless looped) ---- */
+    m->kcache = xcalloc((size_t)m->n_state, sizeof(float *));
+    m->vcache = xcalloc((size_t)m->n_state, sizeof(float *));
+    m->conv_state = xcalloc((size_t)m->n_state, sizeof(float *));
+    m->ssm_state = xcalloc((size_t)m->n_state, sizeof(float *));
     {
-        for (int l = 0; l < c->n_layers; l++) {
-            if (c->is_linear[l]) {
-                m->conv_state[l] = xcalloc(Q35_STATE_SLOTS,
+        for (int s = 0; s < m->n_state; s++) {
+            int p = q35_slot_phys(m, s);
+            if (c->is_linear[p]) {
+                m->conv_state[s] = xcalloc(Q35_STATE_SLOTS,
                                            q35_conv_layer_bytes(c));
-                m->ssm_state[l] = xcalloc(Q35_STATE_SLOTS,
+                m->ssm_state[s] = xcalloc(Q35_STATE_SLOTS,
                                           q35_ssm_layer_bytes(c));
             } else {
-                m->kcache[l] = xcalloc(1, q35_kv_layer_bytes(c));
-                m->vcache[l] = xcalloc(1, q35_kv_layer_bytes(c));
+                m->kcache[s] = xcalloc(1, q35_kv_layer_bytes(c));
+                m->vcache[s] = xcalloc(1, q35_kv_layer_bytes(c));
             }
         }
     }
@@ -993,7 +1116,14 @@ int q35_model_open(q35_model *m, const char *root, int max_seq,
         int64_t qkv_dim = 2 * key_dim + val_dim;
         int64_t qwidth = (int64_t)c->n_heads * c->head_dim * (1 + c->attn_gate);
         int64_t mixw = qkv_dim > qwidth ? qkv_dim : qwidth;
+        /* m->up/gate hold three different things across the forward pass: the
+         * linear-attention conv output (stride qkv_dim = 2*key+val), the
+         * gated z row (val_dim), and the MLP intermediate (inter_dim). Size by
+         * the largest so a checkpoint whose qkv_dim exceeds inter_dim (the DiT
+         * text tower: 6144 vs 3584) cannot write past the buffer once a prefill
+         * spans enough tokens. */
         int64_t gatew = val_dim > c->inter_dim ? val_dim : c->inter_dim;
+        if (qkv_dim > gatew) gatew = qkv_dim;
         size_t f = sizeof(float);
         m->x = cwick_xmalloc(chunk * (size_t)c->dim * f);
         m->xn = cwick_xmalloc(chunk * (size_t)c->dim * f);
@@ -1057,6 +1187,20 @@ fail:
     return -1;
 }
 
+int q35_model_open(q35_model *m, const char *root, int max_seq, cwick_error *err) {
+    return q35_open_common(m, root, NULL, NULL, "model.language_model",
+                           "model.language_model", max_seq, -1, err);
+}
+
+int q35_model_open_enc(q35_model *m, const char *root, const char *cfg_path,
+                       const char *subkey, const char *layer_prefix,
+                       const char *io_prefix, int max_seq, cwick_error *err) {
+    /* Text encoders run once per song; leave them lazily mapped (force_resident=0)
+     * so the shared 5.5 GiB shard is not wired a second and third time. */
+    return q35_open_common(m, root, cfg_path, subkey, layer_prefix, io_prefix,
+                           max_seq, 0, err);
+}
+
 void q35_model_close(q35_model *m) {
     if (!m) return;
     /* The GPU views are no-copy wrappers over these buffers, so they have to
@@ -1072,31 +1216,41 @@ void q35_model_close(q35_model *m) {
         free(m->layers[l].lin.conv);
         free(m->layers[l].attn.q_norm);
         free(m->layers[l].attn.k_norm);
+    }
+    /* State is per slot (one per physical layer when not looped). */
+    for (int s = 0; s < m->n_state; s++) {
         /* Unlock before free: munlock of a range that is about to be returned
          * to the allocator is what keeps the next model from inheriting a
          * wired-page count it cannot account for. */
         if (m->state_locked_bytes) {
-            if (m->kcache && m->kcache[l])
-                cwick_mem_unlock_range(m->kcache[l], q35_kv_layer_bytes(c));
-            if (m->vcache && m->vcache[l])
-                cwick_mem_unlock_range(m->vcache[l], q35_kv_layer_bytes(c));
-            if (m->conv_state && m->conv_state[l])
-                cwick_mem_unlock_range(m->conv_state[l],
+            if (m->kcache && m->kcache[s])
+                cwick_mem_unlock_range(m->kcache[s], q35_kv_layer_bytes(c));
+            if (m->vcache && m->vcache[s])
+                cwick_mem_unlock_range(m->vcache[s], q35_kv_layer_bytes(c));
+            if (m->conv_state && m->conv_state[s])
+                cwick_mem_unlock_range(m->conv_state[s],
                                        q35_conv_layer_bytes(c) * Q35_STATE_SLOTS);
-            if (m->ssm_state && m->ssm_state[l])
-                cwick_mem_unlock_range(m->ssm_state[l],
+            if (m->ssm_state && m->ssm_state[s])
+                cwick_mem_unlock_range(m->ssm_state[s],
                                        q35_ssm_layer_bytes(c) * Q35_STATE_SLOTS);
         }
-        if (m->kcache) free(m->kcache[l]);
-        if (m->vcache) free(m->vcache[l]);
-        if (m->conv_state) free(m->conv_state[l]);
-        if (m->ssm_state) free(m->ssm_state[l]);
+        if (m->kcache) free(m->kcache[s]);
+        if (m->vcache) free(m->vcache[s]);
+        if (m->conv_state) free(m->conv_state[s]);
+        if (m->ssm_state) free(m->ssm_state[s]);
     }
     m->state_locked_bytes = 0;
     free(m->kcache);
     free(m->vcache);
     free(m->conv_state);
     free(m->ssm_state);
+    free(m->slot_phys);
+    free(m->loop_scale);
+    free(m->loop_decay);
+    free(m->loop_write);
+    if (m->loop_saf_open) cwick_safetensors_close(&m->loop_saf);
+    if (m->istate_open) cwick_safetensors_close(&m->istate_saf);
+    m->loop_saf_open = m->istate_open = 0;
     free(m->final_norm);
     free(m->rope_cos);
     free(m->rope_sin);
@@ -1164,7 +1318,7 @@ static inline uint16_t f2bf(float f) {
 typedef struct {
     q35_model *m;
     const q35_layer *L;
-    int l, n;
+    int l, s, n;
     int nh, head_k, head_v, key_dim, val_dim, qkv_dim;
 } lin_rec_arg;
 
@@ -1178,7 +1332,7 @@ static void lin_rec_heads(void *argp, int64_t vh0, int64_t vh1) {
     lin_rec_arg *a = (lin_rec_arg *)argp;
     q35_model *m = a->m;
     const q35_layer *L = a->L;
-    const int l = a->l, n = a->n;
+    const int l = a->l, s = a->s, n = a->n;
     const int nh = a->nh, head_k = a->head_k, head_v = a->head_v;
     const int key_dim = a->key_dim, val_dim = a->val_dim, qkv_dim = a->qkv_dim;
     const float rms_eps = m->cfg.rms_eps;
@@ -1193,10 +1347,10 @@ static void lin_rec_heads(void *argp, int64_t vh0, int64_t vh1) {
     float *tmp = cwick_xmalloc((size_t)head_v * sizeof(float));
 
     for (int64_t vh = vh0; vh < vh1; vh++) {
-        const int kh = (int)(vh / Q35_LIN_KV_GROUP);
+        const int kh = (int)(vh / (m->cfg.lin_kv_group > 0 ? m->cfg.lin_kv_group : 1));
         const float a_log = L->lin.a_log[vh];
         const float dt_bias = L->lin.dt_bias[vh];
-        float *S = m->ssm_state[l] + (size_t)vh * (size_t)head_v *
+        float *S = m->ssm_state[s] + (size_t)vh * (size_t)head_v *
                                     (size_t)head_k;   /* [value][key] */
         for (int t = 0; t < n; t++) {
             const float *row = m->up + (size_t)t * qkv_dim;
@@ -1261,7 +1415,7 @@ static void lin_rec_heads(void *argp, int64_t vh0, int64_t vh1) {
  * The three projections are one GEMM each over the whole block; the recurrence
  * then walks positions because it is a scan. Nothing here is per-token-shaped
  * on purpose -- see the note at the top of the file. */
-static void mixer_linear(q35_model *m, int l, int n) {
+static void mixer_linear(q35_model *m, int l, int s, int n) {
     const q35_config *c = &m->cfg;
     const q35_layer *L = &m->layers[l];
     const int D = c->dim;
@@ -1286,7 +1440,7 @@ static void mixer_linear(q35_model *m, int l, int n) {
     double t_rec = q35_prof_on() ? q35_prof_ms() : 0.0;
 
     /* ---- depthwise causal convolution, then SiLU ---- */
-    float *st = m->conv_state[l];   /* [taps-1][qkv_dim] */
+    float *st = m->conv_state[s];   /* [taps-1][qkv_dim] */
     if (n >= taps - 1) {
         for (int t = 0; t < n; t++) {
             float *y = m->up + (size_t)t * qkv_dim;
@@ -1366,6 +1520,7 @@ static void mixer_linear(q35_model *m, int l, int n) {
     ra.m = m;
     ra.L = L;
     ra.l = l;
+    ra.s = s;
     ra.n = n;
     ra.nh = nh;
     ra.head_k = head_k;
@@ -1604,7 +1759,7 @@ static void q35_mm(int64_t m, int64_t ncol, int64_t kk, float alpha,
 
 /* One full-attention layer's mixer: GQA with a per-head Q/K norm, a partial
  * rotation, and an output gate taken from the second half of q_proj. */
-static void mixer_attn(q35_model *m, int l, int n, int64_t pos) {
+static void mixer_attn(q35_model *m, int l, int s, int n, int64_t pos) {
     const q35_config *c = &m->cfg;
     const q35_layer *L = &m->layers[l];
     const int D = c->dim;
@@ -1621,8 +1776,8 @@ static void mixer_attn(q35_model *m, int l, int n, int64_t pos) {
     cwick_gemm_bf16(m->vb, n, D, kv, m->xn, L->attn.wv);
     if (q35_prof_on()) prof_gemm_ms += q35_prof_ms() - t_gemm;
 
-    float *kc = m->kcache[l];
-    float *vc = m->vcache[l];
+    float *kc = m->kcache[s];
+    float *vc = m->vcache[s];
 
     for (int t = 0; t < n; t++) {
         const int64_t p = pos + t;
@@ -1792,6 +1947,132 @@ static void mlp_forward(q35_model *m, int l, int n) {
     if (q35_prof_on()) prof_gemm_ms += q35_prof_ms() - t0;
 }
 
+/* One physical layer (weights layer `l`) using state slot `s`. */
+static void q35_run_layer(q35_model *m, int l, int s, int n, int64_t pos) {
+    const q35_config *c = &m->cfg;
+    const int D = c->dim;
+    static int dbg = -1;
+    if (dbg < 0) {
+        const char *e = getenv("CWICK_Q35_DEBUG");
+        dbg = (e && *e && *e != '0') ? 1 : 0;
+    }
+    const q35_layer *L = &m->layers[l];
+    for (int t = 0; t < n; t++)
+        rms_norm_w(m->xn + (size_t)t * D, m->x + (size_t)t * D, D,
+                   L->in_norm, c->rms_eps);
+    if (L->is_linear) mixer_linear(m, l, s, n);
+    else mixer_attn(m, l, s, n, pos);
+    for (int t = 0; t < n; t++) {
+        float *x = m->x + (size_t)t * D;
+        const float *d = m->down + (size_t)t * D;
+        for (int j = 0; j < D; j++) x[j] += d[j];
+    }
+    if (dbg && l < 4) {
+        const float *x = m->x + (size_t)(n - 1) * D;
+        double sm = 0.0; float amax = 0.0f;
+        for (int j = 0; j < D; j++) { sm += x[j]; if (fabsf(x[j]) > amax) amax = fabsf(x[j]); }
+        CWICK_INFO("q35dbg", "L%d %s post-mixer: mean=%.5f absmax=%.4f",
+                   l, L->is_linear ? "lin " : "full", sm / D, amax);
+    }
+    for (int t = 0; t < n; t++)
+        rms_norm_w(m->xn + (size_t)t * D, m->x + (size_t)t * D, D,
+                   L->post_norm, c->rms_eps);
+    mlp_forward(m, l, n);
+    for (int t = 0; t < n; t++) {
+        float *x = m->x + (size_t)t * D;
+        const float *d = m->down + (size_t)t * D;
+        for (int j = 0; j < D; j++) x[j] += d[j];
+    }
+    if (dbg && l < 4) {
+        const float *x = m->x + (size_t)(n - 1) * D;
+        double sm = 0.0; float amax = 0.0f;
+        for (int j = 0; j < D; j++) { sm += x[j]; if (fabsf(x[j]) > amax) amax = fabsf(x[j]); }
+        CWICK_INFO("q35dbg", "L%d %s post-mlp  : mean=%.5f absmax=%.4f",
+                   l, L->is_linear ? "lin " : "full", sm / D, amax);
+    }
+}
+
+/* The loop boundary in front of a core-entry layer (ACE, orthoinj).
+ *
+ *   write = (hidden @ P^T) * scale                 (first visit only, cached)
+ *   state = first ? initial_state[pos] : hidden
+ *   retained = state * decay
+ *   retained -= (retained . write)/(write . write + eps) * write
+ *   hidden = retained + write
+ */
+static void q35_loop_boundary(q35_model *m, int n, int64_t pos, int first) {
+    const int D = m->cfg.dim;
+    float *W = m->loop_write;
+    if (first) {
+        cwick_gemm_bf16(W, n, D, D, m->x, m->loop_proj);
+        for (int t = 0; t < n; t++) {
+            float *w = W + (size_t)t * D;
+            for (int c = 0; c < D; c++) w[c] *= m->loop_scale[c];
+        }
+    }
+    for (int t = 0; t < n; t++) {
+        float *x = m->x + (size_t)t * D;
+        float *w = W + (size_t)t * D;
+        const float *st = first ? (m->loop_initial + (size_t)(pos + t) * D) : x;
+        double dot_rw = 0.0, dot_ww = (double)m->loop_eps;
+        for (int c = 0; c < D; c++) {
+            double rr = (double)st[c] * m->loop_decay[c];
+            dot_rw += rr * w[c];
+            dot_ww += (double)w[c] * w[c];
+        }
+        double coeff = dot_ww > 0.0 ? dot_rw / dot_ww : 0.0;
+        for (int c = 0; c < D; c++)
+            x[c] = (float)((double)st[c] * m->loop_decay[c] + (double)w[c] * (1.0 - coeff));
+    }
+}
+
+/* Walk physical layers in order, applying the loop boundary at each core
+ * entry for a looped model. Non-looped models run 0..n_layers once. */
+static void q35_forward_layers(q35_model *m, int n, int64_t pos) {
+    const q35_config *c = &m->cfg;
+    if (m->slot_phys) {
+        int visit = 0;
+        for (int oi = 0; oi < m->loop_order_len; oi++) {
+            int p = m->slot_phys[oi];
+            if (p == m->loop_start) { q35_loop_boundary(m, n, pos, visit == 0); visit++; }
+            q35_run_layer(m, p, oi, n, pos);
+            mm_prefill_progress_layer(pos, n, oi + 1, m->loop_order_len);
+        }
+    } else {
+        for (int l = 0; l < c->n_layers; l++) {
+            q35_run_layer(m, l, l, n, pos);
+            mm_prefill_progress_layer(pos, n, l + 1, c->n_layers);
+        }
+    }
+}
+
+int q35_model_encoder_forward(q35_model *m, const int32_t *ids, int n,
+                              float *hidden, cwick_error *err) {
+    const q35_config *c = &m->cfg;
+    const int D = c->dim;
+    int done = 0;
+    while (done < n) {
+        int take = n - done;
+        if (take > Q35_CHUNK) take = Q35_CHUNK;
+        for (int t = 0; t < take; t++) {
+            int32_t id = ids[done + t];
+            if (id < 0 || id >= c->vocab_size) {
+                cwick_error_set(err, CWICK_ERR_CONTRACT, "id %d out of vocab %d", id, c->vocab_size);
+                return -1;
+            }
+            const uint16_t *row = m->embed + (size_t)id * (size_t)D;
+            float *dst = m->x + (size_t)t * D;
+            for (int j = 0; j < D; j++) dst[j] = bf(row + j);
+        }
+        q35_forward_layers(m, take, done);
+        for (int t = 0; t < take; t++)
+            rms_norm_w(hidden + (size_t)(done + t) * D, m->x + (size_t)t * D, D,
+                       m->final_norm, c->rms_eps);
+        done += take;
+    }
+    return 0;
+}
+
 static int forward_chunk(q35_model *m, const int32_t *ids, int n, int64_t pos,
                          float *logits, cwick_error *err) {
     const q35_config *c = &m->cfg;
@@ -1830,55 +2111,7 @@ static int forward_chunk(q35_model *m, const int32_t *ids, int n, int64_t pos,
         for (int j = 0; j < D; j++) dst[j] = bf(row + j);
     }
 
-    for (int l = 0; l < c->n_layers; l++) {
-        const q35_layer *L = &m->layers[l];
-        for (int t = 0; t < n; t++)
-            rms_norm_w(m->xn + (size_t)t * D, m->x + (size_t)t * D, D,
-                       L->in_norm, c->rms_eps);
-
-        if (L->is_linear) mixer_linear(m, l, n);
-        else mixer_attn(m, l, n, pos);
-
-        for (int t = 0; t < n; t++) {
-            float *x = m->x + (size_t)t * D;
-            const float *d = m->down + (size_t)t * D;
-            for (int j = 0; j < D; j++) x[j] += d[j];
-        }
-        if (dbg && l < 4) {
-            const float *x = m->x + (size_t)(n - 1) * D;
-            double s = 0.0;
-            float amax = 0.0f;
-            for (int j = 0; j < D; j++) { s += x[j]; if (fabsf(x[j]) > amax) amax = fabsf(x[j]); }
-            CWICK_INFO("q35dbg", "L%d %s post-mixer: mean=%.5f absmax=%.4f "
-                       "x[0..3]=%.4f %.4f %.4f %.4f",
-                       l, L->is_linear ? "lin " : "full", s / D, amax,
-                       x[0], x[1], x[2], x[3]);
-        }
-        for (int t = 0; t < n; t++)
-            rms_norm_w(m->xn + (size_t)t * D, m->x + (size_t)t * D, D,
-                       L->post_norm, c->rms_eps);
-        mlp_forward(m, l, n);
-        for (int t = 0; t < n; t++) {
-            float *x = m->x + (size_t)t * D;
-            const float *d = m->down + (size_t)t * D;
-            for (int j = 0; j < D; j++) x[j] += d[j];
-        }
-        /* One call per layer: a 512-position block takes ~7 s at the start of
-         * a prompt and ~72 s at 30K, so reporting only at block boundaries
-         * left the live gauges saying "0 / idle" for over a minute at a time. */
-        mm_prefill_progress_layer(pos, n, l + 1, c->n_layers);
-
-        if (dbg && l < 4) {
-            const float *x = m->x + (size_t)(n - 1) * D;
-            double s = 0.0;
-            float amax = 0.0f;
-            for (int j = 0; j < D; j++) { s += x[j]; if (fabsf(x[j]) > amax) amax = fabsf(x[j]); }
-            CWICK_INFO("q35dbg", "L%d %s post-mlp  : mean=%.5f absmax=%.4f "
-                       "x[0..3]=%.4f %.4f %.4f %.4f",
-                       l, L->is_linear ? "lin " : "full", s / D, amax,
-                       x[0], x[1], x[2], x[3]);
-        }
-    }
+    q35_forward_layers(m, n, pos);
 
     rms_norm_w(m->xn, m->x + (size_t)(n - 1) * D, D, m->final_norm, c->rms_eps);
     cwick_gemv_bf16(logits, D, c->vocab_size, m->xn, m->head);
@@ -2327,7 +2560,7 @@ int q35_model_forward(q35_model *m, const int32_t *ids, int n, int64_t pos,
      * loses to 128 round trips per step, while a whole step in one command
      * buffer is 2.9x the CPU pool. Prefill stays on the CPU, where it already
      * runs at 71-79 tok/s. */
-    if (n == 1) {
+    if (n == 1 && !m->slot_phys) {
         int g = gpu_step_checked(m, ids[0], pos, logits, err);
         if (g > 0) return 0;
         if (g < 0) {

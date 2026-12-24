@@ -12,6 +12,10 @@
 #include <sys/mman.h>
 #include <time.h>
 
+#include "ace_decoder.h"
+#include "ace_lm.h"
+#include "ace_dit.h"
+#include "q35.h"
 #include "h3v_gpu.h"
 #include "json.h"
 #include "log.h"
@@ -223,6 +227,11 @@ struct music_model {
     char *vae_root;
     int backend;
     yue2_pipeline *yue2;
+    ace_decoder *ace;
+    ace_lm *a_lm;
+    ace_dit *a_dit;
+    q35_model a_ep, a_el;
+    int a_encs;
     pthread_mutex_t lock;
     bool ready;
     double load_ms;
@@ -784,6 +793,28 @@ static void music_conv_free(music_conv *c) {
 
 void music_model_close(music_model *m) {
     if (!m) return;
+    /* The Metal device and queue are process-wide; hot swaps release only
+     * views. Do this before any backend unmaps its shards, and before the
+     * early returns: the ACE branch used to skip it, leaving its weight and
+     * scratch no-copy views plus the adopted span table alive across the
+     * switch back to WeMM. The next prefill then wrapped pages already cached
+     * over unmapped ACE memory and aborted in IOGPUMetalBuffer init
+     * The device and queue are process-wide; hot swaps release only views.
+     * ACE does not adopt its mmapped shards as weight spans (music_linear_*
+     * wraps individual weight pointers on demand), so its branch must still
+     * release the view cache and scratch rings unconditionally. */
+    if (m->gpu_adopted || m->backend == MUSIC_BACKEND_ACE)
+        h3v_gpu_views_release();
+    if (m->backend == MUSIC_BACKEND_ACE) {
+        if (m->a_lm) ace_lm_close(m->a_lm);
+        if (m->a_dit) ace_dit_close(m->a_dit);
+        if (m->a_encs) { q35_model_close(&m->a_ep); q35_model_close(&m->a_el); }
+        ace_decoder_close(m->ace);
+        pthread_mutex_destroy(&m->lock);
+        free(m->root);
+        free(m);
+        return;
+    }
     if (m->backend == MUSIC_BACKEND_YUE2) {
         yue2_pipeline_close(m->yue2);
         pthread_mutex_destroy(&m->lock);
@@ -792,8 +823,6 @@ void music_model_close(music_model *m) {
         free(m);
         return;
     }
-    /* The Metal device and queue are process-wide; hot swaps release only views. */
-    if (m->gpu_adopted) h3v_gpu_views_release();
     if (m->dav) {
         for (int i = 0; i < m->dav_locked_count; i++) {
             if (!m->dav_locked || !m->dav_locked[i]) continue;
@@ -843,7 +872,10 @@ void music_model_close(music_model *m) {
 const char *music_model_dir(const music_model *m) { return m ? m->root : NULL; }
 const char *music_model_vae_dir(const music_model *m) { return m ? m->vae_root : NULL; }
 const char *music_model_id(const music_model *m) {
-    return m ? (m->backend == MUSIC_BACKEND_YUE2 ? MUSIC_YUE2_ID : MUSIC_SERVED_ID) : NULL;
+    if (!m) return NULL;
+    if (m->backend == MUSIC_BACKEND_YUE2) return MUSIC_YUE2_ID;
+    if (m->backend == MUSIC_BACKEND_ACE) return MUSIC_ACE_ID;
+    return MUSIC_SERVED_ID;
 }
 int music_model_backend(const music_model *m) { return m ? m->backend : -1; }
 bool music_model_ready(const music_model *m) { return m && m->ready; }
@@ -869,6 +901,27 @@ static bool music_root_is_yue2(const char *root) {
     return yue2;
 }
 
+static bool music_root_is_ace(const char *root) {
+    char *path = music_join(root, "config.json");
+    if (!path) return false;
+    char *text = NULL;
+    size_t len = 0;
+    bool ace = false;
+    if (cwick_read_file(path, &text, &len) == 0) {
+        cwick_error err;
+        cwick_error_clear(&err);
+        json_value *j = cwick_json_parse(text, len, &err);
+        if (j) {
+            const char *model = cwick_json_str(cwick_json_get(j, "model"));
+            ace = model && strcmp(model, "ace-music-v1-flash") == 0;
+            cwick_json_free(j);
+        }
+    }
+    free(text);
+    free(path);
+    return ace;
+}
+
 static char *music_yue2_vae_root(const char *root, const char *explicit_root) {
     if (explicit_root && *explicit_root) return cwick_strdup(explicit_root);
     const char *env = getenv("CWICK_YUE2_VAE");
@@ -878,6 +931,53 @@ static char *music_yue2_vae_root(const char *root, const char *explicit_root) {
 
 static music_model *music_model_open_minimax(const char *root, cwick_error *err);
 
+/* ACE-Music-V1-Flash: a three-stage pipeline (looped Qwen3.5-2B LM with its
+ * text encoders -> DiT flow -> audio decoder). Loading validates every stage
+ * and wires the DiT weights, so the model can be selected and hot-switched. */
+static music_model *music_model_open_ace(const char *root, cwick_error *err) {
+    double t0 = music_ms();
+    music_model *m = (music_model *)cwick_xmalloc(sizeof(*m));
+    memset(m, 0, sizeof(*m));
+    m->root = cwick_strdup(root);
+    pthread_mutex_init(&m->lock, NULL);
+    m->backend = MUSIC_BACKEND_ACE;
+
+    uint64_t host = cwick_host_memory_bytes();
+    char *dec = music_join(root, "decoder");
+    if (!dec) { cwick_error_set(err, CWICK_ERR_MEMORY, "out of memory"); goto fail; }
+    if (!ace_decoder_open(&m->ace, dec, err)) { free(dec); goto fail; }
+    free(dec);
+    char *lmd = music_join(root, "lm");
+    char *ditd = music_join(root, "dit");
+    if (!lmd || !ditd) { free(lmd); free(ditd); cwick_error_set(err, CWICK_ERR_MEMORY, "oom"); goto fail; }
+    m->a_lm = ace_lm_open(lmd, 16384, err);
+    if (!m->a_lm) { free(lmd); free(ditd); goto fail; }
+    m->a_dit = ace_dit_open(ditd, err);
+    if (!m->a_dit) { free(lmd); free(ditd); goto fail; }
+    { uint64_t db = ace_dit_make_resident(m->a_dit);
+      CWICK_INFO("music", "ACE DiT weights resident: %.2f GiB", (double)db / 1073741824.0); }
+    {
+        char cfg[1300];
+        snprintf(cfg, sizeof(cfg), "%s/config.json", ditd);
+        if (q35_model_open_enc(&m->a_ep, ditd, cfg, "text_tower", "prompt_encoder.transformer",
+                               "prompt_encoder", 2048, err) == 0 &&
+            q35_model_open_enc(&m->a_el, ditd, cfg, "text_tower", "lyrics_encoder.transformer",
+                               "lyrics_encoder", 2048, err) == 0)
+            m->a_encs = 1;
+        else { free(lmd); free(ditd); goto fail; }
+    }
+    free(lmd); free(ditd);
+    m->load_ms = music_ms() - t0;
+    m->ready = true;
+    CWICK_INFO("music",
+               "ACE-Music-V1-Flash ready: LM + DiT + encoders + decoder, load %.0f ms, "
+               "host RAM %.1f GiB", m->load_ms, (double)host / 1073741824.0);
+    return m;
+fail:
+    music_model_close(m);
+    return NULL;
+}
+
 music_model *music_model_open_ex(const char *root, const char *vae_root,
                                  cwick_error *err) {
     cwick_error_clear(err);
@@ -885,6 +985,7 @@ music_model *music_model_open_ex(const char *root, const char *vae_root,
         cwick_error_set(err, CWICK_ERR_ARGUMENT, "music model root is empty");
         return NULL;
     }
+    if (music_root_is_ace(root)) return music_model_open_ace(root, err);
     if (music_root_is_yue2(root)) {
         char *vae = music_yue2_vae_root(root, vae_root);
         if (!vae) {
@@ -1818,6 +1919,7 @@ bool music_lm_probe(music_model *m, const uint32_t *ids, int64_t n,
     if (logit_rows) *logit_rows = 0;
     if (!m || !ids || !hidden || !logits || !logit_rows || n <= 0 || n > MUSIC_MAX_PROMPT_TOKENS)
         return false;
+    if (m->backend != MUSIC_BACKEND_MINIMAX) return false;
     const int D = MUSIC_LM_HIDDEN;
     const int rows = MUSIC_AUDIO_HEAD_ROWS;
     music_lm_cache cache;
@@ -1946,6 +2048,7 @@ bool music_depth_probe(music_model *m, const float *hidden, uint32_t semantic,
     if (logits) *logits = NULL;
     if (!m || !hidden || !out_hidden || !logits || semantic >= MUSIC_SEMANTIC_VOCAB)
         return false;
+    if (m->backend != MUSIC_BACKEND_MINIMAX) return false;
     const int D = MUSIC_LM_HIDDEN;
     float *sequence = music_f32(8 * D);
     float *projected = music_f32(2 * D);
@@ -3393,6 +3496,337 @@ static bool music_generate_yue2(music_model *m, const music_request *req,
     return ok;
 }
 
+
+#define ACE_FIR_TAPS 271
+#define ACE_FIR_HALF 135
+#define ACE_TRACK 48000
+#define ACE_GAIN_BLOCK (ACE_TRACK * 4)
+#define ACE_GAIN_HOP (ACE_TRACK / 10)
+#define ACE_PROC_BLOCK (ACE_GAIN_HOP * 4)
+
+static void ace_make_fir(float *fir) {
+    /* 4x Hann-windowed sinc (width 32, rolloff 0.95), symmetric 271 taps. */
+    for (int k = 0; k < ACE_FIR_TAPS; k++) {
+        double phase = (double)(k - ACE_FIR_HALF) * (0.95 / 4.0);
+        double s = fabs(phase) < 1e-12 ? 1.0 : sin(M_PI * phase) / (M_PI * phase);
+        double cl = phase < -32.0 ? -32.0 : (phase > 32.0 ? 32.0 : phase);
+        double w = cos(cl * M_PI / 64.0);
+        fir[k] = (float)(s * w * w * (0.95 / 4.0));
+    }
+}
+
+/* BS.1770 K-weighted gated loudness at 48 kHz (two SOS sections), targeting
+ * the release audition's -16 LUFS gain. */
+static double ace_track_gain(const float *pcm, int64_t samples) {
+    static const double sos[2][5] = {
+        {1.53512485958697, -2.69169618940638, 1.19839281085285,
+         -1.69065929318241, 0.73248077421585},
+        {1.0, -2.0, 1.0, -1.99004745483398, 0.99007225036621}
+    };
+    if (samples <= 0) return 1.0;
+    int64_t max_hops = (samples + ACE_GAIN_HOP - 1) / ACE_GAIN_HOP;
+    if (max_hops < 4) max_hops = 4;
+    double *energies = (double *)malloc((size_t)max_hops * sizeof(double));
+    if (!energies) return 1.0;
+    double z[2][2][2] = {{{0.0}}};
+    int64_t nhops = 0;
+    double hop_sum = 0.0;
+    int hop_count = 0;
+    for (int64_t i = 0; i < samples; i++) {
+        double power = 0.0;
+        for (int c = 0; c < 2; c++) {
+            double x = pcm[i * 2 + c];
+            if (!isfinite(x)) { free(energies); return 1.0; }
+            double y1 = sos[0][0] * x + z[0][c][0];
+            z[0][c][0] = sos[0][1] * x - sos[0][3] * y1 + z[0][c][1];
+            z[0][c][1] = sos[0][2] * x - sos[0][4] * y1;
+            double y2 = sos[1][0] * y1 + z[1][c][0];
+            z[1][c][0] = sos[1][1] * y1 - sos[1][3] * y2 + z[1][c][1];
+            z[1][c][1] = sos[1][2] * y1 - sos[1][4] * y2;
+            power += y2 * y2;
+        }
+        hop_sum += power;
+        hop_count++;
+        if (hop_count == ACE_GAIN_HOP) {
+            energies[nhops++] = hop_sum / (double)ACE_GAIN_HOP;
+            hop_sum = 0.0;
+            hop_count = 0;
+        }
+    }
+    if (samples < 4 * ACE_GAIN_HOP) {
+        if (hop_count > 0) {
+            energies[nhops++] = hop_sum / (double)ACE_GAIN_HOP;
+            hop_sum = 0.0;
+            hop_count = 0;
+        }
+        while (nhops < 4) energies[nhops++] = 0.0;
+    }
+    if (nhops < 4) { free(energies); return 1.0; }
+    double thresh = pow(10.0, (-70.0 + 0.691) / 10.0);
+    double sum = 0.0;
+    int64_t audible_n = 0;
+    for (int64_t i = 0; i + 3 < nhops; i++) {
+        double b = (energies[i] + energies[i + 1] + energies[i + 2] + energies[i + 3]) * 0.25;
+        if (b > thresh) { sum += b; audible_n++; }
+    }
+    if (audible_n == 0) { free(energies); return 1.0; }
+    double mean = sum / (double)audible_n;
+    double gsum = 0.0;
+    int64_t gated_n = 0;
+    for (int64_t i = 0; i + 3 < nhops; i++) {
+        double b = (energies[i] + energies[i + 1] + energies[i + 2] + energies[i + 3]) * 0.25;
+        if (b > thresh && b >= mean * 0.1) { gsum += b; gated_n++; }
+    }
+    free(energies);
+    if (gated_n == 0) return 1.0;
+    double gmean = gsum / (double)gated_n;
+    double loudness = -0.691 + 10.0 * log10(gmean);
+    return pow(10.0, (-16.0 - loudness) / 20.0);
+}
+
+/* scipy.signal.resample_poly(audio, 4, 1, window=FIR) for interleaved stereo. */
+static void ace_resample_up4(const float *x, int64_t n, const float *fir, float *y) {
+    float hp[ACE_FIR_TAPS + 1];
+    hp[0] = 0.0f;
+    for (int i = 0; i < ACE_FIR_TAPS; i++) hp[i + 1] = 4.0f * fir[i];
+    int64_t m_end = n * 4;
+    for (int64_t m = 0; m < m_end; m++) {
+        int64_t j = m + 136;
+        int64_t kmin = (j >= 271) ? (j - 271 + 3) / 4 : 0;
+        int64_t kmax = j / 4;
+        if (kmax >= n) kmax = n - 1;
+        float sl = 0.0f, sr = 0.0f;
+        for (int64_t k = kmin; k <= kmax; k++) {
+            float hh = hp[j - 4 * k];
+            sl += x[2 * k] * hh;
+            sr += x[2 * k + 1] * hh;
+        }
+        y[2 * m] = sl;
+        y[2 * m + 1] = sr;
+    }
+}
+
+/* scipy.signal.resample_poly(up, 1, 4, window=FIR). */
+static void ace_resample_down4(const float *up, int64_t n, const float *fir, float *out) {
+    float hp[ACE_FIR_TAPS + 1];
+    hp[0] = 0.0f;
+    for (int i = 0; i < ACE_FIR_TAPS; i++) hp[i + 1] = fir[i];
+    int64_t up_n = n * 4;
+    for (int64_t m = 0; m < n; m++) {
+        int64_t j = 4 * m + 136;
+        int64_t r0 = j - 271;
+        if (r0 < 0) r0 = 0;
+        int64_t r1 = j;
+        if (r1 >= up_n) r1 = up_n - 1;
+        float sl = 0.0f, sr = 0.0f;
+        for (int64_t r = r0; r <= r1; r++) {
+            float hh = hp[j - r];
+            sl += up[2 * r] * hh;
+            sr += up[2 * r + 1] * hh;
+        }
+        out[2 * m] = sl;
+        out[2 * m + 1] = sr;
+    }
+}
+
+/* Oversampled exponential knee at 4x, then 24-bit PCM export. */
+static unsigned char *ace_wav_write48(float *pcm, int64_t samples, size_t *len_out) {
+    if (!pcm || samples <= 0) return NULL;
+    double track_gain = ace_track_gain(pcm, samples);
+    float g = (float)track_gain;
+    for (int64_t i = 0; i < samples * 2; i++) pcm[i] *= g;
+    float fir[ACE_FIR_TAPS];
+    ace_make_fir(fir);
+    size_t up_floats = (size_t)samples * 8;
+    float *up = (float *)malloc(up_floats * sizeof(float));
+    if (!up) return NULL;
+    ace_resample_up4(pcm, samples, fir, up);
+    const float threshold = (float)pow(10.0, -0.01 / 20.0);
+    const float knee = (float)pow(10.0, -2.0 / 20.0);
+    const float room = threshold - knee;
+    for (size_t i = 0; i < up_floats; i++) {
+        float v = up[i];
+        float mag = fabsf(v);
+        if (mag > knee) {
+            float clipped = threshold - room * expf(-(mag - knee) / room);
+            up[i] = v >= 0.0f ? clipped : -clipped;
+        }
+    }
+    ace_resample_down4(up, samples, fir, pcm);
+    free(up);
+    for (int64_t i = 0; i < samples * 2; i++) {
+        if (pcm[i] > 1.0f) pcm[i] = 1.0f;
+        else if (pcm[i] < -1.0f) pcm[i] = -1.0f;
+    }
+    uint32_t data_bytes = (uint32_t)((uint64_t)samples * 6u);
+    size_t len = 44u + (size_t)data_bytes;
+    unsigned char *wav = (unsigned char *)cwick_xmalloc(len);
+    memcpy(wav, "RIFF", 4); music_wr32(wav + 4, (uint32_t)(len - 8));
+    memcpy(wav + 8, "WAVEfmt ", 8); music_wr32(wav + 16, 16);
+    music_wr16(wav + 20, 1); music_wr16(wav + 22, 2);
+    music_wr32(wav + 24, ACE_TRACK); music_wr32(wav + 28, ACE_TRACK * 6);
+    music_wr16(wav + 32, 6); music_wr16(wav + 34, 24);
+    memcpy(wav + 36, "data", 4); music_wr32(wav + 40, data_bytes);
+    unsigned char *p = wav + 44;
+    for (int64_t i = 0; i < samples * 2; i++) {
+        float qf = rintf(pcm[i] * 8388608.0f);
+        long q = (long)qf;
+        if (q > 8388607L) q = 8388607L;
+        if (q < -8388608L) q = -8388608L;
+        uint32_t u = (uint32_t)(int32_t)q;
+        p[0] = (unsigned char)(u & 0xffu);
+        p[1] = (unsigned char)((u >> 8) & 0xffu);
+        p[2] = (unsigned char)((u >> 16) & 0xffu);
+        p += 3;
+    }
+    *len_out = len;
+    return wav;
+}
+
+typedef struct {
+    const music_request *req;
+} ace_prog_ctx;
+
+static void ace_lm_progress_cb(void *ctx, int stage, int64_t done,
+                               int64_t total, double frac) {
+    const music_request *req = ((ace_prog_ctx *)ctx)->req;
+    if (!req->progress) return;
+    req->progress(req->progress_ctx,
+                  stage == 0 ? MUSIC_PHASE_PLAN : MUSIC_PHASE_GLOBAL,
+                  done, total, frac);
+}
+
+static void ace_dit_progress_cb(void *ctx, int64_t done, int64_t total) {
+    const music_request *req = ((ace_prog_ctx *)ctx)->req;
+    if (!req->progress) return;
+    req->progress(req->progress_ctx, MUSIC_PHASE_FLOW, done, total,
+                  total > 0 ? (double)done / (double)total : 0.0);
+}
+
+static void ace_dec_progress_cb(void *ctx, int done, int total) {
+    const music_request *req = ((ace_prog_ctx *)ctx)->req;
+    if (!req->progress) return;
+    req->progress(req->progress_ctx, MUSIC_PHASE_VOCODER, done, total,
+                  total > 0 ? (double)done / (double)total : 0.0);
+}
+
+static bool music_generate_ace(music_model *m, const music_request *req,
+                               unsigned char **out_wav, size_t *out_len,
+                               music_timing *tim, cwick_error *err) {
+    if (tim) { memset(tim, 0, sizeof(*tim)); tim->backend = MUSIC_BACKEND_ACE; tim->output_rate = 48000; }
+    const char *caption = (req->prompt && *req->prompt) ? req->prompt : "instrumental music, calm";
+    const char *lyrics = (req->lyrics && *req->lyrics) ? req->lyrics : "[Instrumental]";
+    int seconds = req->seconds > 0 ? req->seconds : 10;
+    int fsteps = req->steps > 0 ? req->steps : 15;
+    uint64_t seed = req->seed ? req->seed : 42;
+    const _Atomic int *cancel = req->cancel;
+    (void)cancel;
+    ace_prog_ctx pc = { req };
+
+    double t_all = music_ms();
+    if (req->progress) req->progress(req->progress_ctx, MUSIC_PHASE_LOAD, 0, 1, 0.0);
+    if (req->progress) req->progress(req->progress_ctx, MUSIC_PHASE_LOAD, 1, 1, 1.0);
+    ace_lm_result res;
+    if (!ace_lm_generate_ex(m->a_lm, caption, lyrics, seconds, seed, 0,
+                            ace_lm_progress_cb, &pc, &res, err)) return false;
+    int F = (int)res.music_count;
+    if (F <= 0) { ace_lm_result_free(&res); cwick_error_set(err, CWICK_ERR_STATE, "ACE LM produced no music tokens"); return false; }
+    double t_lm = music_ms();
+    if (tim) {
+        tim->global_lm_ms = t_lm - t_all;
+        tim->semantic_tokens = F;
+        tim->requested_seconds = seconds;
+        tim->flow_steps = fsteps;
+    }
+
+    uint32_t *pid = NULL, *lid = NULL;
+    char *cond_prompt = NULL, *cond_lyric = NULL;
+    int64_t pn = 0, ln = 0;
+    int H = ace_dit_tower_dim(m->a_dit);
+    float *prom = NULL, *lric = NULL, *lat = NULL, *pcm = NULL;
+    int64_t samples = 0;
+    bool ok = false;
+    if (req->progress) req->progress(req->progress_ctx, MUSIC_PHASE_TOKENIZE, 0, 1, 0.0);
+    ace_condition_texts(res.plan, caption, lyrics, seconds, &cond_prompt, &cond_lyric);
+    if (!cond_prompt || !cond_lyric) {
+        cwick_error_set(err, CWICK_ERR_MEMORY, "oom");
+        goto ace_done;
+    }
+    if (!ace_dit_tokenize(m->a_dit, cond_prompt, &pid, &pn, err)) goto ace_done;
+    if (!ace_dit_tokenize(m->a_dit, cond_lyric, &lid, &ln, err)) goto ace_done;
+    prom = (float *)malloc((size_t)pn * H * 4);
+    lric = (float *)malloc((size_t)ln * H * 4);
+    if (!prom || !lric) { cwick_error_set(err, CWICK_ERR_MEMORY, "oom"); goto ace_done; }
+    CWICK_INFO("music", "ACE DiT encoders: prompt %lld tok, lyrics %lld tok, enc max_seq %d",
+               (long long)pn, (long long)ln,
+               m->a_ep.cfg.max_seq_len > 0 ? m->a_ep.cfg.max_seq_len : -1);
+    if (pn > m->a_ep.cfg.max_seq_len || ln > m->a_el.cfg.max_seq_len) {
+        cwick_error_set(err, CWICK_ERR_CONTRACT,
+                        "ACE prompt/lyrics exceed encoder sequence window (prompt %lld > %d, lyrics %lld > %d)",
+                        (long long)pn, m->a_ep.cfg.max_seq_len,
+                        (long long)ln, m->a_el.cfg.max_seq_len);
+        goto ace_done;
+    }
+    if (q35_model_encoder_forward(&m->a_ep, (const int32_t *)pid, (int)pn, prom, err) != 0) goto ace_done;
+    if (q35_model_encoder_forward(&m->a_el, (const int32_t *)lid, (int)ln, lric, err) != 0) goto ace_done;
+    if (req->progress) req->progress(req->progress_ctx, MUSIC_PHASE_TOKENIZE, 1, 1, 1.0);
+
+    double t_enc = music_ms();
+    if (tim) tim->tokenize_ms = t_enc - t_lm;
+    if (req->progress) req->progress(req->progress_ctx, MUSIC_PHASE_FLOW, 0, 1, 0.0);
+    lat = (float *)malloc((size_t)F * 128 * 4);
+    if (!lat) { cwick_error_set(err, CWICK_ERR_MEMORY, "oom"); goto ace_done; }
+    if (ace_dit_generate_latents_ex(m->a_dit, res.music, F, 1.0f, prom, (int)pn, lric, (int)ln,
+                                    fsteps, seed, lat, ace_dit_progress_cb, &pc) != 0) {
+        cwick_error_set(err, CWICK_ERR_STATE, "ACE DiT flow failed");
+        goto ace_done;
+    }
+    double t_dit = music_ms();
+    if (tim) tim->flow_ms = t_dit - t_enc;
+    if (req->progress) req->progress(req->progress_ctx, MUSIC_PHASE_VOCODER, 0, 1, 0.0);
+    if (!ace_decoder_decode(m->ace, lat, F, &pcm, &samples,
+                            ace_dec_progress_cb, &pc, err)) goto ace_done;
+    double t_dec = music_ms();
+    if (tim) tim->vocoder_ms = t_dec - t_dit;
+    if (req->progress) req->progress(req->progress_ctx, MUSIC_PHASE_WAV, 0, 1, 0.0);
+    *out_wav = ace_wav_write48(pcm, samples, out_len);
+    if (!*out_wav) {
+        cwick_error_set(err, CWICK_ERR_MEMORY, "ACE WAV output allocation failed");
+        goto ace_done;
+    }
+    double t_wav = music_ms();
+    if (req->progress) req->progress(req->progress_ctx, MUSIC_PHASE_WAV, 1, 1, 1.0);
+    if (tim) {
+        tim->wav_ms = t_wav - t_dec;
+        tim->frames = F;
+        tim->output_samples = samples;
+        tim->output_bytes = *out_len;
+        tim->total_ms = t_wav - t_all;
+    }
+    int windows = 0;
+    for (int prev = 0; prev < F;) {
+        int target = prev ? prev + 512 : 256;
+        int end = F < target ? F : target;
+        windows++;
+        prev = end;
+    }
+    CWICK_INFO("music",
+               "ACE /v1/generate full chain: plan+music %.0fms (%d tokens, %.1ftok/s), "
+               "tokenize+encode %.0fms, flow %.0fms (%d windows x %d forwards, %d steps), decoder %.0fms, "
+               "wav %.0fms, total %.0fms, %.2fs 48k audio",
+               t_lm - t_all, F, (t_lm - t_all) > 0 ? F * 1000.0 / (t_lm - t_all) : 0.0,
+               t_enc - t_lm, t_dit - t_enc,
+               windows, fsteps + 1, fsteps,
+               t_dec - t_dit, t_wav - t_dec, t_wav - t_all,
+               (double)samples / 48000.0);
+    ok = true;
+ace_done:
+    free(pid); free(lid); free(cond_prompt); free(cond_lyric);
+    free(prom); free(lric); free(lat); free(pcm);
+    ace_lm_result_free(&res);
+    return ok;
+}
+
 bool music_generate(music_model *m, const music_request *req,
                     unsigned char **out_wav, size_t *out_len,
                     music_timing *tim, cwick_error *err) {
@@ -3405,6 +3839,8 @@ bool music_generate(music_model *m, const music_request *req,
     }
     if (m->backend == MUSIC_BACKEND_YUE2)
         return music_generate_yue2(m, req, out_wav, out_len, tim, err);
+    if (m->backend == MUSIC_BACKEND_ACE)
+        return music_generate_ace(m, req, out_wav, out_len, tim, err);
     if (req->task != MUSIC_TASK_GENERATE && req->task != MUSIC_TASK_COVER) {
         cwick_error_set(err, CWICK_ERR_ARGUMENT, "unknown music task");
         return false;
@@ -3602,4 +4038,66 @@ done:
     if (tim) *tim = t;
     pthread_mutex_unlock(&m->lock);
     return false;
+}
+
+
+static unsigned ace_rd32le(const unsigned char *p) {
+    return (unsigned)p[0] | ((unsigned)p[1] << 8) |
+           ((unsigned)p[2] << 16) | ((unsigned)p[3] << 24);
+}
+
+bool music_ace_audio_selftest(void) {
+    bool ok = true;
+    /* K-weighted -16 LUFS track gain at exact block/hop boundaries and for
+     * tracks shorter than one 0.4 s gating window (partial hop padded). */
+    struct { int64_t n; double want; } cases[] = {
+        {1000, 2.1537445230121355},
+        {9600, 0.6955710997976333},
+        {19200, 0.49188702864134737},
+        {24000, 0.4919053653923163},
+        {48000, 0.49189824707076696},
+    };
+    for (size_t k = 0; k < sizeof(cases) / sizeof(cases[0]); k++) {
+        int64_t n = cases[k].n;
+        float *pcm = (float *)malloc((size_t)n * 2 * sizeof(float));
+        if (!pcm) return false;
+        for (int64_t i = 0; i < n; i++) {
+            double t = (double)i / 48000.0;
+            pcm[2 * i] = (float)(0.35 * sin(2.0 * M_PI * 997.0 * t));
+            pcm[2 * i + 1] = (float)(0.25 * sin(2.0 * M_PI * 1499.0 * t));
+        }
+        double g = ace_track_gain(pcm, n);
+        if (fabs(g - cases[k].want) > 5e-4 * fabs(cases[k].want)) ok = false;
+        free(pcm);
+    }
+    /* 48 kHz stereo 24-bit WAV header and length. */
+    {
+        int64_t ns = 2400;
+        float *pcm = (float *)malloc((size_t)ns * 2 * sizeof(float));
+        if (!pcm) return false;
+        for (int64_t i = 0; i < ns; i++) {
+            double t = (double)i / 48000.0;
+            pcm[2 * i] = (float)(0.2 * sin(2.0 * M_PI * 440.0 * t));
+            pcm[2 * i + 1] = (float)(0.15 * sin(2.0 * M_PI * 660.0 * t));
+        }
+        size_t len = 0;
+        unsigned char *wav = ace_wav_write48(pcm, ns, &len);
+        size_t want_len = 44u + (size_t)ns * 6u;
+        if (!wav || len != want_len) ok = false;
+        if (wav) {
+            if (memcmp(wav, "RIFF", 4) != 0 || ace_rd32le(wav + 4) != (unsigned)(want_len - 8u) ||
+                memcmp(wav + 8, "WAVEfmt ", 8) != 0 || ace_rd32le(wav + 16) != 16u ||
+                wav[20] != 1 || wav[21] != 0 || wav[22] != 2 || wav[23] != 0 ||
+                ace_rd32le(wav + 24) != 48000u || ace_rd32le(wav + 28) != 288000u ||
+                wav[32] != 6 || wav[33] != 0 || wav[34] != 24 || wav[35] != 0 ||
+                memcmp(wav + 36, "data", 4) != 0 || ace_rd32le(wav + 40) != (unsigned)(ns * 6))
+                ok = false;
+            bool nonzero = false;
+            for (size_t i = 44; i < len; i++) if (wav[i]) { nonzero = true; break; }
+            if (!nonzero) ok = false;
+            free(wav);
+        }
+        free(pcm);
+    }
+    return ok;
 }

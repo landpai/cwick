@@ -19,8 +19,9 @@
 - `POST /v1/videos`（以及 `/videos`）—— 异步视频生成，需要 `--videos DIR`。JSON 传 `prompt`、`size`、`seconds`、可选的 `image`（base64 或 data URL，参考图条件）以及可选的 `variant`（仅 `"Ref2VA"`，大小写不敏感；别名 `model_variant`）。画布每轴 256–2560、按 32 对齐（2K 如 2560×1440 可用，4K 会被拒绝）；DiT 行数随画布近似平方增长，2K 全 30 步要数小时。可选的 `steps`（整数 1–30，默认 0 = 30 步完整调度）为本次任务设置流匹配采样步数；较小的值（2–4）以更低细节换取数分钟即可出片的验证片段。视频接口只使用全模态参考 transformer：首帧/尾帧分区不探测、不加载、也不接受，指定该名字会以 HTTP 400 拒绝并返回可用变体。VAE 与文本编码器保持常驻映射。返回带 `id` 的任务（任务对象也含请求的 `steps`）。`GET /v1/videos/{id}` 轮询（`status`、`progress`、规范化的 `variant`、`reference_image`，完成后带 `cwick` 计时对象），`GET /v1/videos/{id}/content` 流式返回 mp4。完成任务的 `cwick` 对象含 `spatial_corr`、`snr_db`、`suspect_noise`：`spatial_corr` 过低表示生成的帧仍是白噪声，即便已经封装出合法的 mp4。对应计数器 `cwick:video_suspect_noise_jobs_total` 在 `/v1/metrics` 上暴露。视频权重阶段在装得下内存上限（`--mem-fraction`，默认 RAM 的 80%）且禁 swap 生效时 wire 常驻；超预算阶段保留为惰性 SSD 映射。`CWICK_H3V_WIRE=0/1` 可覆盖，`cwick:model_resident_bytes` / `cwick:model_wired` 回报决策。参考图默认同时进入文本呈现；`CWICK_H3V_REF_PRESENT=0` 回到裸 prompt，`CWICK_H3V_REF_EDGE=N` 让参考图按自身短边而非生成画布编码。见 `docs/DECISIONS.zh-CN.md` §94、§97、§101–§103。
 - `POST|GET /v1/generate`（以及 `/generate`）、`GET /v1/generate/{id}`、
   `GET /v1/generate/{id}/content`、`GET /v1/generate/record-generation?id=…`、
-  `POST /v1/generate/upload-cover` —— MiniMax-Music3 生成与翻唱任务；需要 `--music DIR`
-  或 `CWICK_MUSIC_MODEL`。见下文 **Music3 生成**。
+  `POST /v1/generate/upload-cover` —— MiniMax-Music3 生成与翻唱、YuE2-3B 或
+  ACE-Music-V1-Flash 纯音乐/带人声任务；需要最多三个 `--music DIR` 或 `CWICK_MUSIC_MODEL`。
+  见下文 **音乐生成**。
 - `GET /v1/realtime?model=Sophon-Realtime-32B-Tag` —— WebSocket 升级，用于全双工语音；需要 `--rt DIR` 且已切换到该模型 id。音频以 base64 PCM16 的 `input_audio_buffer.append` 事件进入，以 `response.audio.delta` 返回；`GET /v1/realtime/stats` 给出聚合后的全链路计数。事件列表、耗时字段与 H5 TeachMe 应用见 `docs/REALTIME.zh-CN.md`。
 - `GET /v1/metrics`（以及 `/metrics`）—— Prometheus 文本，采用 vLLM 的命名。`cwick:model_loaded`（1/0）是实时的常驻状态位；`cwick:model_info` 保留上一次成功装载的 checkpoint 标签。
 - `POST /v1/auth/login`、`GET /v1/auth/status`、`POST /v1/auth/logout` —— 单用户登录 endpoint。登录接受 `{"password":"..."}`，设置 HttpOnly 的 `cwick_session` cookie 并返回一个 Bearer token。配置了密码之后，其他每一个 API/metrics/logs endpoint 在没有它时都返回 401；`/`、应用 HTML 和管理页面则重定向到 `/login`。
@@ -271,18 +272,18 @@ prompt"的入口）。按名拒绝、绝不静默降级：非空的 `stop_sequen
 
 ## 音乐生成
 
-`POST /v1/generate`（也包括 `/generate`）接收 MiniMax-Music3 或 YuE2-3B 任务并立即返回。
-用可重复的 `--music DIR`（或 `CWICK_MUSIC_MODEL`）配置一至两个目标；第一个有效请求会释放
-之前的常驻管线并装载所选后端。并发的第二次提交会被拒绝，不会装载另一个模型。任务 id
-同时出现在 `data.taskId` 与 `data.id`，同一响应也带本地任务字段。
+`POST /v1/generate`（也包括 `/generate`）接收 MiniMax-Music3、YuE2-3B 或 ACE-Music-V1-Flash
+任务并立即返回。用可重复的 `--music DIR`（或 `CWICK_MUSIC_MODEL`）配置最多三个目标；第一个
+有效请求会释放之前的常驻管线并装载所选后端。并发的第二次提交会被拒绝，不会装载另一个模型。
+任务 id 同时出现在 `data.taskId` 与 `data.id`，同一响应也带本地任务字段。
 
 `GET /v1/config` 通过 `music_models[]` 报告每个目标的 `id`、`dir`、`vae_dir`、`backend`、
 `loaded` 与 `complete`，并通过 `music_model` 报告当前目标。`POST /v1/models/switch`
-接受两个 served id；切换前先校验完整 checkpoint，再释放旧管线。
+接受每个已服务的音乐 id；切换前先校验完整 checkpoint，再释放旧管线。
 
 | 字段 | 行为 / 默认值 |
 |---|---|
-| `model` | 可选；若出现只能是 `MiniMax-Music3` |
+| `model` | 可选；默认值取决于已配置目标；可为 `MiniMax-Music3`、`YuE2-3B` 或 `ACE-Music-V1-Flash` |
 | `prompt` / `gpt_description_prompt` | 音乐描述；别名必须一致；`prompt` 或 `style` 必填 |
 | `style` | 英文 Structured Caption，最多 4000 字节；`customMode:true` 时优先于 `prompt` |
 | `lyrics` | 带段落标签的演唱文本。带人声生成必须有实际唱词；纯音乐只接受段落标签 |
@@ -309,7 +310,7 @@ base64/data-URL WAV，也可用 `taskId` + `audioId`（都是本地任务 id）�
 `GET /v1/generate/{id}` 返回详细本地任务（`status`、`phase`、`progress`、请求字段、
 `stage_history`、`timing`、输出元数据与 `content_url`）。
 `GET /v1/generate/record-generation?id=…` 把同一对象包进 Suno 风格信封。
-`GET /v1/generate/{id}/content` 返回完成的 32 kHz、16 bit 立体声 WAV；未完成时返回 409。
+`GET /v1/generate/{id}/content` 返回完成的 16-bit 立体声 WAV——Music3 为 32 kHz，YuE2 与 ACE 为 48 kHz；未完成时返回 409。
 stdout 记录 load、tokenize、reference encode、global LM、depth、condition、flow、
 vocoder 与 WAV 各阶段。
 
@@ -341,9 +342,34 @@ sampling 对象出现未知键会直接报错。Music3 专属的 cover 参考、
 以及截断/裁剪标志；stdout 报告 load、tokenize、ABC、semantic、NAR、VAE、WAV；指标使用
 `cwick:music_model_jobs_total{model="YuE2-3B",...}` 及对应阶段计数。
 
+### ACE-Music-V1-Flash 生成
+
+ACE 使用 `model:"ACE-Music-V1-Flash"`，只支持文生音乐：cover 任务与参考音频字段会被拒绝。
+它用 C 运行循环 Qwen3.5-2B 语言模型、两个 24 层 Qwen3.5 文本编码器、24 层 DiT flow 与折叠
+2-D 解码器。权重保持 BF16，不剪枝、无运行时转换；DiT（5.47 GiB）wired 常驻，其余管线随它
+一起装载后再切换。通用字段 `style`/`prompt`、`lyrics`、`title`、`duration`/`seconds`、
+`steps`、`seed`、`customMode` 与 `instrumental` 适用，规则如下：
+
+| 字段 | 行为 / 默认值 |
+|---|---|
+| `model` | `ACE-Music-V1-Flash` |
+| `prompt` / `style` | caption/描述；至少一个必填。`customMode:true` 时 `style` 优先 |
+| `lyrics` | 唱词；带人声请求必须有实际唱词，`instrumental:true` 提交纯音乐 |
+| `duration` / `seconds` | 整数 1–360，默认 15 |
+| `steps` | 整数 1–100，默认 **50** 步 Euler flow |
+| `seed` | 整数 0–9007199254740991，默认 0 |
+| `title` | 可选，最多 80 字节 |
+| `customMode`、`instrumental` | 布尔值，默认 `false` |
+
+产物为 48 kHz、16-bit 立体声 WAV。任务详情实时报告 `load`、`plan`、`global_lm`
+（`steps_done`/`steps_total`）、`tokenize`、`flow`、`vocoder` 与 `wav` 阶段以及 token/窗口
+计数和完整 `timing` 对象。stdout 记录同样阶段与逐请求 ACE 摘要（plan+music ms 与 tok/s、
+编码器、flow 窗口 × 步数、decoder、WAV、总计与输出秒数）。
+
 ### App5 / 音乐行为
 
-内置 App5 区分**带人声**与**纯音乐**模式，并提供 MiniMax-Music3 / YuE2-3B 选择器。
+内置 App5 区分**带人声**与**纯音乐**模式，并提供 ACE-Music-V1-Flash / MiniMax-Music3 /
+YuE2-3B 选择器。ACE 存在时默认选中并提交 50 步。
 主题可展开成按时长设计的英文 Structured Caption；带人声模式还会写、校验歌词，纯音乐
 模式要求 `Vocals: None` 并只提交段落标签。YuE2 带人声任务会附带从开头就有人声音符的
 显式 ABC，纯音乐任务使用 `cot:"off"`。
@@ -352,7 +378,7 @@ timbre 与 rhythm，而不是声称转写或分离源音频。分析步骤不提
 开始生成。
 
 生成完成后，App5 切回文本/多模态模型自动回评。System One 通过 `audios` 接收生成的
-WAV，返回 clean、coherent、pleasant 三个 `noul` 概率，其均值显示为 0–100 分，并以 90 分
+WAV，返回 clean、coherent、pleasant 三个 `noul` 概率，其均值显示为 0–100 分，并以 **99** 分
 为达标门槛。带人声任务还要求 vocal-presence 概率至少 0.5，避免总分很高却接受了纯音乐
 产物。另一次 WeMM chat 请求提供 issues、summary 与可执行 suggestion。回评失败
 不会影响成品的播放与下载。有参考音频且分数低于门槛时，修正操作会结合回评建议重写

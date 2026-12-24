@@ -1335,8 +1335,9 @@ static void usage(void) {
            "                 The video model is switched to at runtime from\n"
            "                 POST /v1/models/switch (id MiniMax-H3); switching\n"
            "                 releases the previous resident pipeline first.\n"
-           "  --music DIR    register a music checkpoint (repeatable, max 2):\n"
-           "                 MiniMax-Music3 or YuE2-3B. Expose async POST/GET\n"
+           "  --music DIR    register a music checkpoint (repeatable, max 3):\n"
+           "                 MiniMax-Music3, YuE2-3B or ACE-Music-V1-Flash.\n"
+           "                 Expose async POST/GET\n"
            "                 /v1/generate plus GET /v1/generate/{id}/content.\n"
            "                 CWICK_MUSIC_MODEL supplies the first default.\n"
            "                 YuE2's VAE comes from CWICK_YUE2_VAE or ../YuE2-Vae.\n"
@@ -1634,9 +1635,9 @@ int main(int argc, char **argv) {
         const char *video_dir = getenv("CWICK_VIDEO_MODEL");
         /* --rt wins over the environment variable, same rationale as --img. */
         const char *rt_dir = getenv("CWICK_REALTIME_MODEL");
-        /* --music is repeatable: Music3 first, then YuE2. The environment
-         * variable remains the first default for existing launchers. */
-        const char *music_dirs[2];
+        /* --music is repeatable: Music3, YuE2 and ACE-Music-V1-Flash. The
+         * environment variable remains the first default for existing launchers. */
+        const char *music_dirs[3];
         int music_dirs_n = 0;
         const char *music_env = getenv("CWICK_MUSIC_MODEL");
         if (music_env && *music_env) music_dirs[music_dirs_n++] = music_env;
@@ -1728,12 +1729,12 @@ int main(int argc, char **argv) {
                 rt_dir = need_arg(&i, argc, argv, "--rt");
             else if (strcmp(argv[i], "--music") == 0) {
                 const char *dir = need_arg(&i, argc, argv, "--music");
-                if (music_dirs_n >= 2) {
-                    fprintf(stderr, "cwick serve: at most 2 --music targets\n");
+                if (music_dirs_n >= 3) {
+                    fprintf(stderr, "cwick serve: at most 3 --music targets\n");
                     return 2;
                 }
                 /* An explicit target supersedes CWICK_MUSIC_MODEL as the first
-                 * default, while a second --music appends the other backend. */
+                 * default, while later --music flags append other backends. */
                 if (music_dirs_n == 1 && music_dirs[0] == music_env) music_dirs_n = 0;
                 music_dirs[music_dirs_n++] = dir;
             }

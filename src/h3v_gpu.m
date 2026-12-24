@@ -1029,8 +1029,8 @@ static int g_bad;
  * The slots hold Objective-C objects only: no-copy views do not own the CPU
  * pages, so this copies no weights, changes no math, and costs one pointer per
  * slot. CWICK_H3V_CB_GUARD=0 restores the old (unguarded) behaviour for A/B. */
-#define H3VM_CB_RING 64
-#define H3VM_BUF_RING 256
+#define H3VM_CB_RING 256
+#define H3VM_BUF_RING 1024
 static id<MTLCommandBuffer> g_cb_ring[H3VM_CB_RING];
 static id<MTLBuffer> g_cb_buf_ring[H3VM_BUF_RING];
 static int g_cb_ring_pos;
@@ -1045,8 +1045,18 @@ static int h3vm_cb_guard(void) {
     return g_cb_guard;
 }
 
+/* A retained ring alone is not enough under long prefills: thousands of tiny
+ * GEMM submissions can wrap the ring before the GPU completion queue has
+ * walked the command buffers' resource lists, so a covered slot is deallocated
+ * while IOGPUMetalCommandBufferStorageReset is still using it. Drain only when
+ * a slot is actually still in flight, so the common case stays asynchronous. */
+static void h3vm_drain_cb(id<MTLCommandBuffer> cb) {
+    if (cb && cb.status < MTLCommandBufferStatusCompleted) [cb waitUntilCompleted];
+}
+
 static void h3vm_retain_cb(id<MTLCommandBuffer> cb) {
     if (!cb || !h3vm_cb_guard()) return;
+    h3vm_drain_cb(g_cb_ring[g_cb_ring_pos]);
     g_cb_ring[g_cb_ring_pos] = cb;
     g_cb_ring_pos = (g_cb_ring_pos + 1) % H3VM_CB_RING;
 }
@@ -1062,7 +1072,10 @@ static void h3vm_retain_tmp(id<MTLBuffer> b) {
 }
 
 static void h3vm_cb_ring_clear(void) {
-    for (int i = 0; i < H3VM_CB_RING; i++) g_cb_ring[i] = nil;
+    for (int i = 0; i < H3VM_CB_RING; i++) {
+        h3vm_drain_cb(g_cb_ring[i]);
+        g_cb_ring[i] = nil;
+    }
     for (int i = 0; i < H3VM_BUF_RING; i++) g_cb_buf_ring[i] = nil;
     g_cb_ring_pos = 0;
     g_cb_buf_pos = 0;
@@ -1077,6 +1090,79 @@ typedef struct {
 static h3vm_span g_span[H3VM_SPANS];
 static int g_spans;
 
+/* Scratch views must be cached per CPU page, not created fresh per call.
+ * Metal's hazard tracking is per MTLBuffer object: when two items of one
+ * concurrent batch land on the same 4 KiB page through distinct no-copy
+ * buffers, the driver cannot see the read/write dependency and dispatches
+ * race (WeMM System One gave 0.848 / 0.922 / 0.978 on identical requests).
+ * Reusing one MTLBuffer for the same page makes the hazard explicit. */
+/* The cache has no fixed slot count: a full WeMM prefill touches tens of
+ * thousands of distinct 4 KiB pages, so any bounded round-robin cache evicts
+ * an MTLBuffer that is still in an in-flight command buffer's resource list.
+ * Releasing it there crashed later in IOGPUMetalCommandBufferStorageReset
+ * (objc_msgSend on a freed buffer). Entries live until h3vm_views_release(),
+ * which first drains every in-flight command buffer; a switch to another
+ * model frees the whole table and its no-copy views together. */
+typedef struct {
+    uintptr_t page;
+    size_t len;
+    const void *buf; /* CFBridgingRetain'd id<MTLBuffer> */
+} h3vm_view;
+static h3vm_view *g_view;
+static size_t g_view_cap, g_view_used;
+
+static size_t h3vm_view_hash(uintptr_t page, size_t mask) {
+    return ((size_t)(page >> 12) * (size_t)2654435761u) & mask;
+}
+
+static id<MTLBuffer> h3vm_view_lookup(uintptr_t base, size_t need) {
+    if (!g_view || !g_view_cap) return nil;
+    size_t mask = g_view_cap - 1, i = h3vm_view_hash(base, mask);
+    while (g_view[i].page) {
+        if (g_view[i].page == base && g_view[i].len >= need)
+            return (__bridge id<MTLBuffer>)g_view[i].buf;
+        i = (i + 1) & mask;
+    }
+    return nil;
+}
+
+static int h3vm_view_insert(uintptr_t base, size_t need, id<MTLBuffer> b) {
+    if ((g_view_used + 1) * 10 >= g_view_cap * 7) {
+        size_t ncap = g_view_cap ? g_view_cap * 2 : 1024;
+        h3vm_view *nv = (h3vm_view *)calloc(ncap, sizeof(*nv));
+        if (!nv) return -1;
+        for (size_t i = 0; i < g_view_cap; i++) {
+            if (!g_view[i].page) continue;
+            size_t j = h3vm_view_hash(g_view[i].page, ncap - 1);
+            while (nv[j].page) j = (j + 1) & (ncap - 1);
+            nv[j] = g_view[i];
+        }
+        free(g_view);
+        g_view = nv;
+        g_view_cap = ncap;
+    }
+    size_t mask = g_view_cap - 1, i = h3vm_view_hash(base, mask);
+    while (g_view[i].page) i = (i + 1) & mask;
+    g_view[i].page = base;
+    g_view[i].len = need;
+    g_view[i].buf = CFBridgingRetain(b);
+    g_view_used++;
+    return 0;
+}
+
+static void h3vm_view_cache_clear(void) {
+    for (size_t i = 0; i < g_view_cap; i++) {
+        if (g_view[i].buf) CFBridgingRelease((CFTypeRef)g_view[i].buf);
+        g_view[i].buf = NULL;
+        g_view[i].page = 0;
+        g_view[i].len = 0;
+    }
+    free(g_view);
+    g_view = NULL;
+    g_view_cap = 0;
+    g_view_used = 0;
+}
+
 /* Wrap a CPU address range as a shared no-copy buffer. The lead is the
  * page-aligned prefix the kernel must skip; safetensors tensor offsets are
  * byte-granular and cannot be used as a Metal buffer offset. */
@@ -1086,6 +1172,12 @@ static id<MTLBuffer> h3vm_wrap(const void *p, size_t len, NSUInteger *off, int k
     uintptr_t base = raw & ~(page - 1u);
     size_t lead = (size_t)(raw - base);
     size_t need = ((len + lead + page - 1u) / page) * page;
+    id<MTLBuffer> hit = h3vm_view_lookup(base, need);
+    if (hit) {
+        if (keep) [g_keep addObject:hit];
+        *off = lead;
+        return hit;
+    }
     volatile const unsigned char *vp = (volatile const unsigned char *)base;
     unsigned char sink = 0;
 #if defined(__has_feature)
@@ -1107,6 +1199,7 @@ static id<MTLBuffer> h3vm_wrap(const void *p, size_t len, NSUInteger *off, int k
     if (!b) return nil;
     if (keep) [g_keep addObject:b];
     else h3vm_retain_tmp(b);
+    (void)h3vm_view_insert(base, need, b);
     *off = lead;
     return b;
 }
@@ -1120,6 +1213,7 @@ void h3vm_views_release(void) {
         g_span[i].len = 0;
     }
     g_spans = 0;
+    h3vm_view_cache_clear();
     [g_keep removeAllObjects];
 }
 
@@ -1215,6 +1309,7 @@ void h3vm_shutdown(void) {
         g_q = nil;
         for (int i = 0; i < g_spans; i++) { g_span[i].buf = nil; g_span[i].base = NULL; }
         g_spans = 0;
+        h3vm_view_cache_clear();
         [g_keep removeAllObjects];
         g_keep = nil;
         g_dev = nil;

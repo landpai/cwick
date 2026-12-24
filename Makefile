@@ -37,9 +37,9 @@ SRCS = src/util.c src/json.c src/mem.c src/log.c src/logcap.c src/auth.c src/mod
        src/rt_torch.c src/rt_thinker.c src/rt_audio.c src/rt_dsp.c src/rt_hift.c src/rt_flow.c \
        src/rt_talker.c src/rt_vad.c src/rt_realtime.c src/ws.c \
        src/models.c src/store.c src/server.c src/jev.c src/hub.c src/music.c src/yue2.c \
-       src/yue2_text.m src/yue2_model.c src/yue2_vae.c src/main.c
+       src/ace_decoder.c src/ace_lm.c src/ace_dit.c src/yue2_text.m src/yue2_model.c src/yue2_vae.c src/main.c
 HDRS = src/cwick.h src/util.h src/json.h src/log.h src/logcap.h src/auth.h src/mem.h \
-       src/metrics.h src/models.h src/store.h src/hub.h src/music.h src/yue2.h \
+       src/metrics.h src/models.h src/store.h src/hub.h src/music.h src/yue2.h src/ace_decoder.h src/ace_lm.h src/ace_dit.h \
        src/tools.h src/pfx.h src/webui.h src/qr.h src/jev.h \
        src/ds.h src/ds_ops.h src/ds_model.h src/ds_engine.h src/ds_prompt.h src/sample.h \
        src/mm.h src/mm_engine.h src/mm_prompt.h \
@@ -87,7 +87,7 @@ TEST_SRCS = src/util.c src/json.c src/mem.c src/log.c src/logcap.c src/auth.c sr
             src/rt_torch.c src/rt_thinker.c src/rt_audio.c src/rt_dsp.c src/rt_hift.c src/rt_flow.c \
        src/rt_talker.c src/rt_vad.c src/rt_realtime.c src/ws.c \
             src/models.c src/store.c src/server.c src/jev.c src/hub.c src/music.c src/yue2.c \
-            src/yue2_text.m src/yue2_model.c src/yue2_vae.c tests/test_cwick.c
+            src/ace_decoder.c src/ace_lm.c src/ace_dit.c src/yue2_text.m src/yue2_model.c src/yue2_vae.c tests/test_cwick.c
 
 test: $(TEST_SRCS) $(HDRS)
 	node --check apps/music/app.js
@@ -135,6 +135,54 @@ ncvisionprobe: tools/ncvisionprobe.c $(filter-out tests/test_cwick.c,$(TEST_SRCS
 # bad extraction without loading a model.
 toolprobe: tools/toolprobe.c $(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(HDRS)
 	$(CC) $(CFLAGS) -o tools/toolprobe tools/toolprobe.c \
+		$(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(LDFLAGS)
+
+aceprobe: tools/aceprobe.c $(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(HDRS)
+	$(CC) $(CFLAGS) -o tools/aceprobe tools/aceprobe.c \
+		$(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(LDFLAGS)
+
+acewire: tools/acewire.c $(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(HDRS)
+	$(CC) $(CFLAGS) -o tools/acewire tools/acewire.c \
+		$(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(LDFLAGS)
+
+ace_latdecode: tools/ace_latdecode.c $(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(HDRS)
+	$(CC) $(CFLAGS) -o tools/ace_latdecode tools/ace_latdecode.c \
+		$(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(LDFLAGS)
+
+ace_bench: tools/ace_bench.c $(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(HDRS)
+	$(CC) $(CFLAGS) -o tools/ace_bench tools/ace_bench.c \
+		$(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(LDFLAGS)
+
+ace_song: tools/ace_song.c $(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(HDRS)
+	$(CC) $(CFLAGS) -o tools/ace_song tools/ace_song.c \
+		$(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(LDFLAGS)
+
+ace_velprobe: tools/ace_velprobe.c $(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(HDRS)
+	$(CC) $(CFLAGS) -o tools/ace_velprobe tools/ace_velprobe.c \
+		$(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(LDFLAGS)
+
+ace_frameprobe: tools/ace_frameprobe.c $(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(HDRS)
+	$(CC) $(CFLAGS) -o tools/ace_frameprobe tools/ace_frameprobe.c \
+		$(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(LDFLAGS)
+
+ace_encprobe: tools/ace_encprobe.c $(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(HDRS)
+	$(CC) $(CFLAGS) -o tools/ace_encprobe tools/ace_encprobe.c \
+		$(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(LDFLAGS)
+
+ace_ditprobe: tools/ace_ditprobe.c $(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(HDRS)
+	$(CC) $(CFLAGS) -o tools/ace_ditprobe tools/ace_ditprobe.c \
+		$(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(LDFLAGS)
+
+ace_genprobe: tools/ace_genprobe.c $(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(HDRS)
+	$(CC) $(CFLAGS) -o tools/ace_genprobe tools/ace_genprobe.c \
+		$(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(LDFLAGS)
+
+ace_tokprobe: tools/ace_tokprobe.c $(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(HDRS)
+	$(CC) $(CFLAGS) -o tools/ace_tokprobe tools/ace_tokprobe.c \
+		$(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(LDFLAGS)
+
+ace_lmprobe: tools/ace_lmprobe.c $(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(HDRS)
+	$(CC) $(CFLAGS) -o tools/ace_lmprobe tools/ace_lmprobe.c \
 		$(filter-out tests/test_cwick.c,$(TEST_SRCS)) $(LDFLAGS)
 
 # tokprobe: per-token decode against whole-sequence decode. The stream sink

@@ -10,7 +10,7 @@
 
 名字就是画面：灯芯是让一大块蜡持续燃烧的那根细线。这里的"蜡"是 SSD 上 18–475 GiB 的权重库，"灯芯"是每个 token 真正过总线的那几 GB。
 
-目前端到端支持十四个 checkpoint——不是一份设计上封闭的清单，但每一个都需要自己的加载器、反量化、模板渲染与内核。九个是文本/多模态模型，另外五个是图像、视频、两套音乐与语音管线：
+目前端到端支持十五个 checkpoint——不是一份设计上封闭的清单，但每一个都需要自己的加载器、反量化、模板渲染与内核。九个是文本/多模态模型，另外六个是图像、视频、三套音乐与语音管线：
 
 | 模型 | 磁盘占用 | 结构 | 为什么收它 |
 | --- | --- | --- | --- |
@@ -27,9 +27,10 @@
 | **MiniMax-H3** | ≈72 GiB 常驻（Ref2VA 子集） | 50 层 DiT（hidden 5376，24 个视频 latent）→ 分块视频 VAE + 音频 VAE → mp4 | 文生视频与参考图生视频，走异步 `/v1/videos` 任务接口 |
 | **MiniMax-Music3** | ≈27.01 GiB wired | Qwen3 global LM → RVQ depth decoder → flow DiT → Flow-VAE → 32 kHz stereo | 文生音乐与参考 latent 翻唱，走异步 `/v1/generate` 任务接口 |
 | **YuE2-3B** | ≈6.76 GiB BF16 + ≈0.49 GiB FP32 decoder | 28 层 Mixture-of-Transformers：ABC/codec AR → 64 通道 flow matching NAR → Oobleck VAE | 歌词/ABC 条件的纯音乐与带人声音乐，48 kHz stereo |
+| **ACE-Music-V1-Flash** | ≈10 GiB 常驻（3.63 GiB LM + 0.19 GiB loop 状态 + 5.47 GiB DiT + 0.67 GiB decoder） | 循环 Qwen3.5-2B LM（24 层，循环深度 2）→ 两个 24 层 Qwen3.5 文本塔 → 24 层 DiT flow → 折叠 2-D 音频 decoder | 描述 + 定时歌词的文生音乐，48 kHz stereo，走异步 `/v1/generate` |
 | **Sophon-Realtime-32B-Tag** | ≈42 GiB | 64 层 FP8 thinker → talker → flow + HiFT，24 kHz | 全双工语音走 WebSocket，同一轮里边听边说 |
 
-十四个 checkpoint 共用一条铁律：**任何时刻只常驻一个模型**。图像、视频、音乐与语音管线和文本/多模态后端走同一个 `/v1/models/switch` 热切换，切换前先释放上一个管线。文本/多模态模型的质量铁律不可协商，且在加载期强制：**top-k 就是模型自己的 `num_experts_per_token`**（从不降低），专家从不剪枝，embedding 从不共享，分片缺失时直接失败，而不是悄悄跑一个小一点的模型。
+十五个 checkpoint 共用一条铁律：**任何时刻只常驻一个模型**。图像、视频、音乐与语音管线和文本/多模态后端走同一个 `/v1/models/switch` 热切换，切换前先释放上一个管线。文本/多模态模型的质量铁律不可协商，且在加载期强制：**top-k 就是模型自己的 `num_experts_per_token`**（从不降低），专家从不剪枝，embedding 从不共享，分片缺失时直接失败，而不是悄悄跑一个小一点的模型。
 
 # 目录
 
@@ -43,7 +44,7 @@
   - [Qwen4 文本+图像+视频输入](#qwen4-文本图像视频输入)
   - [WeMM 多模态输入](#wemm-多模态输入)
   - [Muse-Glimmer 文本+图像+视频输入](#muse-glimmer-文本图像视频输入)
-  - [音乐生成 MiniMax-Music3 与 YuE2-3B](#音乐生成-minimax-music3-与-yue2-3b)
+  - [音乐生成 MiniMax-Music3、YuE2-3B 与 ACE-Music-V1-Flash](#音乐生成-minimax-music3yue2-3b-与-ace-music-v1-flash)
 - [配置](#配置)
 - [API](#api)
 - [模型、上下文与内存](#模型上下文与内存)
@@ -116,7 +117,7 @@
         │                            原生图像/音频/视频解码 → 有序媒体 embedding
         ├── /v1/images/{generations,edits} ──► h3.c ──► 文本编码 → DiT → 分块 VAE
         ├── /v1/videos ──► h3v.c ──► 文本编码 → Ref2VA DiT → 分块视频 VAE + 音频 VAE → mp4
-        ├── /v1/generate ──► music.c / yue2*.c ──► Music3 flow 或 YuE2 AR/NAR + VAE → WAV
+        ├── /v1/generate ──► music.c / yue2*.c / ace_*.c ──► Music3 flow、YuE2 AR/NAR + VAE 或 ACE LM + DiT + decoder → WAV
         ├── /v1/realtime（WebSocket）──► ws.c + rt_realtime.c ──► VAD + 会话状态
         │        └── rt_audio.c → rt_thinker.c → rt_talker.c → rt_flow.c → rt_hift.c
         ├── /v1/systemone ──► jev.c ──► 一次 prefill，读答案位置的分布
@@ -124,7 +125,7 @@
         │        └── 槽位忙时照样应答——"能看着一次 30 分钟的 prefill"就靠它
         ├── /v1/hub/*    ──► hub.c（下载任务、模型目录）
         └── /  ├── web/     单页控制台，构建时嵌进二进制
-                └── apps/   四个 H5 应用，各自一个 sqlite 文件（store.c）
+                └── apps/   五个 H5 应用，各自一个 sqlite 文件（store.c）
                 └── models/ 在线下载的 checkpoint，启动时扫描
 
 这台机器上的状态
@@ -137,7 +138,7 @@
 - **语言与依赖**：C11，外加几个 Objective-C 文件做 Metal 桥与原生媒体解码。链接的只有 macOS 系统框架——Accelerate、Metal、CoreImage、ImageIO、CoreGraphics、AVFoundation、AudioToolbox、CoreMedia、VideoToolbox——以及系统自带的 `sqlite3`。没有 Python，没有 BLAS，没有运行期转换步骤。语音的 `.pt` 张量由一个纯 C 的 zip/pickle 读取器（`rt_torch.c`）就地读取，任何 checkpoint 都不做格式转换。
 - **一个二进制，四个子命令**：`setup`（生成合成验证模型）、`run`（单条 prompt，或多条一起批解码）、`serve`（API 服务）、`doctor`（读一遍常驻字节并打印内存计划）。
 - **web 控制台是编译进去的**（`src/webui_embed.c`），所以 `--web` 不需要磁盘上的静态资源，也没有第二个进程；应用是 `apps/` 下的文件，由同一个服务端托管，状态进 sqlite。
-- **十四个 checkpoint 共用一条铁律：同一时刻只常驻一个模型。** 这是带宽决定，不是缺功能：两次生成会互相腰斩缓存。切到图像、视频、音乐或语音模型会先释放文本/多模态引擎，切回来再释放它。
+- **十五个 checkpoint 共用一条铁律：同一时刻只常驻一个模型。** 这是带宽决定，不是缺功能：两次生成会互相腰斩缓存。切到图像、视频、音乐或语音模型会先释放文本/多模态引擎，切回来再释放它。
 
 ## 快速开始
 
@@ -241,7 +242,7 @@ sh ./start.sh muse            # Muse-Glimmer-1.5-30B-Uncensored，131072 上下�
 Qwen3.5 这个 checkpoint 对客户端暴露的名字是
 `DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic`——请求 `model` 字段填它，`GET /v1/models` 也报它。它内部的 `model_type` 标签（`qwen3_5` / `qwen3_5_text`）只用于选择内核，为兼容起见仍被接受，但不再是展示名。
 
-`start.sh` 同时传了 `--rt`、`--img`、`--videos` 和可重复的 `--music`，注册语音、图像、视频与两套音乐管线。`POST /v1/images/...`、`POST /v1/videos` 与 `POST /v1/generate` 首次调用时会通过同一个单模型切换闸门加载自己的管线；也可以从设置面板（或 `POST /v1/models/switch`）显式切换。`/v1/realtime` 仍需先切到 `Sophon-Realtime-32B-Tag`。另一种管线常驻或忙时这些接口返回 503——详见[图像、视频、音乐与语音管线](#图像视频音乐与语音管线)。
+`start.sh` 同时传了 `--rt`、`--img`、`--videos` 和可重复的 `--music`，注册语音、图像、视频与三套音乐管线。`POST /v1/images/...`、`POST /v1/videos` 与 `POST /v1/generate` 首次调用时会通过同一个单模型切换闸门加载自己的管线；也可以从设置面板（或 `POST /v1/models/switch`）显式切换。`/v1/realtime` 仍需先切到 `Sophon-Realtime-32B-Tag`。另一种管线常驻或忙时这些接口返回 503——详见[图像、视频、音乐与语音管线](#图像视频音乐与语音管线)。
 
 `start.sh` 是推荐的入口：它打开了前缀缓存、web 控制台、局域网共享、模型目录和密码——这些一项一项都容易忘。不用脚本时，同一个服务是：
 
@@ -436,7 +437,7 @@ curl -s http://127.0.0.1:8001/v1/chat/completions \
 思考深度沿用与其他后端相同的请求字段；预算用尽时引擎写入训练格式的闭合记录，
 所以被截断的一轮仍然给答案，不会返回空的 `content`。
 
-### 音乐生成 MiniMax-Music3 与 YuE2-3B
+### 音乐生成 MiniMax-Music3、YuE2-3B 与 ACE-Music-V1-Flash
 
 用 `--music DIR`（或 `CWICK_MUSIC_MODEL`）注册 Music3 checkpoint。它与文本、图像、视频和语音共用同一个单模型槽位：首个有效的 `/v1/generate` 请求会先释放旧管线，再映射并 wire ≈27.01 GiB 的音乐模型，随后在工作线程上运行任务。
 
@@ -466,7 +467,7 @@ curl -s http://127.0.0.1:8001/v1/generate \
 翻唱模式使用 `task:"cover"`，参考音频可放在 `audio`、`reference_audio` 或 `uploadUrl`，值必须是 WAV 的 base64 或 data URL；也可用 `POST /v1/generate/upload-cover` 别名。已完成的本地任务可用 `taskId` + `audioId` 复用（两者都是本地任务 id）。Music3 是生成模型而非音轨分离模型：cover 路径先用 Flow-VAE encoder 编码参考音频，生成新 latent，再按 `audioWeight` 混回参考 latent（默认 `0.85`，`1.0` 最接近重建）。**不支持远程 HTTP `uploadUrl` 与 callbacks**，也不静默忽略这些 Suno 专属控件。
 
 YuE2-3B 是同一路由上的第二个可选后端。再用一次 `--music` 注册父模型与配套
-decoder，最多接受两个音乐目标：
+decoder，最多接受三个音乐目标（Music3、YuE2-3B、ACE-Music-V1-Flash）：
 
 ```sh
 ./cwick serve --root ./models/tencent/WeMM-Video-35BA3B \
@@ -477,9 +478,9 @@ decoder，最多接受两个音乐目标：
 
 decoder 依次从 `CWICK_YUE2_VAE`、同级 `../YuE2-Vae` 目录解析。父模型缺少必需的
 tokenizer、generation config、权重或 decoder 时会被标为 incomplete，不会切入。
-`GET /v1/config` 的 `music_models` 同时报告两个目标的 `backend`、`vae_dir`、
+`GET /v1/config` 的 `music_models` 同时报告三个目标的 `backend`、`vae_dir`、
 `complete` 与 `loaded`；`/v1/models/switch`、设置页和应用 5 选择器都通过同一个
-单模型槽位在 `MiniMax-Music3` 与 `YuE2-3B` 之间热切换。
+单模型槽位在 `MiniMax-Music3`、`YuE2-3B` 与 `ACE-Music-V1-Flash` 之间热切换。
 
 YuE2 接受 `style` 或 `prompt`、`lyrics`、`duration`/`seconds`、`steps`、`seed`、
 `instrumental`、`cot`（`full`、`melody` 或 `off`）、可选显式 `abc`、`cfg_scale`，
@@ -498,6 +499,40 @@ curl http://127.0.0.1:8001/v1/generate \
 ```
 
 Music3 专属的 cover 与 AR 控件在 YuE2 请求中会直接报错，不会静默忽略。
+
+ACE-Music-V1-Flash 是同一路由、同一常驻槽位上的第三个音乐后端。它是三段式
+纯 C 管线：循环执行的 Qwen3.5-2B 语言模型写出规划并按 25 帧/秒生成最多 4500 个
+音乐 token，两个 24 层 Qwen3.5 文本塔编码描述与歌词，24 层 DiT 用 50 步 Euler
+积分 flow，折叠的 2-D 解码器把 128 通道 latent 还原成 48 kHz 立体声 PCM。
+权重保持 BF16，不剪枝、不量化、无运行时转换；LM 循环与 DiT 权重常驻（≈10 GiB），
+切换前先释放上一个管线。
+
+```sh
+./cwick serve --root ./models/tencent/WeMM-Video-35BA3B \
+  --backend metal --context 65536 --port 8001 --web --jev \
+  --music ./models/ACE-Music/ACE-Music-V1-Flash \
+  --music ./models/MiniMaxAI/MiniMax-Music3 \
+  --music ./models/m-a-p/YuE2-3B
+
+curl http://127.0.0.1:8001/v1/generate \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"ACE-Music-V1-Flash","customMode":true,"instrumental":false,
+       "style":"Global Metadata\n...\nVocal Details\n...\nArrangement\n...",
+       "title":"Morning Light","lyrics":"Verse 1\n...\nChorus\n...",
+       "duration":180,"steps":50,"seed":20260101}'
+```
+
+ACE 接受 `prompt` 或 `style`、`lyrics`、`duration`/`seconds`（1–360）、
+`steps`（默认 50）、`seed`、`title`、`customMode` 与 `instrumental`。带人声请求
+必须提供歌词；`instrumental:true` 提交纯音乐。产物为 48 kHz、16-bit 立体声 WAV，
+由任务 content 接口下载。任务详情与 stdout 实时报告 `load`、`plan`、`global_lm`、
+`tokenize`、`flow`（`steps_done`/`steps_total`）、`vocoder`、`wav` 阶段及
+token/窗口计数；`/v1/config` 列出该目标（`backend:"ace"`、`loaded`）。
+
+内置 App5 默认选择 ACE（50 步）：读取源音频，让常驻文本/多模态模型生成时长感知的
+Structured Caption 与歌词，然后提交任务并实时显示阶段进度、在线播放与下载。歌曲
+完成后 App5 热切换到 WeMM，执行 System One 音质门禁（clean / coherent / pleasant
+加人声存在性），目标 **99** 分；带人声任务还要求存在概率 ≥ 0.5。
 
 ### 日志与指标
 
@@ -525,7 +560,7 @@ HELP/TYPE 与当前值，可按名筛选、点选任意指标（最多 4 个）�
 
 **模型**标签页列出 `./models` 下已下载的权重、正在下载的任务（进度、速率、ETA），并提供模型目录的只读检索。下载由服务端后台执行：可暂停、继续、失败重试、取消；中断留下的部分文件在重启后用 Range 请求续传。单分片超过 100 GiB、整个仓库几百 GiB 全程用 64 位尺寸处理。五个接口与落盘布局见 `docs/SERVER.zh-CN.md`。
 
-市场里随 `apps/` 带四个 H5 应用，各自有 sqlite 库和 manifest。**井字棋**你执 X 先手，机器每一手都把棋盘与各空格的战术事实交给 `POST /v1/systemone`，问「落在哪一格赢的概率最大」，右侧栏画出每个空格的概率读数与双方的对弈过程。**3D 卡丁车**在莫比乌斯环上跑圈，模型实时随机决策在前方生成路障：每次重新洗牌 12 个选项、换随机种子与加压点，目标是把跑圈难度拉满；右侧栏分别是 AI 路障统计与卡丁车统计。**H5 图像生成**接受提示词与可选的头像/服装/姿势上传，第一步调用 `/v1/images/edits`（纯文本时走 `/v1/images/generations`）生成图片，第二步把该图与视频提示词交给 `/v1/videos`；两步都有进度、在线预览与下载，配对尺寸档让两张画布一一对应。**TeachMe** 把麦克风采到的 16 kHz PCM 经 `/v1/realtime` WebSocket 送出：模型边听边把回答说出来，服务端 VAD 负责免提轮转与插话打断，右侧栏显示每轮的耳/预填充/解码/合成耗时。两个游戏应用调用 `POST /v1/systemone`，图像应用调用图像与视频接口，TeachMe 调用语音接口；对话页走面板上**接口**选中的那个端点。控制台只负责托管，每个应用在手机屏和桌面屏上各自排版。开 `--lan` 后每个应用有二维码，同 Wi-Fi 的手机不用知道地址就能打开。
+市场里随 `apps/` 带五个 H5 应用，各自有 sqlite 库和 manifest。**井字棋**你执 X 先手，机器每一手都把棋盘与各空格的战术事实交给 `POST /v1/systemone`，问「落在哪一格赢的概率最大」，右侧栏画出每个空格的概率读数与双方的对弈过程。**3D 卡丁车**在莫比乌斯环上跑圈，模型实时随机决策在前方生成路障：每次重新洗牌 12 个选项、换随机种子与加压点，目标是把跑圈难度拉满；右侧栏分别是 AI 路障统计与卡丁车统计。**H5 图像生成**接受提示词与可选的头像/服装/姿势上传，第一步调用 `/v1/images/edits`（纯文本时走 `/v1/images/generations`）生成图片，第二步把该图与视频提示词交给 `/v1/videos`；两步都有进度、在线预览与下载，配对尺寸档让两张画布一一对应。**TeachMe** 把麦克风采到的 16 kHz PCM 经 `/v1/realtime` WebSocket 送出：模型边听边把回答说出来，服务端 VAD 负责免提轮转与插话打断，右侧栏显示每轮的耳/预填充/解码/合成耗时。两个游戏应用调用 `POST /v1/systemone`，图像应用调用图像与视频接口，TeachMe 调用语音接口；对话页走面板上**接口**选中的那个端点。控制台只负责托管，每个应用在手机屏和桌面屏上各自排版。开 `--lan` 后每个应用有二维码，同 Wi-Fi 的手机不用知道地址就能打开。
 
 模型被问的是**决策**而不是文案；每个应用把自己那份状态（一局棋、一份决策日志、一圈成绩）写进 `--store` 下自己的 sqlite 文件。
 
@@ -560,7 +595,7 @@ HELP/TYPE 与当前值，可按名筛选、点选任意指标（最多 4 个）�
 | `--models-dir DIR` | — | 额外列出（最多 8 个）可切换的 checkpoint，一次只加载一个 |
 | `--img DIR` | `CWICK_IMAGE_MODEL` | 图像 checkpoint 目录；提供 `POST /v1/images/generations` 与 `/v1/images/edits`，并允许按需切换到 `MiniMax-H3-Image` |
 | `--videos DIR` | `CWICK_VIDEO_MODEL` | 视频 checkpoint 目录；提供 `POST /v1/videos`、`GET /v1/videos/{id}` 与 `/content`，并允许按需切换到 `MiniMax-H3` |
-| `--music DIR` | `CWICK_MUSIC_MODEL` | 音乐 checkpoint 目录；最多重复两次以注册 MiniMax-Music3 与 YuE2-3B，提供异步 `POST /v1/generate`、轮询、WAV 下载与热切换 |
+| `--music DIR` | `CWICK_MUSIC_MODEL` | 音乐 checkpoint 目录；最多重复三次以注册 MiniMax-Music3、YuE2-3B 与 ACE-Music-V1-Flash，提供异步 `POST /v1/generate`、轮询、WAV 下载与热切换 |
 | `--rt DIR` | `CWICK_REALTIME_MODEL` | 语音 checkpoint 目录；提供 `/v1/realtime` WebSocket，并允许切换到 `Sophon-Realtime-32B-Tag` |
 | `--store DIR` | `~/.cwick/apps` | 每个应用一个 sqlite，外加 `auth.db` |
 
@@ -575,9 +610,9 @@ HELP/TYPE 与当前值，可按名筛选、点选任意指标（最多 4 个）�
 | POST | `/v1/models/switch` | 先校验目标，再卸一个、映射另一个；本构建无法装载的架构返回 400（常驻模型不动），生成或排队中返回 409。图像、视频、音乐与语音管线改为热装载，不触碰文本模型 |
 | POST | `/v1/images/generations` | 由 JSON prompt 返回 `b64_json` 图像；需要 `--img` / `CWICK_IMAGE_MODEL` 或按需切换图像模型 |
 | POST | `/v1/images/edits` | `multipart/form-data`，`image` 字段可重复；返回同样的图像响应 |
-| POST | `/v1/generate` | 接收 MiniMax-Music3 文生音乐/翻唱或 YuE2-3B 纯音乐/带人声任务；返回 Suno 风格 `code/msg/data.taskId` 外层与本地任务字段 |
+| POST | `/v1/generate` | 接收 MiniMax-Music3 文生音乐/翻唱、YuE2-3B 或 ACE-Music-V1-Flash 纯音乐/带人声任务；返回 Suno 风格 `code/msg/data.taskId` 外层与本地任务字段 |
 | GET | `/v1/generate/{id}` | 任务状态、阶段历史、按后端区分的全链路计时与输出元数据 |
-| GET | `/v1/generate/{id}/content` | 下载完成的 16-bit 立体声 WAV：Music3 为 32 kHz，YuE2 为 48 kHz |
+| GET | `/v1/generate/{id}/content` | 下载完成的 16-bit 立体声 WAV：Music3 为 32 kHz，YuE2 与 ACE 为 48 kHz |
 | POST | `/v1/generate/upload-cover` | 翻唱别名；`uploadUrl` 接受本地 WAV 的 base64/data URL，或已完成的本地 `taskId` + `audioId` |
 | GET | `/v1/generate/record-generation?id=…` | Suno 风格的本地任务轮询别名 |
 | POST | `/v1/videos` | 异步视频任务；JSON 传 `prompt`、`size`（`WxH`，每轴 256–2560、32 的倍数）、`seconds`、可选 `steps`（1–30，0 = 30 步）、`lora`（布尔值/模型名：装载少步适配器；`Pika-H3-Flex-Turbo-LoRA` 按 `steps` 选择 2/4/8 步 Ref2VA 文件，`TaoMate-R1` 用四状态蒸馏调度并固定 3 步）与 `image`（base64/data URL 参考图）；只有 `variant:"Ref2VA"`；需要 `--videos` / `CWICK_VIDEO_MODEL` |
@@ -726,7 +761,7 @@ Agent 会话每轮都重发同一段几千 token 的系统提示。重新 prefil
 
 ## 图像、视频、音乐与语音管线
 
-另外五个 checkpoint 走各自的接口。它们和文本/多模态模型一样是**单模型常驻**：切过去会先释放文本/多模态引擎，切回来再释放它。`--img DIR` / `--videos DIR` / `--music DIR` / `--rt DIR`（或 `CWICK_IMAGE_MODEL` / `CWICK_VIDEO_MODEL` / `CWICK_MUSIC_MODEL` / `CWICK_REALTIME_MODEL`）把它们注册成切换目标，`start.sh` 都传了。另一种管线常驻时访问这些接口会返回 503。
+另外六个 checkpoint 走各自的接口。它们和文本/多模态模型一样是**单模型常驻**：切过去会先释放文本/多模态引擎，切回来再释放它。`--img DIR` / `--videos DIR` / `--music DIR` / `--rt DIR`（或 `CWICK_IMAGE_MODEL` / `CWICK_VIDEO_MODEL` / `CWICK_MUSIC_MODEL` / `CWICK_REALTIME_MODEL`）把它们注册成切换目标，`start.sh` 都传了。另一种管线常驻时访问这些接口会返回 503。
 
 **图像**——`POST /v1/images/generations` 收 JSON prompt，返回 `{"created":…,"data":[{"b64_json":"…"}]}`；`POST /v1/images/edits` 是 `multipart/form-data`，`image` 字段可重复，响应形状相同。`MiniMax-H3-Image` 跑一个 Qwen3-VL 条件器、一个 50 层 DiT 和一个分块 ViT VAE 解码器。两条权重规则要紧：这个 checkpoint 只在约 4 MP 以上才出干净图，所以任何请求都渲染在 2048² 画布上再 Lanczos 缩回请求尺寸（512² 的开销和 2048² 相同）；VAE 必须按 256 px 分块、带重叠与交叉淡入解码，整张一次解会出可见网格。两个响应都带逐阶段的 `cwick` 计时对象，每个阶段发生时都打一行带时间戳的 `[image]` stdout 日志。参数限制（6 步、`guidance_scale: 1`、只支持 `b64_json`）与完整数值对齐在 [docs/IMAGE.zh-CN.md](docs/IMAGE.zh-CN.md)。
 
@@ -849,7 +884,7 @@ Qwen4 的 GPU 单步 decode（§194/§196）实测 800 token 上 34.34–34.97 t
 接口逐字节一致。另一后端上 256-token prefill 分块虽达 46.43 tok/s，但因正确性
 被否决，不是当前启用的路径。
 
-五个非文本管线有自己的单位——一张图、一段 mp4、一首音乐或一句话，不是 token 速率。都在同一台 M3 Max 上测得：
+六个非文本管线有自己的单位——一张图、一段 mp4、一首歌或一句话，不是 token 速率。都在同一台 M3 Max 上测得：
 
 | 管线 | 阶段 | 耗时 | 备注 |
 | --- | --- | --- | --- |
@@ -873,11 +908,12 @@ Qwen4 的 GPU 单步 decode（§194/§196）实测 800 token 上 34.34–34.97 t
 | YuE2-3B | `/v1/generate`，180 s 纯音乐，发布协议 chunk 公式 | **1479.73 s** | semantic 443.94 + NAR 1001.54 + VAE 34.23；精确 8,640,000 采样；WeMM **68 分**，因噪声/削波/低中频遮蔽未通过 |
 | YuE2-3B | `/v1/generate`，180 s 纯音乐，干净低 crest 条件 | **1474.21 s** | semantic 429.99 + NAR 1010.79 + VAE 33.42；峰值 -0.575 dBFS、削波 0；WeMM **100 分** |
 | YuE2-3B | `/v1/generate`，10 s 带人声，32 步，metal | **121.34 s** | load 3.47 + semantic 10.29 + NAR 108.94 + VAE 2.11；5 小节 ABC；WeMM **99 分**，人声存在 0.9994，PCM 满幅采样 0 |
+| ACE-Music-V1-Flash | `/v1/generate`，请求 180 s 带人声（实际输出 164.8 s），50 步，seed 20260101 | **991.94 s** | 规划 15.18 + 全局 LM 204.98（4120/4500 token，提前 EOS）+ 编码 1.78 + DiT flow 611.09（6 窗口 × 50 步）+ 解码器 174.07 + WAV 0.02；48 kHz 立体声、削波 0；WeMM **99 分**（人声存在 0.9998） |
 | Sophon-Realtime-32B-Tag | 耳，8.73 s 音频 | 0.17 s | ≈52× 实时，55 个音频 embedding |
 | Sophon-Realtime-32B-Tag | 第 1 轮，冷 | 18.54 s | prefill 8.16 + decode 9.40，首音频 12.96 s，语音 4.08 s |
 | Sophon-Realtime-32B-Tag | 第 2 轮，热 | **13.22 s** | prefill 2.83 s（复用静态提示），首音频 7.67 s |
 
-Music3 的数字是 1 秒、2 步的全链路冒烟基准，用于阶段记账，不是质量设置；正式请求默认 20 秒、30 步。语音数字是一句 8.73 s 音频的墙钟时间；decode 与 talker 合成重叠，扣掉 `talker_s` 后纯解码约 4 tok/s，prefill 约 22 tok/s。完整逐阶段表在 [docs/REALTIME.zh-CN.md](docs/REALTIME.zh-CN.md)、[docs/IMAGE.zh-CN.md](docs/IMAGE.zh-CN.md) 和 [docs/PERF.zh-CN.md](docs/PERF.zh-CN.md)（视频 Metal A/B）。
+Music3 的数字是 1 秒、2 步的全链路冒烟基准，用于阶段记账，不是质量设置；正式请求默认 20 秒、30 步。ACE 默认 50 步 flow，全链路数字经 App5 连同源音频描述与 WeMM 质量门禁一起测量。验收的 ACE 运行按回评建议修改描述后由 98 分升到 **99** 分，请求 180 s、实际输出 164.8 s（LM 在 4120/4500 token 提前 EOS；生成 991.94 s）；首版描述生成完整 180.000 s、耗时 1126.06 s、得分 98。语音数字是一句 8.73 s 音频的墙钟时间；decode 与 talker 合成重叠，扣掉 `talker_s` 后纯解码约 4 tok/s，prefill 约 22 tok/s。完整逐阶段表在 [docs/REALTIME.zh-CN.md](docs/REALTIME.zh-CN.md)、[docs/IMAGE.zh-CN.md](docs/IMAGE.zh-CN.md) 和 [docs/PERF.zh-CN.md](docs/PERF.zh-CN.md)（视频 Metal A/B）。
 
 ### 什么决定了 token 速率
 
@@ -991,6 +1027,9 @@ cwick/
 │   ├── h3v*.c/.m      MiniMax-H3 视频：Ref2VA DiT、时间/空间分块 VAE、mp4
 │   ├── music.c        MiniMax-Music3：global/depth LM、flow DiT、Flow-VAE
 │   ├── yue2*.c/.m     YuE2-3B：tokenizer/sampler、MoT AR/NAR、flow matching、Oobleck VAE
+│   ├── ace_lm.c       ACE-Music-V1-Flash：循环 Qwen3.5-2B prompt、plan/music 阶段与采样
+│   ├── ace_dit.c      ACE-Music-V1-Flash：文本塔、音频/refiner 塔、flow 求解器
+│   ├── ace_decoder.c  ACE-Music-V1-Flash：折叠卷积 decoder 与逆 STFT
 │   ├── rt_*.c         语音：.pt 读取、音频塔、thinker、talker、flow、HiFT、VAD
 │   ├── ws.c           /v1/realtime 的 WebSocket 传输
 │   ├── metal*.c/.m    Metal 内核与零拷贝 arena
@@ -1000,7 +1039,7 @@ cwick/
 │   ├── store.c        每个应用一个 sqlite
 │   └── webui*.c       控制台，构建时嵌入
 ├── web/               控制台源码：index.html、app.js、app.css、login.html
-├── apps/              四个 H5 应用与 manifest.json（井字棋、卡丁车、图像、TeachMe）
+├── apps/              五个 H5 应用与 manifest.json（井字棋、卡丁车、图像、TeachMe、音乐）
 ├── models/            在线下载的权重（.gitignore）
 ├── docs/              架构、存储、性能、决策、服务端、精度、图像、视频、语音、
 │                      NemoChonk、Muse-Glimmer（中英各一份）

@@ -20,9 +20,9 @@ The name is the picture: a wick is the narrow thread that lets a large body of
 wax burn. Here the wax is an 18–475 GiB weight bank on the SSD, and the wick is
 the few gigabytes per token that actually cross the bus.
 
-Fourteen checkpoints are supported end to end today — not by design a closed list,
+Fifteen checkpoints are supported end to end today — not by design a closed list,
 but each needs its own loader, quantizers, prompt renderer and kernels. Nine are
-text/multimodal models; the other five are the image, video, two music and speech
+text/multimodal models; the other six are the image, video, three music and speech
 pipelines:
 
 | model | on disk | shape | why it is here |
@@ -40,9 +40,10 @@ pipelines:
 | **MiniMax-H3** | ≈72 GiB resident (Ref2VA subset) | 50-layer DiT (hidden 5376, 24 video latents) → tiled video VAE + audio VAE → mp4 | text- and reference-image-to-video behind the async `/v1/videos` job API |
 | **MiniMax-Music3** | ≈27.01 GiB wired | Qwen3 global LM → RVQ depth decoder → flow DiT → Flow-VAE → 32 kHz stereo | text-to-music and reference-latent cover behind async `/v1/generate` |
 | **YuE2-3B** | ≈6.76 GiB BF16 + ≈0.49 GiB FP32 decoder | 28-layer Mixture-of-Transformers: ABC/codec AR → 64-channel flow-matching NAR → Oobleck VAE | lyrics/ABC-conditioned instrumental and vocal music at 48 kHz stereo |
+| **ACE-Music-V1-Flash** | ≈10 GiB resident (3.63 GiB LM + 0.19 GiB loop state + 5.47 GiB DiT + 0.67 GiB decoder) | looped Qwen3.5-2B LM (24 layers, loop depth 2) → two 24-layer Qwen3.5 text towers → 24-layer DiT flow → folded 2-D audio decoder | caption + timed-lyric text-to-music at 48 kHz stereo behind async `/v1/generate` |
 | **Sophon-Realtime-32B-Tag** | ≈42 GiB | 64-layer FP8 thinker → talker → flow + HiFT, 24 kHz | full-duplex speech over a WebSocket, hearing and speaking in the same turn |
 
-One model is resident at a time across **all fourteen checkpoints**: the image, video,
+One model is resident at a time across **all fifteen checkpoints**: the image, video,
 music and speech pipelines are hot-switched through the same `/v1/models/switch`
 as the text/multimodal backends, and each releases the previous pipeline before
 loading. The quality rule is not negotiable and is enforced at load time for the
@@ -63,7 +64,7 @@ instead of quietly running a smaller model.
   - [Qwen4 text + image + video input](#qwen4-text--image--video-input)
   - [WeMM multimodal input](#wemm-multimodal-input)
   - [Muse-Glimmer text, image and video input](#muse-glimmer-text-image-and-video-input)
-  - [Music generation with MiniMax-Music3 and YuE2-3B](#music-generation-with-minimax-music3-and-yue2-3b)
+  - [Music generation with MiniMax-Music3, YuE2-3B and ACE-Music-V1-Flash](#music-generation-with-minimax-music3-yue2-3b-and-ace-music-v1-flash)
 - [Configuration](#configuration)
 - [API](#api)
 - [Models, context and memory](#models-context-and-memory)
@@ -192,7 +193,7 @@ client (curl / coding agent / desktop chat app / web console / WebSocket)
         │                            native image/audio/video decode → ordered media embeddings
         ├── /v1/images/{generations,edits} ──► h3.c ──► text encode → DiT → tiled VAE
         ├── /v1/videos ──► h3v.c ──► text encode → Ref2VA DiT → tiled video VAE + audio VAE → mp4
-        ├── /v1/generate ──► music.c / yue2*.c ──► Music3 flow pipeline or YuE2 AR/NAR + VAE → WAV
+        ├── /v1/generate ──► music.c / yue2*.c / ace_*.c ──► Music3 flow, YuE2 AR/NAR + VAE or ACE LM + DiT + decoder → WAV
         ├── /v1/realtime (WebSocket) ──► ws.c + rt_realtime.c ──► VAD + session state
         │        └── rt_audio.c → rt_thinker.c → rt_talker.c → rt_flow.c → rt_hift.c
         ├── /v1/systemone ──► jev.c ──► one prefill, read the distribution
@@ -201,7 +202,7 @@ client (curl / coding agent / desktop chat app / web console / WebSocket)
         │        └── answered while the slot is busy — this is how a 30-minute
         │            prefill stays watchable
         └── /  ├── web/     single-page console, embedded at build time
-                ├── apps/   four H5 apps, one sqlite file each (store.c)
+                ├── apps/   five H5 apps, one sqlite file each (store.c)
                 └── models/ downloaded checkpoints, scanned at startup
 
 state on this machine
@@ -346,7 +347,7 @@ tags (`qwen3_5` / `qwen3_5_text`) only select the kernels and are also accepted
 for compatibility, but are no longer the advertised name.
 
 `start.sh` also passes `--rt`, `--img`, `--videos` and repeatable `--music`,
-registering the speech, image, video and both music pipelines. `POST /v1/images/...`,
+registering the speech, image, video and all three music pipelines. `POST /v1/images/...`,
 `POST /v1/videos` and `POST /v1/generate` load their pipeline on first use through
 the same one-model swap gate; an explicit `POST /v1/models/switch` (or the
 settings panel) works too. `/v1/realtime` still needs a switch to
@@ -589,7 +590,7 @@ both are pinned by `test_muse_stream_split`, with numbers in
 the other backends; the engine writes the trained close record when the budget
 runs out, so a capped turn answers instead of returning an empty `content`.
 
-### Music generation with MiniMax-Music3 and YuE2-3B
+### Music generation with MiniMax-Music3, YuE2-3B and ACE-Music-V1-Flash
 
 Register the converted Music3 checkpoint with `--music` (or
 `CWICK_MUSIC_MODEL`). It uses the same single resident slot as text, image,
@@ -647,8 +648,8 @@ generates a new latent, and blends the reference latent back with
 rather than silently ignored.
 
 YuE2-3B is a second selectable backend on the same route. Register its parent
-checkpoint and optional companion decoder with another `--music`; at most two
-music targets are accepted:
+checkpoint and optional companion decoder with another `--music`; at most three
+music targets are accepted across Music3, YuE2-3B and ACE-Music-V1-Flash:
 
 ```sh
 ./cwick serve --root ./models/tencent/WeMM-Video-35BA3B \
@@ -660,10 +661,10 @@ music targets are accepted:
 The decoder is resolved from `CWICK_YUE2_VAE`, then from the sibling
 `../YuE2-Vae` directory. A parent without its required tokenizer, generation
 config, weights or decoder is reported incomplete and is not switched in.
-`GET /v1/config` exposes both entries in `music_models`, including `backend`,
+`GET /v1/config` exposes all three entries in `music_models`, including `backend`,
 `vae_dir`, `complete` and `loaded`; `/v1/models/switch` and the settings/App5
-selectors hot-switch between `MiniMax-Music3` and `YuE2-3B` through the same
-single resident slot.
+selectors hot-switch between `MiniMax-Music3`, `YuE2-3B` and `ACE-Music-V1-Flash`
+through the same single resident slot.
 
 YuE2 accepts `style` or `prompt`, `lyrics`, `duration`/`seconds`, `steps`,
 `seed`, `instrumental`, `cot` (`full`, `melody` or `off`), optional explicit
@@ -687,6 +688,45 @@ curl http://127.0.0.1:8001/v1/generate \
 
 Music3-only cover and AR controls are rejected for YuE2 instead of being
 silently ignored.
+
+ACE-Music-V1-Flash is the third music backend on the same route and slot. It is
+a three-stage C pipeline: a looped Qwen3.5-2B language model writes a plan and
+up to 4500 music tokens at 25 frames/s, two 24-layer Qwen3.5 text towers encode
+the caption and lyrics, a 24-layer DiT integrates the flow with 50 Euler steps,
+and the folded 2-D decoder turns 128-channel latents into 48 kHz stereo PCM.
+Weights stay BF16; there is no pruning, quantisation or runtime conversion. The
+LM loop and DiT weights are resident (≈10 GiB), and switching releases the
+previous pipeline first.
+
+```sh
+./cwick serve --root ./models/tencent/WeMM-Video-35BA3B \
+  --backend metal --context 65536 --port 8001 --web --jev \
+  --music ./models/ACE-Music/ACE-Music-V1-Flash \
+  --music ./models/MiniMaxAI/MiniMax-Music3 \
+  --music ./models/m-a-p/YuE2-3B
+
+curl http://127.0.0.1:8001/v1/generate \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"ACE-Music-V1-Flash","customMode":true,"instrumental":false,
+       "style":"Global Metadata\n...\nVocal Details\n...\nArrangement\n...",
+       "title":"Morning Light","lyrics":"Verse 1\n...\nChorus\n...",
+       "duration":180,"steps":50,"seed":20260101}'
+```
+
+ACE accepts `prompt` or `style`, `lyrics`, `duration`/`seconds` (1–360),
+`steps` (default 50), `seed`, `title`, `customMode` and `instrumental`. Vocal
+requests need lyric text; `instrumental:true` submits pure music. Output is a
+48 kHz, 16-bit stereo WAV written by the job content endpoint. Live job details
+and stdout report `load`, `plan`, `global_lm`, `tokenize`, `flow`
+(`steps_done`/`steps_total`), `vocoder` and `wav` phases with token and window
+counts; `/v1/config` lists the target with `backend:"ace"` and `loaded`.
+
+The bundled App5 selects ACE with 50 steps, captures the source audio, asks the
+resident text/multimodal model for a duration-aware Structured Caption and
+lyrics, then submits the job while showing phase progress, playback and
+download. When the song finishes App5 hot-switches to WeMM and runs the System
+One quality gate (clean / coherent / pleasant plus vocal presence) against a
+**99**-point target; vocal jobs also require presence ≥ 0.5.
 
 ### Logs and metrics
 
@@ -778,7 +818,7 @@ Range request. Repositories of a few hundred GiB and shards above 100 GiB are
 handled with 64-bit sizes throughout. `docs/SERVER.md` has the five endpoints
 and the on-disk layout.
 
-The market ships four H5 apps in `apps/`, each with its own sqlite database and
+The market ships five H5 apps in `apps/`, each with its own sqlite database and
 its own manifest. In **tic-tac-toe** the human plays X first; every machine
 move is a `/v1/systemone` decision asking which empty cell gives O the greatest
 probability of winning, with per-cell tactical facts in the state and the full
@@ -846,7 +886,7 @@ serve also have an environment twin:
 | `--models-dir DIR` | — | extra checkpoints to list (up to 8); switching loads one at a time |
 | `--img DIR` | `CWICK_IMAGE_MODEL` | image checkpoint directory; exposes `POST /v1/images/generations` and `/v1/images/edits` and allows an on-demand switch to `MiniMax-H3-Image` |
 | `--videos DIR` | `CWICK_VIDEO_MODEL` | video checkpoint directory; exposes `POST /v1/videos`, `GET /v1/videos/{id}` and `/content`, and allows an on-demand switch to `MiniMax-H3` |
-| `--music DIR` | `CWICK_MUSIC_MODEL` | music checkpoint directory; repeat up to twice to register MiniMax-Music3 and YuE2-3B; exposes async `POST /v1/generate`, polling, WAV download and hot switching |
+| `--music DIR` | `CWICK_MUSIC_MODEL` | music checkpoint directory; repeat up to three times to register MiniMax-Music3, YuE2-3B and ACE-Music-V1-Flash; exposes async `POST /v1/generate`, polling, WAV download and hot switching |
 | `--rt DIR` | `CWICK_REALTIME_MODEL` | speech checkpoint directory; exposes the `/v1/realtime` WebSocket and allows a switch to `Sophon-Realtime-32B-Tag` |
 | `--store DIR` | `~/.cwick/apps` | one sqlite file per app plus `auth.db` |
 
@@ -870,9 +910,9 @@ to `./models`; it is in `.gitignore`.
 | POST | `/v1/models/switch` | validate the target first, then unload one and map another; 400 for an architecture this build cannot load (resident model untouched), 409 while generating or queued. `MiniMax-H3-Image` and `MiniMax-H3` hot-load the image/video pipeline without touching the text model |
 | POST | `/v1/images/generations` | `b64_json` image from a JSON prompt; requires `--img` / `CWICK_IMAGE_MODEL` or an on-demand image switch |
 | POST | `/v1/images/edits` | `multipart/form-data` with repeatable `image` parts; same image response shape |
-| POST | `/v1/generate` | accept MiniMax-Music3 text-to-music/cover or YuE2-3B instrumental/vocal jobs; Suno-style `code/msg/data.taskId` envelope plus local job fields |
+| POST | `/v1/generate` | accept MiniMax-Music3 text-to-music/cover, YuE2-3B or ACE-Music-V1-Flash instrumental/vocal jobs; Suno-style `code/msg/data.taskId` envelope plus local job fields |
 | GET | `/v1/generate/{id}` | job status, stage history, backend-specific full-chain timing and output metadata |
-| GET | `/v1/generate/{id}/content` | complete 16-bit stereo WAV: 32 kHz for Music3, 48 kHz for YuE2 |
+| GET | `/v1/generate/{id}/content` | complete 16-bit stereo WAV: 32 kHz for Music3, 48 kHz for YuE2 and ACE |
 | POST | `/v1/generate/upload-cover` | cover alias accepting local base64/data-URL WAV in `uploadUrl`, or a completed local `taskId` + `audioId` |
 | GET | `/v1/generate/record-generation?id=…` | Suno-style polling alias for a local job |
 | POST | `/v1/videos` | async video job; JSON `prompt`, `size` (`WxH`, 256..2560, multiple of 32), `seconds`, optional `steps` (1–30, 0 = 30), `lora` (bool / model name: arm a few-step adapter; `Pika-H3-Flex-Turbo-LoRA` picks a 2/4/8-step Ref2VA file by `steps`, `TaoMate-R1` pins 3 distilled steps) and `image` (base64/data URL reference); only `variant:"Ref2VA"` exists; requires `--videos` / `CWICK_VIDEO_MODEL` |
@@ -1302,8 +1342,8 @@ three text interfaces returned byte-identical output. A 256-token prefill chunk 
 the other backend reached 46.43 tok/s but was rejected for correctness; it is not
 the enabled path.
 
-The five non-text pipelines have their own units — one rendered image, one
-mp4 or one spoken reply, not a token rate. All measured on the same M3 Max:
+The six non-text pipelines have their own units — one rendered image, one
+mp4, one song or one spoken reply, not a token rate. All measured on the same M3 Max:
 
 | pipeline | phase | wall | note |
 |---|---|---|---|
@@ -1327,13 +1367,18 @@ mp4 or one spoken reply, not a token rate. All measured on the same M3 Max:
 | YuE2-3B | `/v1/generate`, 180 s instrumental, release chunk formula | **1479.73 s** | semantic 443.94 + NAR 1001.54 + VAE 34.23; exact 8,640,000 samples; WeMM **68**, rejected for noise/clipping/low-mid masking |
 | YuE2-3B | `/v1/generate`, 180 s instrumental, clean low-crest condition | **1474.21 s** | semantic 429.99 + NAR 1010.79 + VAE 33.42; peak -0.575 dBFS, zero clipped samples; WeMM **100** |
 | YuE2-3B | `/v1/generate`, 10 s vocal, 32 steps, metal | **121.34 s** | load 3.47 + semantic 10.29 + NAR 108.94 + VAE 2.11; five-bar ABC; WeMM **99**, vocal presence 0.9994, zero full-scale PCM samples |
+| ACE-Music-V1-Flash | `/v1/generate`, requested 180 s vocal (164.8 s emitted), 50 steps, seed 20260101 | **991.94 s** | plan 15.18 + global LM 204.98 (4120/4500 tokens, early EOS) + encode 1.78 + DiT flow 611.09 (6 windows × 50 steps) + decoder 174.07 + WAV 0.02; 48 kHz stereo, 0 clipped; WeMM **99** (vocals 0.9998) |
 | Sophon-Realtime-32B-Tag | ear, 8.73 s audio | 0.17 s | ≈52× realtime, 55 audio embeddings |
 | Sophon-Realtime-32B-Tag | turn 1, cold | 18.54 s | prefill 8.16 + decode 9.40, first audio 12.96 s, 4.08 s speech |
 | Sophon-Realtime-32B-Tag | turn 2, warm | **13.22 s** | prefill 2.83 s (static prompt reused), first audio 7.67 s |
 
 The Music3 figures are 1-second, 2-step smoke benchmarks for end-to-end
 accounting, not quality settings; production requests default to 20 seconds and
-30 flow steps. The speech figures are wall time for one 8.73 s utterance; decode overlaps
+30 flow steps. ACE defaults to 50 flow steps; its full-chain figures are measured
+through App5 with source captioning and the WeMM quality gate. The accepted ACE
+run scored **99** after a review-guided caption revision (from 98) and emitted
+164.8 s of its requested 180 s (early EOS at 4120/4500 LM tokens; generation
+991.94 s); the first caption produced the full 180.000 s in 1126.06 s at 98. The speech figures are wall time for one 8.73 s utterance; decode overlaps
 talker synthesis, so subtracting `talker_s` leaves ~4 tok/s of pure decoding,
 and prefill runs at ~22 tok/s. Full per-phase tables are in
 [docs/REALTIME.md](docs/REALTIME.md), [docs/IMAGE.md](docs/IMAGE.md) and
@@ -1495,6 +1540,9 @@ cwick/
 │   ├── h3v*.c/.m      MiniMax-H3 video: Ref2VA DiT, temporal/tiled VAE, mp4
 │   ├── music.c        MiniMax-Music3: global/depth LM, flow DiT, Flow-VAE
 │   ├── yue2*.c/.m     YuE2-3B: tokenizer/sampler, MoT AR/NAR, flow matching, Oobleck VAE
+│   ├── ace_lm.c       ACE-Music-V1-Flash: looped Qwen3.5-2B prompt, plan/music stages, sampling
+│   ├── ace_dit.c      ACE-Music-V1-Flash: text towers, audio/refiner towers, flow solver
+│   ├── ace_decoder.c  ACE-Music-V1-Flash: folded convolution decoder and inverse STFT
 │   ├── rt_*.c         speech: .pt reader, audio tower, thinker, talker, flow, HiFT, VAD
 │   ├── ws.c           WebSocket transport for /v1/realtime
 │   ├── metal*.c/.m    Metal kernels and the zero-copy arena
@@ -1505,7 +1553,7 @@ cwick/
 │   ├── store.c        one sqlite file per app
 │   └── webui*.c       the console, embedded at build time
 ├── web/               console source: index.html, app.js, app.css, login.html
-├── apps/              four H5 apps plus manifest.json (tic-tac-toe, kart, image, TeachMe)
+├── apps/              five H5 apps plus manifest.json (tic-tac-toe, kart, image, TeachMe, music)
 ├── docs/              architecture, storage, performance, decisions, server, precision,
 │                      image, video, realtime, NemoChonk, Muse-Glimmer (English + Chinese)
 ├── tests/             test_cwick.c — regression suite

@@ -1365,3 +1365,309 @@ prefill 是计算受限而不是带宽受限（每层五个 GEMM，64×64 / 64×
 `test_muse_stream_split`）。GPU attention（`mgattnprobe` max|d| ≤ 8.9e-8）与
 半精度激活 MMA 内核（逐位相同，d = 0.0）连同 A/B 开关见
 [MUSE.zh-CN.md](MUSE.zh-CN.md)。
+
+
+## ACE-Music-V1-Flash 经 App5：请求 180 秒带人声（2026-12-23）
+
+同一单常驻槽位上的三段式音乐后端，在 M3 Max 128 GiB、`--backend metal` 上测得。
+App5 上传 `input/sample.mp3`，设置带人声 / 180 秒 / 50 步 / seed 20260101，由 WeMM
+为源音频写描述，再通过 WeMM System One 回评生成的 WAV（clean / coherent / pleasant
+加人声存在性）。随后按首次回评建议修改描述（干燥近讲人声、短房间氛围、平滑辅音、
+受控峰值、干净底噪），用相同设置重新生成。
+
+| 运行 | 生成耗时 | 实际输出 | clean | coherent | pleasant | vocals | 得分 |
+|---|---|---|---|---|---|---|---|
+| 1：新生成 2323 B 描述、863 B 歌词 | 1126.06 s（18.77 分钟） | 180.000 s（4500 token） | 0.9592 | 0.9958 | 0.9947 | 0.9997 | 98 |
+| 2：按回评修改 2482 B 描述、704 B 歌词 | 991.94 s（16.53 分钟） | 164.800 s（4120 token，提前 EOS） | 0.9687 | 0.9984 | 0.9966 | 0.9998 | **99** |
+
+第 2 次运行的任务计时拆分：规划 15.18 s、全局 LM 204.98 s（规划+音乐 4120 token，
+20.1 tok/s）、分词 + 文本塔 1.78 s、DiT flow 611.09 s（6 窗口 × 50 步 Euler = 300）、
+解码器/声码器 174.07 s（43 块）、WAV 0.02 s；总计 991.94 s，削波样本 0（峰值
+-1.19 dBFS）。语言模型在 4500 token（25 fps 下 180 秒）预算的第 4120 token 提前结束，
+所以文件为 164.8 秒；音质门禁仍给出 99 分。第 1 次耗时 1126.06 s：全局 LM
+234.14 s（4500 token，19.2 tok/s）、编码 1.65 s、flow 704.51 s（7 窗口 × 50 步）、
+解码器 185.73 s（47 块）。
+
+生成期间单常驻槽位持有 ACE 权重（BF16：LM 3.63 GiB + 循环状态 0.19 GiB +
+DiT 5.47 GiB + 解码器 0.67 GiB ≈ 10 GiB），回评前先释放再加载 WeMM：切换耗时
+21.8 s。第 2 次 System One 回评 4 个问题、12,687 个 prefill token，墙钟 287.7 s
+（prefill 44.09 tok/s）；从提交到回评完成共 1439 s（23.98 分钟），其中生成
+991.94 s（16.53 分钟，低于 30 分钟预算）。产物为 48 kHz 16-bit 立体声 WAV，
+31,641,644 字节，7,910,400 帧。
+
+
+## ACE-Music-V1-Flash 经 App5：180 秒纯音乐与回评驱动迭代（2026-12-24）
+
+同一单常驻槽位链路，M3 Max 128 GiB、`--backend metal`，以 `sh ./start.sh ace`
+启动（WeMM 驻留，ACE 按需热切）。App5 上传 `input/sample.mp3`（212.544 秒），
+请求 180 秒 / 50 步 / seed 20260101、纯音乐模式，并用 WeMM System One 与详细
+对话回评生成的 WAV。
+
+本轮直接暴露并修复了两处代码问题：
+
+1. `apps/music/app.js` 的 `parseIdea()`：WeMM 有时把 `Instrumental Focus`、
+   `Vocals`、`Vocal FX` 从 `style` 字符串提升到 JSON 顶层键，而 `addSections()`
+   只合并三个标题，`validateCaption()` 因此拒收描述，App5 不得不额外付一次
+   完整的 WeMM 描述生成（约 3.4 分钟）。现在 `addSections()` 会把这些顶层字段
+   补回 `Vocal Details` 段，首轮描述即可通过校验。
+2. `start.sh` 的 `ace` 分支：`ROOT` 指向没有 `config.json` 的 `./models/ACE-Music/`，
+   启动直接报 `no config.json or params.json`。改为驻留
+   `./models/tencent/WeMM-Video-35BA3B` 供 App5 分析源音频与回评，
+   `MUSIC_DIR` 指向 ACE 按需热切。
+
+第 1 轮（WeMM 新写描述 3255 B，标题 Echoes of Autumn，118 BPM 降 E 小调）：
+WeMM 源音频分析 3 分 24 秒；ACE 生成 1105.69 秒（18.43 分钟，低于 30 分钟预算）：
+全局 LM 225.58 秒、分词 + 文本塔 1.79 秒、DiT flow 694.64 秒、解码器 183.67 秒、
+WAV 0.02 秒。输出 4348 帧 = 173.920 秒（25 fps，无提前 EOS），48 kHz 16-bit
+立体声 WAV，33,392,684 字节，样本峰值 -1.19 dBFS，削波样本 0。热切回 WeMM
+耗时 21 秒；System One 三个问题、9727 个 prefill token 用时 213 秒：
+clean 0.994651、coherent 0.998556、pleasant 0.997686 → **100 分**（App5 门槛 99）。
+详细回评（129 秒）仍列出五处轻微问题（滤波扫频毛刺、踩镲遮挡、鼓点量化轻微漂移、
+安静段低电平底噪、01:15 鼓组进入瞬态失真），建议侧链压缩、16–18 kHz 低通与
+更严格的噪声门。
+
+第 2 轮按 App5 的 `correctCaptionFromReview()` 路径把该建议回灌到
+`buildAudioCaptionPrompt()`，用同一源音频与 seed 生成新描述（原始 3130 B，
+校验后 2770 B，标题 Echoes of Wandering Souls，128 BPM D 小调，lo-fi synthwave，
+并把 `side-chain compression`、`16-18kHz low-pass filter`、`noise gating` 原样
+写进描述）。生成耗时 1140.38 秒（19.01 分钟），4775 帧 = 191.000 秒（无提前
+EOS，36,672,044 字节，峰值 -1.19 dBFS，0 削波）。当时 System One 读到
+clean 0.855999 / coherent 0.536751 / pleasant 0.826012 → 74 分，详细回评
+退化为乱码；**该结论随后被推翻**：见下节，74 分与乱码来自 Metal 并发 batch
+的同页视图竞争，不是描述措辞问题。
+
+第 3 轮保留第 1 轮已通过校验的 3255 B 描述结构（118 BPM 降 E 小调），只替换
+与可听问题对应的五处温和措辞（克制的滤波运动、温暖中频替代高频 sparkle、
+稀疏轻踩镲、不过度用力的鼓组进入、自然混响），同 seed 同 50 步：
+1115219.886 ms（18.59 分钟），全局 LM 228.25 秒、分词 1.85 秒、DiT flow
+701.15 秒、解码器 183.95 秒、WAV 0.02 秒；4337 帧 = 173.480 秒（无提前 EOS），
+33,308,204 字节，峰值 -1.19 dBFS，0 削波。当时回评 54 分且乱码，同样是下述
+Metal 竞争所致；修复后为 100 分且 `issues: []`。
+
+稳定性风险：一次 `/v1/systemone` prefill 期间在
+`IOGPUMetalCommandBufferStorageDealloc` 内出现 SIGSEGV（报告
+`~/Library/Logs/DiagnosticReports/cwick-2026-12-24-161305.ips`），当时工作线程
+位于 `wemm_conv_channels`；重启后用完全相同的请求复测 213 秒成功。该崩溃后续
+已复现并修复，见本文最后一节。
+
+
+## Metal 并发 batch 同页视图竞争：WeMM 回评不确定性根因与修复（2026-12-24）
+
+同一份 Run 1 WAV、同一条 `/v1/systemone` 请求，首次回评 100 分、详细回评输出
+合法 JSON 且列出 5 个轻微问题；约一小时后重放同一请求只得 77 分且详细回评
+乱码。为此切出 20 秒片段（300 个音频嵌入行、568 个 prompt token）做确定性 A/B：
+
+| 配置 | 相同请求重复结果 | prefill 吞吐 |
+|---|---|---|
+| 默认（concurrent encoder、每次新建 no-copy MTLBuffer） | clean 0.847914 / 0.922206（0.978625 也会出现） | 39.5 tok/s |
+| `CWICK_METAL_BF16_BATCH=0`（关闭 WeMM Metal prefill） | 0.977302 / 0.977302，嵌入 SHA256 相同 | 25.6 tok/s |
+| `CWICK_H3V_BATCH_SERIAL=1`（仅改串行 encoder 的探针） | 0.978625 ×3，嵌入 SHA256 相同 | 16.3 tok/s |
+| **修复：按 4 KiB 页缓存 `h3vm_wrap` 视图 + concurrent encoder** | **0.978625 ×3，嵌入 SHA256 相同** | **37.4 tok/s** |
+
+根因：`src/h3v_gpu.m` 的 `h3vm_wrap()` 过去每次调用都对同一 CPU 页新建一个
+`newBufferWithBytesNoCopy` 的 MTLBuffer。Metal 的 hazard tracking 以 buffer 对象
+为单位而非物理页，同一 concurrent encoder 内两个 item 的 `a`/`c` 视图若落在
+同一 4 KiB 页（如 router 输出与下一层激活），驱动看不到读写依赖，并发 dispatch
+相互竞争。修复方式是按页缓存并复用 MTLBuffer 视图（`H3VM_VIEW_CACHE 512`），
+在 `h3vm_views_release()` 中清除；并发吞吐只损失约 5%（39.5→37.4 tok/s），
+却恢复了逐字节确定性。`make test` 通过，零 warning 编译。
+
+修复后对三轮完整 180 秒产物重跑确定性回评（每轮 System One 约 200–231 秒、
+详细回评 110–121 秒）：
+
+| run | clean | coherent | pleasant | 分数 | 详细回评 issues |
+|---|---|---|---|---|---|
+| 1 | 0.994808 | 0.998322 | 0.997954 | **100** | `[]`（production-ready as-is） |
+| 2 | 0.996699 | 0.998522 | 0.998256 | **100** | `[]`（无噪声/削波/咔嗒/刺耳/浑浊/动态问题） |
+| 3 | 0.995019 | 0.998901 | 0.997017 | **100** | `[]`（clean and free of audible defects） |
+
+因此第 1 轮详细回评里的五处"轻微问题"、第 2 轮的 74 分与第 3 轮的 54 分，
+全部是同一并发竞争的表现，而非音频或提示词缺陷。最终验收取第 3 轮
+（`output/app5-ace-perfect-instrumental-180s.wav`，173.480 秒，生成 18.59 分钟，
+100/100 且 `issues: []`）。
+
+## Metal command buffer 完成队列竞争与 180 秒带人声生成（2026-12-24）
+
+此前记录的 `IOGPUMetalCommandBufferStorageDealloc` /
+`IOGPUMetalCommandBufferStorageReset` SIGSEGV 在完全相同链路（ACE 生成完成 →
+热切 WeMM → `/v1/systemone` prefill）再次复现，报告
+`~/Library/Logs/DiagnosticReports/cwick-2026-12-24-183953.ips`。根因是
+`src/h3v_gpu.m` 的有限保留环（64 个 command buffer、256 个 buffer）跟不上长音频
+prefill 期间数千次小 GEMM 提交：尚在 GPU 执行中的 command buffer 被环覆盖释放，
+而 `IOGPUMetalCommandBufferStorageReset` 仍在遍历其资源表；模型热切时
+`h3vm_views_release()` 直接清环也有同样风险。
+
+修复：环扩大到 256 / 1024，仅在槽位中 command buffer 仍未完成
+（`status < MTLCommandBufferStatusCompleted`）时才 `waitUntilCompleted` 排空，
+覆盖复用与 `h3vm_cb_ring_clear()` 两处均如此；常见情形仍完全异步。零 warning
+编译、`make test` 通过。修复后对同一 WAV 三次相同 `/v1/systemone` 请求返回逐位
+一致的概率且无崩溃。
+
+另一处同链路崩溃（报告 `cwick-2026-12-24-225809.ips`，同样发生在热切后的长
+prefill）来自 `h3vm_wrap()` 的固定 512 槽页视图缓存：长音频 prefill 映射超过
+512 页后旧槽被覆盖，正在 in-flight 命令缓冲引用的 MTLBuffer 被提前释放。改为
+无界开放寻址哈希缓存（负载因子 0.7 时 2 倍扩容，在 `h3vm_views_release()` /
+`h3vm_shutdown()` 中先排空再清空）。修复后 V3 经 `/v1/systemone` 复评
+（274 秒）得 100 分且 `issues: []`。
+
+带人声 180 秒迭代（同一 `input/sample.mp3`、同一 WeMM 回评器、seed 20260101、
+50 步、`--backend metal`）：
+
+| run | 描述 / 歌词 | 生成耗时 | 音频时长 | clean / coherent / pleasant | vocals | 分数 | 详细回评 issues | 低能量 20ms 窗 / 突变窗 |
+|---|---|---|---|---|---|---|---|---|
+| V1 | WeMM 描述 + 中文歌词（语病明显） | 1048.5 s（17.48 分钟） | 169.960 s | 0.977461 / 0.998813 / 0.998541 | 0.999880 | **99** | 5 项（数字裂纹、节奏卡顿、人声机械分段） | 6.44% / 1.44% |
+| V2 | 连贯 legato / 稳定律动措辞 + 简洁英文歌词 | 1152.7 s（19.21 分钟） | 180.000 s | 0.979322 / 0.998462 / 0.997165 | 0.999722 | **99** | `[]`（人声清晰度与乐句自然度达专业水准） | 5.07% / 0.47% |
+
+V1 虽已达 99 分概率门槛，但详细回评仍有实质缺陷；客观低能量窗与突变窗统计
+与「卡顿 / 机械分段」结论一致（约为干净纯音乐基线的 7–9 倍）。V2 只改描述措辞
+与歌词语言/密度，突变窗降为 1/3（相邻窗最大跳变 19.79×→7.73×），达到
+99/100 且 `issues: []`。有效措辞（原创简洁英文歌词、平滑连音乐句、均匀气息、
+稳定律动且无卡顿或生硬截断）已固化进带人声描述提示词。最终验收产物：
+`output/app5-ace-perfect-vocal-180s.wav`（180.000 秒、48 kHz 16-bit 立体声、
+34,560,044 字节、峰值 −1.19 dBFS、0 削波）。
+
+
+## ACE-Music-V1-Flash 经 App5：plan 描述条件、10 窗口流式时间线与 24-bit 母带（2026-12-24）
+
+V3 保持 V2 请求完全不变（`input/sample.mp3`、WeMM 描述风格 2814 B、简洁英文
+歌词 645 B / 117 个歌词单元、带人声、180 秒、50 步、seed 20260101），只改动
+推理与输出实现：
+
+1. DiT 条件描述跟随 plan 元数据：LM plan 带有可用描述时优先作为条件，请求
+   描述作回退；BPM、调性、拍号与时长先归一化再包装。DiT 条件从 V2 的 601
+   token 降为 V3 的 180 token。
+2. 流式 flow 时间线在 50 步下每窗口执行 51 次 forward（每窗口多一次边界
+   forward），4363 帧共 10 窗口 × 51 = 510 次 forward。
+3. PCM 导出应用 K 加权整轨增益、4 倍过采样指数拐点限幅器（拐点 -2 dB、上限
+   -0.01 dBFS），并输出 24-bit 48 kHz 立体声 WAV（不再输出 16-bit）。
+
+V3 实测：总计 1,175,254 ms（19.59 分钟，低于 30 分钟预算）——规划 + 全局 LM
+221,888 ms（4363 token，19.7 tok/s）、分词 + 文本塔 990 ms、DiT flow
+767,079 ms（10 窗口 × 51 次 forward、50 步）、解码器/声码器 182,621 ms、WAV
+2,677 ms。输出 174.520 秒（4363 帧，达到请求 180 秒的 97.0%），50,261,804
+字节，24-bit 立体声，峰值 -0.14 dBFS，0 削波。热切 WeMM 后 System One 回评
+（274 秒）：clean 0.999558、coherent 0.999878、pleasant 0.999908、vocals
+0.999932 → **100/100**；详细回评（113 秒）返回 `issues: []`。
+
+Musegauge 0.1.4（`aesthetics.audiobox@1` + `clapscore.laion-music@1`，4 个
+clip、总音频 692.8 秒、CPU 插件；arm64 wheel 无 lock 文件故用
+`--allow-unlocked`，权重缓存后加 `--no-fetch`）在主轴上把 V3 评得高于 V2：
+
+| 指标 | V2 人声 | V3 人声 | 变化 |
+|---|---|---|---|
+| Audiobox CE | 6.987 | **7.786** | +0.80 |
+| Audiobox CU | 7.678 | **7.862** | +0.18 |
+| Audiobox PC | **6.431** | 6.290 | -0.14 |
+| Audiobox PQ | 8.236 | **8.266** | +0.03 |
+| LAION-CLAP cosine | 0.365 | **0.536** | +0.17 |
+
+四个 clip 的均值为 CE 7.000、CU 7.455、PC 6.250、PQ 7.953、CLAP 0.389。
+客观 PCM 指标也显示 plan 描述条件与限幅器带来的取舍：V3 更响、更压缩（RMS
+-18.25 vs -23.34 dBFS，峰值因数 18.11 vs 22.15 dB），声场更窄（立体声相关
+0.908 vs 0.483，侧信号 RMS -25.61 vs -23.20 dBFS），频谱更暗（质心 433.2
+vs 1860.2 Hz，>8 kHz 空气感能量 0.0059 vs 0.0992），相邻 20 ms 跳变 >12 dB
+的占比更高（0.49% vs 0.12%，最大 23.50 vs 18.39 dB）。回评门禁与 musegauge
+均提升，但制作复杂度与瞬态/动态指标回退；故接受 V3 并明确记录该取舍。
+最终验收产物：`output/app5-ace-v3-vocal-180s.wav`（174.520 秒、24-bit 立体声、
+50,261,804 字节、峰值 -0.14 dBFS、0 削波）。
+
+## audio-aes 对照、评分校准、严格回评提示词与 15 分钟预算（2026-12-24）
+
+环境：`--backend metal`，M3 Max（12P+4E / 40 核 GPU / 128 GB）。应用5全链路
+测试用固定 `input/sample.mp3`（212.544 秒，约 3.5 分钟非纯音乐）经 WeMM 生成
+描述 → ACE 生成 → 热切 `WeMM-Video-35BA3B` 做 System One 与详细回评。外部音乐
+评估工具：`/opt/anaconda3/bin/audio-aes <jsonl> --batch-size 8 --ckpt
+models/facebook/audiobox-aesthetics/checkpoint.pt`，
+输入每行 `{"path": ...}`，输出每行 CE / CU / PC / PQ（1–10，16 kHz 单声道
+10 秒窗）；确定性可复现（V2 两次运行 CE 均为 6.987476825714111）。
+
+| 文件 | 说明 | CE | CU | PC | PQ |
+|---|---|---|---|---|---|
+| `vocal2.wav` | V2 带人声 180 s，50 步，16-bit | 6.987 | 7.678 | 6.431 | 8.236 |
+| `vocal1.wav` | V1 带人声 170 s，50 步 | 6.735 | 7.475 | 6.444 | 7.983 |
+| `run1/2/3.wav` | 纯音乐 180 s 三次 | 6.434 / 7.604 / 6.870 | 7.273 / 8.108 / 7.615 | 5.843 / 6.149 / 6.115 | 7.732 / 8.450 / 8.070 |
+| `input/sample.mp3` | 参考输入 212.5 s | 7.630 | 8.002 | 6.613 | 8.358 |
+| `vocal3_s30.wav` | 30 步，plan 描述条件，24-bit | 7.787 | 7.861 | 6.277 | 8.259 |
+| `vocal4_s15.wav` | 15 步（最终），其余同 V3 | 7.789 | 7.849 | 6.241 | 8.234 |
+
+对照结论：
+- audio-aes 与 WeMM 排序一致：V3/V4 高于 V2（CE +0.80、PQ +0.02），对应 WeMM
+  100 vs 99；V2→V3 的取舍（更响更压缩、频谱更暗）只让 PC 降 0.15，CE/PQ 净收益
+  为正。
+- 50→30→15 步：audio-aes 四轴变化 ≤0.04（CE +0.002、CU −0.012、PC −0.036、
+  PQ −0.025），WeMM 维持 100；生成耗时 19.59 → 14.71 → 10.83 分钟，15 步满足
+  ≤15 分钟预算。
+- audio-aes 对局部数字缺陷迟钝：对 V2 施加 −30 dB 宽带噪声 / 1.8× 硬削波 /
+  1.2 kHz 低通 / 每 2 s 插入 60 ms 静音 dropout / 裁到 60 s 后，PQ 为
+  7.965 / 8.184 / 8.138 / 8.182 / 8.116（原 8.236，最大降幅 0.27），CE 多数反而
+  上升。它是整体美学/制作评分，不是数字缺陷检测器；WeMM 旧 3 问在 20 秒退化
+  片段上同样全部 `issues: []`，新增 `artifacts` 问项仅对 dropout 敏感
+  （0.527 vs 其它 0.09–0.12，干净 0.118）。因此保留纯 C 客观 PCM 诊断
+  （`wavstats` 峰值/削波、`glitch2` 与 `rms1s` 的 20 ms 低能量窗/突变窗/逐秒
+  RMS/最大单采样跳变）作独立门禁。
+
+应用5评分更新（`apps/music/app.js`）：System One 在三问 clean / coherent /
+pleasant（人声模式另加 vocals）外增加独立 `artifacts` 问项（clicks、crackle、
+stuttering、brief dropouts、glitches、abrupt cut-offs、hard clipping），得分
+`round((0.75 * mean(clean, coherent, pleasant) + 0.25 * (1 - artifacts)) * 100)`。
+曾把 clean 问项改严（"completely free of audible defects, even brief ones"），
+干净样本 clean 从 0.98 跌到 0.127、总分约 74，已回退该改法并保留独立
+artifacts 问项（记录在案，不再重试）。V4 实测：clean 0.999528 / coherent
+0.999885 / pleasant 0.999925 / artifacts 0.004068（artifactFree 0.995932）/
+vocals 0.999942 → **100/100**，System One 375 s。
+
+严格回评提示词校准：第一版严格 QA 提示词带标题与完整描述并要求「不要默认空
+列表」，对 V4 给出 4 项 issues（"0:00–0:28 silent intro / abrupt start"、
+"missing instrumental layer / lack of piano intro"、"0:29–0:30 soft transition"、
+"1:52–1:53 subtle click"）。客观复核：0:00–0:28 每秒 RMS 为 −19.6 至 −26.6
+dBFS（仅 0:20–0:27 为音乐性留白 −33 至 −51 dBFS），并非静音；1:52–1:53 RMS
+−16.6 / −18.8 dBFS，113.56 s 最大单采样跳变 0.43（−7.33 dBFS），无咔嗒证据。
+根因是描述中的编曲时间线让模型把「配器未按计划出现」与安静段落当成缺陷。校准：
+提示词盲听（不带标题/描述），明确不把编曲、留白、淡入淡出、文件边界起止当
+缺陷；只在清晰可闻时列缺陷；无缺陷时 `issues: []`、`suggestion: "none"`。
+校准后 V4 详细回评（94 s）：`issues: []`，suggestion `"none"`。同一提示词对退化
+片段：干净 / −30 dB 噪声 / 1.8× 削波 / 1.2 kHz 低通均 `[]`，dropout 片段报
+"0:00–0:20 broadband background hiss"（检出异常但归因不准），与上述灵敏度结论
+一致。
+
+最终验收产物：`output/app5-ace-v4-vocal-180s.wav`（174.520 秒、48 kHz 24-bit
+立体声、50,261,804 字节、峰值 −0.16 dBFS、0 削波；生成 649,604 ms = 10.83
+分钟，tokenize 1,000 ms / 全局 LM 221,341 ms / DiT flow 238,924 ms / vocoder
+185,602 ms / WAV 2,736 ms，4363 帧，flow_steps 15）；同目录
+`app5-ace-v4-vocal-180s.review.json` 保存 WeMM System One、详细回评、audio-aes
+与退化对照数值。
+
+## 10 分钟预算（10 步）与 ACE Metal 视图释放修复（2026-12-25）
+
+预算收紧到 10 分钟。V4（15 步）为 10.83 分钟，V5 保持同一描述、歌词、seed
+20260101、180 秒请求和 WeMM 回评器，只把 DiT flow 降到 10 步。结果：生成
+579,331 ms = 9.66 分钟（含提交墙钟 583 s）；分解 tokenize 1,039 ms / 全局 LM
+224,683 ms / DiT flow 164,640 ms / vocoder 186,282 ms / WAV 2,687 ms，4363
+语义 token，flow_steps 10。产物 `output/app5-ace-v5-vocal-180s.wav`（174.520 s、
+48 kHz 24-bit 立体声、50,261,804 字节、峰值 −0.18 dBFS、0 削波；glitch2
+low20ms 11.80% / abrupt 1.13%，V4 为 11.78% / 1.08%）。
+
+10 步音质保持：
+- WeMM System One（356 s）：clean 0.999651 / coherent 0.999903 / pleasant
+  0.999890 / artifacts 0.003986（artifactFree 0.996014）/ vocals 0.999937
+  → **100/100**。
+- 严格盲听详细回评（104 s）：`issues: []`，suggestion `"none"`，summary 为干净
+  录音室级人声、无嘶声/削波/失真/掉帧。
+- 同场 audio-aes（V4 → V5）：CE 7.7890 → 7.7859、CU 7.8494 → 7.8428、
+  PC 6.2412 → 6.2074、PQ 8.2340 → 8.2165（全部变化 ≤0.034），15→10 步未
+  体现美学回退。
+
+V5 回评首次 `/v1/systemone` 崩溃的根因：生成后热切回 WeMM，在 `h3vm_wrap` →
+`newBufferWithBytesNoCopy` → IOGPUMetalBuffer init → `objc_storeWeak` 处
+SIGABRT。`music_model_close()` 的 ACE 分支在 `if (m->gpu_adopted)
+h3v_gpu_views_release()` 之前就提前返回，且 ACE 从不设置 `gpu_adopted`（按需
+包装权重指针）。ACE 的 no-copy 权重/临时视图、临时 buffer/command-buffer 环和
+已接管 span 表因此在 ACE 分片解除映射后仍然存活；WeMM 下一次 prefill 复用这些
+虚拟地址并命中过期缓存。修复（`src/music.c`）：在任何后端关闭或解除映射分片
+之前，对 ACE（及已接管模型）先调用 `h3v_gpu_views_release()`。重新编译并重启
+后同一回评无崩溃；`make test` 994 ok PASS。
+
+`app5-ace-v5-vocal-180s.review.json` 保存 V5 耗时、WeMM System One、严格详细
+回评、同场 audio-aes V4/V5 数值与 PCM 统计。`apps/music/app.js`
+`defaultSteps()` 的 ACE 默认值改为 10（UI 文案改为 10 步 / 每窗口 11 次前向），
+应用5默认即满足 10 分钟预算；`tests/test_cwick.c` 断言已同步。

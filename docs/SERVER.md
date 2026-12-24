@@ -72,8 +72,8 @@ OpenAI API.
   generated canvas. See `docs/DECISIONS.md` §94, §97, §101–§103.
 - `POST|GET /v1/generate` (and `/generate`), `GET /v1/generate/{id}`,
   `GET /v1/generate/{id}/content`, `GET /v1/generate/record-generation?id=…` —
-  MiniMax-Music3 generation/cover or YuE2-3B
-  instrumental/vocal jobs; requires one or two `--music DIR` targets (or
+  MiniMax-Music3 generation/cover or YuE2-3B / ACE-Music-V1-Flash
+  instrumental/vocal jobs; requires up to three `--music DIR` targets (or
   `CWICK_MUSIC_MODEL`). See **Music generation** below.
 - `POST /v1/generate/upload-cover` — MiniMax-Music3 cover alias only.
 - `GET /v1/realtime?model=Sophon-Realtime-32B-Tag` — WebSocket upgrade for
@@ -437,19 +437,20 @@ implementation and it is not versioned by the protocol.
 
 ## Music generation
 
-`POST /v1/generate` (also `/generate`) accepts MiniMax-Music3 or YuE2-3B jobs and returns immediately.
-Configure one or two targets with repeatable `--music DIR` (or `CWICK_MUSIC_MODEL`). The first valid
+`POST /v1/generate` (also `/generate`) accepts MiniMax-Music3, YuE2-3B or ACE-Music-V1-Flash
+jobs and returns immediately. Configure up to three targets with repeatable `--music DIR` (or
+`CWICK_MUSIC_MODEL`). The first valid
 request releases the previous resident pipeline and loads the selected backend. A second concurrent
 submission is refused rather than loading another model. The job id is available as both
 `data.taskId` and `data.id`; the same response also carries the local job fields.
 
 `GET /v1/config` reports `music_models[]` with `id`, `dir`, `vae_dir`, `backend`, `loaded` and
-`complete`, plus the active `music_model`. `POST /v1/models/switch` accepts either served id and
-validates the complete checkpoint before evicting the current pipeline.
+`complete`, plus the active `music_model`. `POST /v1/models/switch` accepts every served music id
+and validates the complete checkpoint before evicting the current pipeline.
 
 | field | behaviour / default |
 |---|---|
-| `model` | optional; if present, `MiniMax-Music3` |
+| `model` | optional; default depends on the configured target; `MiniMax-Music3`, `YuE2-3B` or `ACE-Music-V1-Flash` |
 | `prompt` / `gpt_description_prompt` | music description; aliases must agree; `prompt` or `style` is required |
 | `style` | English Structured Caption, at most 4000 bytes. With `customMode:true`, it takes precedence over `prompt` |
 | `lyrics` | sung text with section tags. Vocal generation requires actual sung text; instrumental generation accepts section tags only |
@@ -478,9 +479,9 @@ a new latent and blends the reference latent according to `audioWeight`.
 `GET /v1/generate/{id}` returns the detailed local job (`status`, `phase`, `progress`,
 request fields, `stage_history`, `timing`, output metadata and `content_url`).
 `GET /v1/generate/record-generation?id=…` wraps the same object in the Suno-style envelope.
-`GET /v1/generate/{id}/content` returns the finished 32 kHz, 16-bit stereo WAV, or 409 while
-it is not ready. stdout logs load, tokenize, reference encode, global LM, depth, condition,
-flow, vocoder and WAV phases.
+`GET /v1/generate/{id}/content` returns the finished 16-bit stereo WAV — 32 kHz for Music3,
+48 kHz for YuE2 and ACE — or 409 while it is not ready. stdout logs load, tokenize, reference
+encode, global LM, depth, condition, flow, vocoder and WAV phases.
 
 ### YuE2-3B generation
 
@@ -513,10 +514,37 @@ flags. stdout reports load, tokenize, ABC, semantic, NAR, VAE and WAV; metrics
 use `cwick:music_model_jobs_total{model="YuE2-3B",...}` and matching stage
 counters.
 
+### ACE-Music-V1-Flash generation
+
+ACE uses `model:"ACE-Music-V1-Flash"` and is text-to-music only: cover tasks and reference
+audio fields are rejected. It runs a looped Qwen3.5-2B language model, two 24-layer Qwen3.5
+text encoders, a 24-layer DiT flow and a folded 2-D decoder in C. Weights stay BF16 with no
+pruning or runtime conversion; the DiT (5.47 GiB) is wired resident and the rest of the
+pipeline loads with it before switching. The common `style`/`prompt`, `lyrics`, `title`,
+`duration`/`seconds`, `steps`, `seed`, `customMode` and `instrumental` fields apply with:
+
+| field | behaviour / default |
+|---|---|
+| `model` | `ACE-Music-V1-Flash` |
+| `prompt` / `style` | caption/description; one is required. With `customMode:true`, `style` takes precedence |
+| `lyrics` | sung text; vocal requests require actual sung text, `instrumental:true` submits pure music |
+| `duration` / `seconds` | integer 1–360, default 15 |
+| `steps` | integer 1–100, default **50** Euler flow steps |
+| `seed` | integer 0–9007199254740991, default 0 |
+| `title` | optional, at most 80 bytes |
+| `customMode`, `instrumental` | booleans, default `false` |
+
+The output is 48 kHz, 16-bit stereo WAV. Job details report live `load`, `plan`,
+`global_lm` (`steps_done`/`steps_total`), `tokenize`, `flow`, `vocoder` and `wav` stages with
+token/window counts and a full-chain `timing` object. stdout logs the same phases plus the
+per-request ACE summary (plan+music ms/tok per s, encoders, flow windows × steps, decoder,
+WAV, total and output seconds).
+
 ### App5 / music behavior
 
 The bundled App5 has separate **vocal** and **instrumental** modes and a music-model
-selector for MiniMax-Music3 / YuE2-3B. A topic can be expanded into a duration-aware
+selector for ACE-Music-V1-Flash / MiniMax-Music3 / YuE2-3B. ACE is the default when present
+and submits 50 steps. A topic can be expanded into a duration-aware
 English Structured Caption; vocal mode also writes and validates lyrics, while
 instrumental mode requires `Vocals: None` and submits section-only lyrics. YuE2 vocal
 jobs include explicit ABC with vocal notes from the start; instrumental jobs use
@@ -529,7 +557,7 @@ generation manually.
 After generation, App5 switches back to the text/multimodal model and automatically reviews
 the audio. System One receives the generated WAV in `audios` and returns three `noul`
 probabilities — clean, coherent and pleasant — whose mean is shown as a 0–100 score against
-a 90-point target. Vocal jobs also require a vocal-presence probability of at least
+a **99**-point target. Vocal jobs also require a vocal-presence probability of at least
 0.5, so a high aggregate score cannot accept an instrumental artifact. A separate WeMM
 chat request supplies issues, summary and an actionable suggestion. The artifact remains playable/downloadable if review fails. When source audio
 exists and the score is below target, the correction action rewrites the caption using the

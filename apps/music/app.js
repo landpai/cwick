@@ -6,18 +6,19 @@
   const TEXT_MODEL_KEY = 'cwick.music.text-model';
   const MUSIC_ID = 'MiniMax-Music3';
   const YUE2_ID = 'YuE2-3B';
+  const ACE_ID = 'ACE-Music-V1-Flash';
   const MUSIC_MODEL_KEY = 'cwick.music.model';
   const MAX_AUDIO_BYTES = 32 * 1024 * 1024;
-  const QUALITY_TARGET = 90;
+  const QUALITY_TARGET = 99;
   const AUDIO_EXT_MIME = {
     wav: 'audio/wav', mp3: 'audio/mpeg', ogg: 'audio/ogg', oga: 'audio/ogg',
     flac: 'audio/flac', aac: 'audio/aac', m4a: 'audio/mp4', opus: 'audio/opus',
     aif: 'audio/aiff', aiff: 'audio/aiff', webm: 'audio/webm'
   };
   const PHASE_NAMES = {
-    load: '加载模型', tokenize: '提示词', reference_encode: '参考音频编码',
+    load: '加载模型', plan: '音乐规划', tokenize: '提示词', reference_encode: '参考音频编码',
     global_lm: '全局语言模型', depth: 'RVQ 深度解码', condition: '条件编码',
-    flow: 'Flow 生成', vocoder: '声码器', wav: 'WAV 封装',
+    flow: 'Flow 生成', vocoder: '解码器 / 声码器', wav: 'WAV 封装',
     abc: 'ABC 条件生成', semantic: '语义代码生成', nar: 'NAR 声码器', vae: 'YuE2 VAE 解码', done: '完成'
   };
 
@@ -104,15 +105,23 @@
     return $('vocalMode').value === 'vocal';
   }
 
+  function defaultSteps(model = S.musicModel) {
+    if (model === YUE2_ID) return 32;
+    if (model === ACE_ID) return 10;
+    return 30;
+  }
+
   function updateMusicDefaults() {
     const steps = $('steps');
     if (steps.dataset.model !== S.musicModel) {
-      steps.value = String(S.musicModel === YUE2_ID ? 32 : 30);
+      steps.value = String(defaultSteps());
       steps.dataset.model = S.musicModel;
     }
     $('switchMusic').title = S.musicModel === YUE2_ID
       ? 'YuE2-3B：32 步 ODE，未指定 cfg_scale 时使用原生默认值'
-      : 'MiniMax-Music3：30 步 Flow，cfg_scale=1.7';
+      : (S.musicModel === ACE_ID
+        ? 'ACE-Music-V1-Flash：10 步 AB3 Flow（11 次前向/窗口），语言模型生成描述与音乐语义 token'
+        : 'MiniMax-Music3：30 步 Flow，cfg_scale=1.7');
   }
 
   function updateModeUI() {
@@ -360,17 +369,28 @@
       }
       offset += 8 + size + (size & 1);
     }
-    if (format !== 1 || bits !== 16 || !channels || !byteRate || dataOffset < 0) return null;
+    if (format !== 1 || (bits !== 16 && bits !== 24) || !channels || !byteRate || dataOffset < 0) return null;
     let peak = 0, clipped = 0;
     const end = dataOffset + dataLength;
-    for (let at = dataOffset; at + 1 < end; at += 2) {
-      const value = Math.abs(view.getInt16(at, true));
-      if (value > peak) peak = value;
-      if (value >= 32767) clipped++;
+    if (bits === 16) {
+      for (let at = dataOffset; at + 1 < end; at += 2) {
+        const value = Math.abs(view.getInt16(at, true));
+        if (value > peak) peak = value;
+        if (value >= 32767) clipped++;
+      }
+    } else {
+      for (let at = dataOffset; at + 2 < end; at += 3) {
+        let value = view.getUint8(at) | (view.getUint8(at + 1) << 8) | (view.getUint8(at + 2) << 16);
+        if (value & 0x800000) value -= 0x1000000;
+        value = Math.abs(value);
+        if (value > peak) peak = value;
+        if (value >= 8388607) clipped++;
+      }
     }
+    const fullScale = bits === 24 ? 8388608 : 32768;
     return {
       duration: dataLength / byteRate,
-      samplePeakDbfs: peak ? 20 * Math.log10(peak / 32768) : -Infinity,
+      samplePeakDbfs: peak ? 20 * Math.log10(peak / fullScale) : -Infinity,
       clippedSamples: clipped
     };
   }
@@ -482,7 +502,13 @@
     });
   }
 
-  /* Score from three probability readouts; Chat only supplies issue details. */
+  /* Axis-aesthetic calibration (audio-aes) showed two gaps in the old
+   * three-question average: it saturated at 99-100 for both clean and
+   * slightly flawed tracks, and it had no question aimed at digital defects
+   * (clicks, crackle, dropouts, stuttering). Keep the three positive axes
+   * and add an explicit defect question; a segment with audible digital
+   * artifacts loses up to 25% of the score even when the positive axes stay
+   * high (dropout clips drop from ~79 to ~71 in the probe set). */
   async function systemOneQuality(dataUrl, seconds, stats, instrumental = true) {
     const objective = stats
       ? ` PCM checks: ${stats.duration.toFixed(3)}s, sample peak ${stats.samplePeakDbfs.toFixed(2)} dBFS, clipped samples ${stats.clippedSamples}.`
@@ -504,6 +530,11 @@
         type: 'noul',
         instructions: 'Is the overall listening experience clean, comfortable, and pleasant?',
         criteria: { true: 'Pleasant and comfortable', false: 'Unpleasant or uncomfortable' }
+      },
+      artifacts: {
+        type: 'noul',
+        instructions: 'Does the attached track contain ANY audible digital artifacts, such as clicks, crackle, stuttering, brief dropouts, glitches, abrupt cut-offs, or hard clipping?',
+        criteria: { true: 'One or more audible artifacts', false: 'No audible artifacts' }
       }
     };
     if (!instrumental) questions.vocals = {
@@ -520,10 +551,14 @@
     const answers = result.answers || {};
     const values = ['clean', 'coherent', 'pleasant'].map((key) => Number(answers[key]?.noul));
     if (values.some((value) => !Number.isFinite(value))) throw new Error('WeMM System One 未返回完整音质概率');
+    const artifactProbability = Number(answers.artifacts?.noul);
+    const artifactFree = Number.isFinite(artifactProbability) ? 1 - artifactProbability : 1;
+    const axes = values.reduce((sum, value) => sum + value, 0) / values.length;
+    const vocalPresence = instrumental ? null : Number(answers.vocals?.noul);
     return {
-      score: Math.round(values.reduce((sum, value) => sum + value, 0) / values.length * 100),
-      probabilities: { clean: values[0], coherent: values[1], pleasant: values[2] },
-      vocalPresence: instrumental ? null : Number(answers.vocals?.noul)
+      score: Math.round((axes * 0.75 + artifactFree * 0.25) * 100),
+      probabilities: { clean: values[0], coherent: values[1], pleasant: values[2], artifactFree },
+      vocalPresence
     };
   }
 
@@ -543,19 +578,21 @@
           if (!fallbackText) fallbackText = entry.id;
           if (c.loaded && !loadedText) loadedText = entry;
         }
-        if (c.kind === 'music' || entry.id === MUSIC_ID || entry.id === YUE2_ID) music.push(entry);
+        if (c.kind === 'music' || entry.id === MUSIC_ID || entry.id === YUE2_ID ||
+            entry.id === ACE_ID) music.push(entry);
       }
       S.musicModels = music;
       const savedMusic = localStorage.getItem(MUSIC_MODEL_KEY) || '';
       const availableMusic = music.some((entry) => entry.id === savedMusic) ? savedMusic
-        : (music.some((entry) => entry.id === YUE2_ID) ? YUE2_ID : MUSIC_ID);
+        : (music.some((entry) => entry.id === ACE_ID) ? ACE_ID
+          : (music.some((entry) => entry.id === YUE2_ID) ? YUE2_ID : MUSIC_ID));
       S.musicModel = music.some((entry) => entry.id === availableMusic) ? availableMusic : MUSIC_ID;
       localStorage.setItem(MUSIC_MODEL_KEY, S.musicModel);
       const selectedMusic = music.find((entry) => entry.id === S.musicModel);
       S.musicLoaded = !!(selectedMusic?.cwick?.loaded);
       const musicSelect = $('musicModel');
       if (musicSelect) {
-        const wanted = music.length ? music.map((entry) => entry.id) : [MUSIC_ID, YUE2_ID];
+        const wanted = music.length ? music.map((entry) => entry.id) : [ACE_ID, MUSIC_ID, YUE2_ID];
         if (musicSelect.dataset.ready !== wanted.join(',')) {
           musicSelect.replaceChildren();
           for (const id of wanted) {
@@ -728,6 +765,22 @@
         const part = source ? source[heading] : grab(heading);
         if (typeof part === 'string' && part.trim() && !out.includes(heading))
           out += (out ? '\n' : '') + heading + '\n' + part.trim();
+      }
+      /* WeMM sometimes promotes Vocal Details' field lines to JSON top-level
+       * keys instead of keeping them inside the `style` string. Merge them
+       * back under their heading so validateCaption sees the required lines. */
+      if (source) {
+        for (const field of ['Vocals', 'Instrumental Focus', 'Vocal FX']) {
+          const value = source[field];
+          if (typeof value !== 'string' || !value.trim()) continue;
+          if (new RegExp('^' + field + ':', 'im').test(out)) continue;
+          const line = field + ': ' + value.trim();
+          const at = out.search(/^Vocal Details$/im);
+          if (at >= 0) {
+            const insertAt = out.indexOf('\n', at) + 1;
+            out = out.slice(0, insertAt) + line + '\n' + out.slice(insertAt);
+          } else out += (out ? '\n' : '') + line;
+        }
       }
       return out;
     };
@@ -922,9 +975,12 @@
         + wordCount + ' English words, using exactly these three top-level headings in this order:\n'
         + shape + '\n'
         + 'Create a new vocal song with a similar mood, timbre, rhythm and vocal character to the source audio. '
-        + 'Do not transcribe the source or create a cover performance. Write original lyrics in the same language as the source vocal when practical. '
+        + 'Do not transcribe the source or create a cover performance. Write original, concise English lyrics with short, '
+        + 'natural, singable lines; do not paraphrase the source lyrics. '
         + `The complete new vocal track must fit ${seconds} seconds, keep its BPM stable, and reserve a clear Outro. `
-        + 'Vocals must be present: specify language, voice type, diction and natural phrasing. Keep the lead vocal clear and intelligible. '
+        + 'Vocals must be present: specify language, voice type, clear diction, smooth legato phrasing, even breath support '
+        + 'and continuous melodic lines; keep the lead vocal clear and intelligible, with no abrupt cut-offs or mechanically '
+        + 'segmented phrases. Keep a steady, even pulse throughout with no rhythmic stuttering or sudden dropouts. '
         + 'Avoid noise, distortion, dense effects and aggressive percussion. Never use the words silence or silent. '
         + `Write only as many original, singable lyric lines as fit clearly within ${seconds} seconds; do not pack the arrangement with unnecessary words. `
         + density + ' ' + timeline
@@ -1016,14 +1072,17 @@
     const objective = stats
       ? `Objective PCM checks: duration ${stats.duration.toFixed(3)}s, sample peak ${stats.samplePeakDbfs.toFixed(2)} dBFS, clipped samples ${stats.clippedSamples}.`
       : 'Objective PCM checks are unavailable.';
-    return `Listen to this ${seconds}-second ${instrumental ? 'instrumental' : 'vocal'} WAV and identify concrete audible quality problems. `
-      + 'Focus on noise, crackle, glitches, harshness, muddiness, masking, poor coherence, and uncomfortable dynamics. '
-      + (instrumental ? '' : 'Also evaluate vocal clarity, pronunciation, lyric intelligibility, tuning, and natural phrasing. ')
-      + 'Do not invent defects. Return ONLY one valid JSON object with exactly keys issues, summary, suggestion. '
-      + 'issues must be an array of concise strings, summary a short overall assessment, and suggestion actionable advice for the next generation. '
-      + 'If no problem is audible, return an empty issues array. Do not wrap the JSON in markdown.\n'
-      + `Requested duration: ${seconds} seconds. ${objective}\n`
-      + `Intended title: ${job.title || ''}\nIntended caption:\n${job.prompt || $('prompt').value}`;
+    return `You are a strict audio QA reviewer. Listen to this ${seconds}-second ${instrumental ? 'instrumental' : 'vocal'} WAV and report only audible technical quality defects. `
+      + 'Judge what you actually hear, not any planned arrangement, caption, or title: never report missing instruments, missing sections, '
+      + 'or stylistic choices as defects. Quiet passages, breakdowns, fades, and a musical start or ending at the file boundary are musical choices, not defects. '
+      + 'Listen actively for: broadband noise or hiss, clicks/crackle/stuttering, brief dropouts or missing audio, abrupt cut-offs inside the track, hard clipping or distortion, '
+      + 'band-limited or muffled tone, dynamic pumping, masking or mud. '
+      + (instrumental ? '' : 'For vocal tracks also check vocal clarity, lyric intelligibility, tuning, and natural phrasing. ')
+      + 'Do not invent defects: report a defect only when it is clearly audible. If none of these defects is audible, issues must be []. '
+      + 'Return ONLY one valid JSON object with exactly keys issues, summary, suggestion. '
+      + 'issues is an array of concise strings prefixed with category and approximate time, for example "0:42 dropout / stutter" or "1:10 broadband hiss". '
+      + 'summary is a short overall assessment, and suggestion is actionable advice for the next generation (or "none" when issues is empty). Do not wrap the JSON in markdown.\n'
+      + `Requested duration: ${seconds} seconds. ${objective}`;
   }
 
   async function reviewGeneratedAudio(job, blob) {
@@ -1057,7 +1116,7 @@
       } catch (_) {}
       const summary = typeof detail?.summary === 'string' && detail.summary.trim()
         ? detail.summary.trim()
-        : `System One 概率：干净 ${(quality.probabilities.clean * 100).toFixed(1)}%，连贯 ${(quality.probabilities.coherent * 100).toFixed(1)}%，舒适 ${(quality.probabilities.pleasant * 100).toFixed(1)}%。`;
+        : `System One 概率：干净 ${(quality.probabilities.clean * 100).toFixed(1)}%，连贯 ${(quality.probabilities.coherent * 100).toFixed(1)}%，舒适 ${(quality.probabilities.pleasant * 100).toFixed(1)}%，无数字伪影 ${((quality.probabilities.artifactFree ?? 1) * 100).toFixed(1)}%。`;
       const suggestion = typeof detail?.suggestion === 'string' && detail.suggestion.trim()
         ? detail.suggestion.trim()
         : '优先降低可听见的噪声、裂纹和浑浊，同时保持旋律与低频清晰。';
@@ -1066,6 +1125,8 @@
         : (typeof detail?.issues === 'string' && detail.issues.trim() ? [detail.issues.trim()] : []);
       if (quality.vocalPresence !== null && quality.vocalPresence < 0.5)
         issues.unshift('未检测到清晰可听的演唱人声，当前产物可能仍是纯音乐');
+      if ((quality.probabilities.artifactFree ?? 1) < 0.9)
+        issues.unshift('WeMM 检测到数字伪影风险（咔嗒、掉帧、卡顿或硬削波）');
       if (!issues.length) {
         if (quality.probabilities.clean < 0.9) issues.push('仍有可听见的噪声、裂纹、浑浊或失真风险');
         if (quality.probabilities.coherent < 0.9) issues.push('旋律、低频或编排清晰度不足');
@@ -1173,7 +1234,7 @@
         title: fitBytes($('title').value.trim() || `灵感 ${new Date().toISOString().slice(0, 10)}`, 80),
         lyrics,
         duration: seconds,
-        steps: Math.min(100, Math.max(1, Number($('steps').value) || (S.musicModel === YUE2_ID ? 32 : 30))),
+        steps: Math.min(100, Math.max(1, Number($('steps').value) || defaultSteps())),
         seed
       };
       if (yue2 && vocal && seconds <= 60) payload.abc = yue2VocalAbc(seconds, style);
@@ -1210,7 +1271,7 @@
     $('progressBar').parentElement.setAttribute('aria-valuenow', String(percent));
     $('progressText').textContent = `${percent}%`;
     $('stepText').textContent = job.steps_total
-      ? `${job.backend === 'yue2' ? 'nar' : 'flow'} ${job.steps_done}/${job.steps_total}` : '—';
+      ? `${job.backend === 'yue2' ? 'nar' : (job.backend === 'ace' ? 'ace flow' : 'flow')} ${job.steps_done}/${job.steps_total}` : '—';
     $('ideaMeta').hidden = false;
     $('ideaMeta').textContent = `本次请求：${job.instrumental ? '纯音乐' : '带人声'} · 描述 ${byteLength(job.prompt || '')} 字节${job.timing?.prompt_tokens ? ` · prompt ${job.timing.prompt_tokens} tokens` : ''}${job.timing?.ended_early ? ` · 提前 EOS（${job.timing.frames}/${job.timing.requested_frames} 帧）` : ''}`;
 
@@ -1227,7 +1288,9 @@
         : (stage.phase === job.phase ? percent : 100));
       const amount = stage.duration_ms
         ? `${(stage.duration_ms / 1000).toFixed(2)} s`
-        : `${stage.done}/${stage.total}`;
+        : (stage.total > 0
+          ? `${stage.done}/${stage.total}`
+          : (['plan', 'global'].includes(stage.phase) ? `${stage.done} tokens` : `${stage.done}`));
       const frameNote = stage.phase === 'depth' && stage.total > 0 ? ` · ${stage.done}/${stage.total} 帧` : '';
       const abcStopped = stage.phase === 'abc' && stage.done < stage.total && job.status !== 'failed';
       value.textContent = abcStopped

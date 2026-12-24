@@ -83,6 +83,7 @@ bool cwick_model_served_alias(const char *root, char *out, size_t cap) {
         {"DeepSeek-V4.1-Flash-1017", "deepSeek-v4.1-flash-1017"},
         {"MiniMax-M3.1-Flash", "MiniMax-M3.1-Flash"},
         {"MiniMax-Music3", "MiniMax-Music3"},
+        {"ACE-Music-V1-Flash", "ACE-Music-V1-Flash"},
         {"Sophon-Realtime-32B-Tag", "Sophon-Realtime-32B-Tag"},
         {"Inkling-2-Mini", "Inkling-2-Mini"},
         {"Qwen4-35B-A3B-FP8", "Qwen4-35B-A3B-FP8"},
@@ -263,11 +264,29 @@ static bool yue2_vae_complete(const char *dir, char *out, size_t cap) {
     return ok;
 }
 
+/* ACE-Music roots name their pipeline in config.json under "model" rather than
+ * "model_type": {"model":"ace-music-v1-flash", ...}. */
+static bool model_config_root_model_is(const char *dir, const char *want) {
+    char p[MAX_PATH];
+    if (snprintf(p, sizeof(p), "%s/config.json", dir) >= (int)sizeof(p)) return false;
+    char *text = read_small_file(p, 1u << 20);
+    if (!text) return false;
+    cwick_error err;
+    cwick_error_clear(&err);
+    json_value *j = cwick_json_parse(text, strlen(text), &err);
+    free(text);
+    const char *m = j ? cwick_json_str(cwick_json_get(j, "model")) : NULL;
+    bool ok = m && strcmp(m, want) == 0;
+    cwick_json_free(j);
+    return ok;
+}
+
 bool cwick_model_music_manifest(const char *dir) {
     if (!dir || !*dir) return false;
     char p[MAX_PATH];
     if (snprintf(p, sizeof(p), "%s/modular_model_index.json", dir) <
             (int)sizeof(p) && file_readable(p)) return true;
+    if (model_config_root_model_is(dir, "ace-music-v1-flash")) return true;
     return model_config_type_is(dir, "yue2");
 }
 
@@ -323,6 +342,21 @@ bool cwick_model_config_path(const char *root, char *out, size_t cap) {
 
 bool cwick_model_music_complete(const char *dir) {
     if (!cwick_model_music_manifest(dir)) return false;
+    if (model_config_root_model_is(dir, "ace-music-v1-flash")) {
+        /* The three models of the pipeline: the looped LM, the DiT and the
+         * audio decoder. A partial download is not a loadable music model. */
+        static const char *const files[] = {
+            "lm/config.json", "lm/loop/config.json", "lm/loop/weights.safetensors",
+            "dit/config.json", "dit/weights.safetensors",
+            "decoder/config.json", "decoder/weights.safetensors",
+        };
+        for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+            char p[MAX_PATH];
+            if (snprintf(p, sizeof(p), "%s/%s", dir, files[i]) >= (int)sizeof(p) ||
+                !file_readable(p)) return false;
+        }
+        return true;
+    }
     if (model_config_type_is(dir, "yue2")) {
         static const char *const files[] = {
             "model.safetensors", "qwen.tiktoken", "yue2_generation_config.json"

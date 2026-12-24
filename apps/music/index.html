@@ -5,14 +5,14 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark">
 <title>音乐台 · cwick app</title>
-<link rel="stylesheet" href="/apps/music/app.css?v=yue2-v12">
+<link rel="stylesheet" href="/apps/music/app.css?v=ace-v13">
 </head>
 <body>
 <div class="app">
   <header class="head">
     <a class="back" href="/#apps" target="_top">← cwick</a>
     <div class="title">
-      <h1>音乐台 <span>YUE2 / MUSIC3</span></h1>
+      <h1>音乐台 <span>YUE2 / MUSIC3 / ACE</span></h1>
       <p>随机灵感或参考音频生成音乐描述 · 一键生成整曲 · WeMM 音质回评</p>
     </div>
     <div class="head-actions">
@@ -20,6 +20,7 @@
       <span class="pill" id="musicPill">检查音乐模型…</span>
       <label class="music-model-picker">音乐模型
         <select id="musicModel" aria-label="音乐模型">
+          <option value="ACE-Music-V1-Flash">ACE-Music-V1-Flash</option>
           <option value="MiniMax-Music3">MiniMax-Music3</option>
           <option value="YuE2-3B">YuE2-3B</option>
         </select>
@@ -137,7 +138,7 @@
           <h3>WeMM 音质回评</h3>
           <span class="pill" id="qualityStatus">等待回评</span>
         </div>
-        <div class="quality-score"><strong id="qualityScore">—</strong><span>/ 100 · 目标 90</span></div>
+        <div class="quality-score"><strong id="qualityScore">—</strong><span>/ 100 · 目标 99</span></div>
         <p class="quality-summary" id="qualitySummary">音乐生成完成后自动回评。</p>
         <div class="quality-block">
           <h4>发现的问题</h4>
@@ -149,7 +150,7 @@
         </div>
         <p class="quality-error" id="qualityError" role="alert" hidden></p>
         <button class="btn" id="qualityBtn" type="button" disabled>按回评生成新描述</button>
-        <p class="hint">分数来自 WeMM System One 的干净、连贯、舒适三项概率；低于 90 分时继续迭代，达到后停止。</p>
+        <p class="hint">分数来自 WeMM System One 的干净、连贯、舒适三项概率；低于 99 分时继续迭代，达到后停止。</p>
       </section>
 
       <div class="section">
@@ -169,6 +170,6 @@
     </section>
   </main>
 </div>
-<script src="/apps/music/app.js?v=yue2-v12"></script>
+<script src="/apps/music/app.js?v=ace-v13"></script>
 </body>
 </html>
