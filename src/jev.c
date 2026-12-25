@@ -34,6 +34,7 @@
 #include "ik_prompt.h"
 #include "nc_prompt.h"
 #include "mg_prompt.h"
+#include "mo.h"
 #include "wemm_media.h"
 #include "wemm_prompt.h"
 #include "models.h"
@@ -499,7 +500,7 @@ static char *render_user(const jev_req *r, const jev_q *q) {
 typedef enum {
     JEV_FAMILY_GLM = 0, JEV_FAMILY_DS = 1, JEV_FAMILY_MM = 2, JEV_FAMILY_Q35 = 3,
     JEV_FAMILY_IK = 4, JEV_FAMILY_WEMM = 5, JEV_FAMILY_NC = 6,
-    JEV_FAMILY_MUSE = 7
+    JEV_FAMILY_MUSE = 7, JEV_FAMILY_MO = 8
 } jev_family;
 
 static jev_family family_of(const cwick_model_spec *spec) {
@@ -510,6 +511,8 @@ static jev_family family_of(const cwick_model_spec *spec) {
     if (strncasecmp(t, "inkling2", 8) == 0) return JEV_FAMILY_IK;
     if (strncasecmp(t, "nemochonk_nano", 14) == 0) return JEV_FAMILY_NC;
     if (strncasecmp(t, "muse_glimmer", 12) == 0) return JEV_FAMILY_MUSE;
+    if (strncasecmp(t, "minimind-o", 10) == 0 ||
+        strncasecmp(t, "minimind_o", 10) == 0) return JEV_FAMILY_MO;
     /* Qwen4 shares WeMM's ChatML prompt and visual media pipeline. */
     if (strncasecmp(t, "wemm_qwen3_5_moe", 16) == 0 ||
         strncasecmp(t, "qwen4_moe", 9) == 0) return JEV_FAMILY_WEMM;
@@ -525,6 +528,7 @@ const char *jev_family_name(const cwick_model_spec *spec) {
     case JEV_FAMILY_WEMM: return "wemm_qwen3_5_moe";
     case JEV_FAMILY_NC: return "nemochonk_nano";
     case JEV_FAMILY_MUSE: return "muse_glimmer";
+    case JEV_FAMILY_MO: return "minimind-o";
     default: return "glm";
     }
 }
@@ -568,6 +572,11 @@ void jev_adapter_default(const cwick_model_spec *spec, jev_adapter *out) {
         /* The renderer commits `assistant to=user<|message|>`, so the next
          * token is the answer slot. */
         out->prompt = "muse-glimmer-chat-closed";
+        break;
+    case JEV_FAMILY_MO:
+        /* ChatML with an empty ` thinking\n\n</think>\n\n` block: the answer is
+         * the next token, which is the only position the readout reads. */
+        out->prompt = "minimind-chat-closed";
         break;
     default:
         /* render_chat(..., answer_at_once=true): `<|assistant|><think></think>`. */
@@ -763,6 +772,34 @@ static cwick_status encode_prompt(const cwick_tokenizer *tok,
             if (n_muse) *n_muse = nmedia;
         } else {
             mg_prompt_free_media(media, nmedia);
+        }
+        return CWICK_OK;
+    }
+    case JEV_FAMILY_MO: {
+        json_value *msgs = messages_json(system, user, images, n_images,
+                                         audios, n_audios, videos, n_videos, err);
+        if (!msgs) return CWICK_ERR_PARSE;
+        char *mo_msgs = cwick_json_write(msgs);
+        cwick_json_free(msgs);
+        if (!mo_msgs) return CWICK_ERR_PARSE;
+        char **imgs = NULL;
+        size_t nimg = 0;
+        cwick_status st = mo_prompt_encode(tok, mo_msgs, NULL, "none",
+                                           &imgs, &nimg, ids, n, err);
+        free(mo_msgs);
+        if (st != CWICK_OK) return st;
+        if (nimg != n_images) {
+            mo_prompt_free_images(imgs, nimg);
+            cwick_error_set(err, CWICK_ERR_ARGUMENT,
+                            "decision encoder returned %zu images for %zu inputs",
+                            nimg, n_images);
+            return CWICK_ERR_ARGUMENT;
+        }
+        if (encoded_images) {
+            *encoded_images = imgs;
+            if (n_encoded) *n_encoded = nimg;
+        } else {
+            mo_prompt_free_images(imgs, nimg);
         }
         return CWICK_OK;
     }
@@ -997,12 +1034,19 @@ int jev_decide(cwick_engine *eng, const cwick_tokenizer *tok,
         jev_req_free(&req);
         return -1;
     }
+    if (family_of(spec) == JEV_FAMILY_MO &&
+        (req.n_audios || req.n_videos)) {
+        fail(err, errcap, "MiniMind-O accepts images only (no audio or video)");
+        jev_req_free(&req);
+        return -1;
+    }
     if ((req.n_images || req.n_audios || req.n_videos) &&
         family_of(spec) != JEV_FAMILY_IK && family_of(spec) != JEV_FAMILY_WEMM &&
-        family_of(spec) != JEV_FAMILY_NC && family_of(spec) != JEV_FAMILY_MUSE) {
+        family_of(spec) != JEV_FAMILY_NC && family_of(spec) != JEV_FAMILY_MUSE &&
+        family_of(spec) != JEV_FAMILY_MO) {
         fail(err, errcap, "body media is supported only by Inkling-2-Mini, "
-                          "WeMM-Video-35BA3B, NemoChonk-Nano-95B-A7B or "
-                          "Muse-Glimmer-1.5-30B");
+                          "WeMM-Video-35BA3B, NemoChonk-Nano-95B-A7B, "
+                          "Muse-Glimmer-1.5-30B or MiniMind-O");
         jev_req_free(&req);
         return -1;
     }

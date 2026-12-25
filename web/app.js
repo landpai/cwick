@@ -1263,7 +1263,7 @@
     }
 
     var html = '<div class="avatar">c</div><div class="body">';
-    if (m.reasoning) {
+    if (m.reasoning && m.reasoning.trim()) {
       var chars = m.reasoning.length;
       html += '<details class="think"' + (streaming && !m.content ? ' open' : '') + '>' +
         '<summary><span class="chev">▶</span><span>' +
@@ -2040,7 +2040,7 @@
     /* The reasoning panel does not exist until the model actually thinks:
        creating it up front would leave an empty box on every direct answer. */
     function ensureThink() {
-      if (thinkBox || !assistantMsg.reasoning || !contentEl) return;
+      if (thinkBox || !assistantMsg.reasoning || !assistantMsg.reasoning.trim() || !contentEl) return;
       thinkBox = document.createElement('details');
       thinkBox.className = 'think';
       thinkBox.open = true;
@@ -2076,6 +2076,10 @@
       contentEl.innerHTML =
         (assistantMsg.content ? renderMd(assistantMsg.content) : '') +
         '<span class="caret"></span>';
+      if (thinkBox && (!assistantMsg.reasoning || !assistantMsg.reasoning.trim())) {
+        thinkBox.parentNode.removeChild(thinkBox);
+        thinkBox = null; thinkEl = null; thinkLabel = null; thinkTitle = null;
+      }
       if (thinkEl) thinkEl.textContent = assistantMsg.reasoning;
       if (thinkTitle) thinkTitle.textContent = assistantMsg.content ? '思考过程' : '正在思考…';
       if (thinkLabel) thinkLabel.textContent = fmtNum(assistantMsg.reasoning.length) + ' 字';

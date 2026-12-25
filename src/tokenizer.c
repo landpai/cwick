@@ -766,7 +766,16 @@ static size_t next_chunk(const char *s, size_t n, size_t i) {
             if (s[k] == '\n' || s[k] == '\r') nl = true;
             k++;
         }
-        if (nl || k >= n) return k;               /* \s*[\r\n]+ or trailing run */
+        if (nl) {
+            /* \s*[\r\n]+: spaces before the line break and the break itself,
+             * but NOT spaces after it. "\n thinking" is "\n" then " th…". */
+            size_t j = i;
+            while (j < n && cc_at(s, n, j) == CC_SPACE &&
+                   s[j] != '\n' && s[j] != '\r') j++;
+            while (j < n && (s[j] == '\n' || s[j] == '\r')) j++;
+            return j;
+        }
+        if (k >= n) return k;                     /* trailing whitespace run */
         cc_t nx = cc_at(s, n, k);
         /* only the last whitespace character joins what follows; the rest of
          * the run is its own chunk ("   out" -> "ĠĠ" + " out") */
@@ -853,7 +862,14 @@ static size_t next_chunk_muse(const char *s, size_t n, size_t i) {
             if (s[k] == '\n' || s[k] == '\r') nl = true;
             k++;
         }
-        if (nl || k >= n) return k;
+        if (nl) {
+            size_t j = i;
+            while (j < n && mc_at(s, j) == MC_SPACE &&
+                   s[j] != '\n' && s[j] != '\r') j++;
+            while (j < n && (s[j] == '\n' || s[j] == '\r')) j++;
+            return j;
+        }
+        if (k >= n) return k;
         /* only the last space joins what follows */
         if (k - 1 > i) return k - 1;
         mc_t nx = mc_at(s, k);

@@ -8,16 +8,16 @@
 
 ## 1. 项目是什么
 
-CWICK 在 Apple Silicon Mac 上实现了 **十五个 checkpoint**：九个文本/多模态模型
+CWICK 在 Apple Silicon Mac 上实现了 **十六个 checkpoint**：十个文本/多模态模型
 （GLM-5.3-flash、DeepSeek-V4.1-Flash-1017、MiniMax-M3.1-Flash、Qwen3.5-9B、
-Qwen4-35B-A3B-FP8、Inkling-2-Mini、WeMM-Video-35BA3B、NemoChonk-Nano-95B-A7B-Uncensored、Muse-Glimmer-1.5-30B-Uncensored）
+Qwen4-35B-A3B-FP8、Inkling-2-Mini、WeMM-Video-35BA3B、NemoChonk-Nano-95B-A7B-Uncensored、Muse-Glimmer-1.5-30B-Uncensored、miniMind-3o-moe）
 和六条生成/语音管线（MiniMax-H3-Image、
 MiniMax-H3、MiniMax-Music3、YuE2-3B、ACE-Music-V1-Flash、Sophon-Realtime-32B-Tag）。一个 C 二进制按发布原样读
 checkpoint，不在运行时转换、不剪枝，内置 OpenAI 兼容服务端、单页控制台、模型库和五个
 H5 应用。
 大型文本模型的权重留在 SSD 上流式读，稠密及较小的多模态模型整份常驻。
 
-**十五个 checkpoint 同一时刻只常驻一个模型。** 文本/多模态 checkpoint 整份运行：
+**十六个 checkpoint 同一时刻只常驻一个模型。** 文本/多模态 checkpoint 整份运行：
 不剪枝、不降 top-k、不降精度。常驻模型可通过 OpenAI 兼容 API 使用；启用 `--jev` 后还可
 调用 `POST /v1/systemone`，从一次 prefill 的分布里读出类型化决策，不做 decode。图像、
 视频、音乐和语音管线共用同一常驻槽位，加载前先释放前一个模型。
@@ -43,7 +43,7 @@ prefill ≈34–45 tok/s（490 token 的 prompt ≈13.6 s），瓶颈是 CPU 上
   （`Makefile:15-19`）。不引入第三方库、不用 Python、没有运行时权重转换步骤；
   Music3 使用预处理后的 checkpoint 布局。一次性验证工具也写纯 C（`tools/*.c`），
   shell 只负责驱动编译与运行。
-- **十五条 checkpoint 路径**：九个文本/多模态后端和六条生成/语音管线共享进程、采样器和
+- **十六条 checkpoint 路径**：十个文本/多模态后端和六条生成/语音管线共享进程、采样器和
   服务器。同一时刻只常驻一个 checkpoint 或管线；切换时先释放旧模型再加载新模型。
   各自持有加载器、前向路径及 prompt 或请求契约。加一个是「再加一条」，不是重写已有路径。
   - GLM-5.3-flash：`spine.c`（常驻权重/内存计划）、`engine.c`（请求→prefill/decode）、
@@ -86,7 +86,23 @@ prefill ≈34–45 tok/s（490 token 的 prompt ≈13.6 s），瓶颈是 CPU 上
     走部分接受那条路。校验内核的激活直接从 device 内存读、线程组是 128 线程；它由
     `tools/q35gemab` 做消融测量（`ABL=0..3`、`MODE`、`PF`、`RPF`、`TH`、`NSGV`），边际行的成本
     正是这样被追到激活流量而不是算术上的。§62 是校验与草稿，§63 是这个内核的每行成本。
-  - Qwen4-35B-A3B-FP8：`q4_model.c` / `q4_forward.c` / `q4_engine.c`（+ `q4.h` /
+  - miniMind-3o-moe（`mo_model.c` / `mo_vision.c` / `mo_prompt.c` / `mo_engine.c`）是
+  0.77 GiB BF16 checkpoint：8 层 ChatML 解码器（768 宽，8 Q / 4 KV，逐头 Q/K
+  RMSNorm，4 专家 top-1 SwiGLU MoE）+ 12 层 SigLIP2 P32-256 视觉塔（256×256 图像
+  → 64 个 patch 行）。文本+图像经 Chat Completions、Responses、Anthropic Messages
+  与 System One；整份常驻并 wired，文本原始权重一次性转成 `model.safetensors`，
+  SigLIP2 放在同级目录。Prefill 走 Metal BF16 GEMM batch；单行 decode 的每投影
+  一次 Metal 提交比 CPU 线程池更慢，因此 decode 默认回退 CPU（`CWICK_MO_METAL_DECODE=1`
+  可强制 GPU）。QKV/O 投影改为 f32 预打包的 CPU GEMM（比补齐到 64 行的小 M Metal
+  更快），MoE 把全部专家合并成两个 command buffer，SiLU 用向量 tanh，decode 使用
+  独立的 5 worker 线程池。`--backend metal` 实测：图像 prompt（≈100 token）prefill
+  ≈2.2–2.6k tok/s，236 token 的 System One prefill ≈3.6k tok/s，decode ≈465–490 tok/s；
+  `./start.sh minimind-3o-moe`。同时修复了共享
+  pre-tokenizer 的一个 bug：`\s*[\r\n]+` 必须停在换行后，不能吞掉其后的空格
+  （`"\n thinking"` 应为 `"\n"` + `" th…"`），否则 prompt 变化会让回答退化。
+  它的思考块是 HTML 标记对 ` thinking` / `</think>`（id 25/26），不是 GLM 的
+  ` thinking` / `</think>`；渲染或切分用错标记会让整轮都归入 reasoning、正文为空。
+- Qwen4-35B-A3B-FP8：`q4_model.c` / `q4_forward.c` / `q4_engine.c`（+ `q4.h` /
     `q4_engine.h`），GPU 单步路径在 `q4_gpu.c` / `q4_gpu.m` / `q4_gpu_shader.c`。
     这是原生 FP8 MoE checkpoint：40 层里 30 层 Gated DeltaNet 递推 + 10 层全注意，
     256 专家 top-8，专家用 FP8-E4M3（128×128 块缩放）即时反量化到 f32、稠密投影
@@ -136,7 +152,7 @@ prefill ≈34–45 tok/s（490 token 的 prompt ≈13.6 s），瓶颈是 CPU 上
     （`music.c`，`/v1/generate`）、YuE2-3B（`yue2*.c/.m`，`/v1/generate`）、
     ACE-Music-V1-Flash（`music.c` 后面的 `ace_lm.c` / `ace_dit.c` / `ace_decoder.c`，
     `/v1/generate`）与 Sophon-Realtime-32B-Tag（`rt_*.c`，`/v1/realtime`）。它们与
-    九个文本/多模态后端共用同一单常驻槽位。
+    十个文本/多模态后端共用同一单常驻槽位。
   接一个新 checkpoint = 新加载器 + 所需反量化 + 新 prompt 或请求契约 + 新内核，
   **不是改一个 config**。
 - **质量铁律**：top-k 取 checkpoint 自己的 `num_experts_per_token`，专家不剪、

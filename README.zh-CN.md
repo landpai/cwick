@@ -23,6 +23,7 @@
 | **Qwen4-35B-A3B-FP8** | ≈56 GiB，33 分片，路由专家 FP8 + 稠密部分 BF16 | 40 层：30 层线性注意力（Gated DeltaNet）+ 10 层全注意力，256 专家 top-8，超连接（count 4 / lowrank 256），PLE n-gram；视觉塔与 WeMM 共用同一份 Qwen-ViT | 文本+图像+视频理解；按发布原样整份运行原生 FP8 checkpoint |
 | **NemoChonk-Nano-95B-A7B-Uncensored** | ≈59 GiB，4 分片，专家 MXFP4 + 稠密 BF16 | Mistral 风格 95B-A7B MoE，打包 MXFP4 专家在 NEON 上原生解码、其余 BF16；8 层 DSA（每位置 256 值 f32 K/V 行）；视觉塔 | 文本+图像理解；打包专家从 SSD 流式读（`--backend metal` 实测 decode ≈10–12 tok/s、prefill ≈34–45 tok/s） |
 | **Muse-Glimmer-1.5-30B-Uncensored** | ≈56 GiB，12 分片，BF16 | 稠密 52 层解码器（6656 宽，32 Q / 2 KV head，3 层滑窗 + 1 层全注意力 NoPE）+ 50 层 ViT-G/14（2×2 pixel shuffle） | 文本+图像+视频理解；整份常驻并 wired（`--backend metal` 实测文本 prefill ≈65–84 tok/s、稳态 decode ≈6.8 tok/s；整步 Metal decode 达 ≈400 GB/s 内存总线的 90%） |
+| **minimind-3o-moe** | ≈0.77 GiB，BF16（文本 + SigLIP2） | 8 层 ChatML 解码器（768 宽，8 Q / 4 KV，逐头 Q/K RMSNorm）+ 4 专家 top-1 SwiGLU MoE，另有 12 层 SigLIP2 P32-256 视觉塔（64 个 patch 行） | 文本+图像理解；整份常驻并 wired（`--backend metal` 实测图像 prefill ≈2.2–2.6k tok/s、236 token 决策 prefill ≈3.6k tok/s、decode ≈465–490 tok/s；QKV/O 用 f32 预打包 CPU GEMM，MoE 走 Metal 批处理） |
 | **MiniMax-H3-Image** | ≈190 GiB，两棵树 | Qwen3-VL 条件器 → 50 层 DiT → 分块 ViT VAE | 文生图与图像编辑，走 OpenAI 图像接口 |
 | **MiniMax-H3** | ≈72 GiB 常驻（Ref2VA 子集） | 50 层 DiT（hidden 5376，24 个视频 latent）→ 分块视频 VAE + 音频 VAE → mp4 | 文生视频与参考图生视频，走异步 `/v1/videos` 任务接口 |
 | **MiniMax-Music3** | ≈27.01 GiB wired | Qwen3 global LM → RVQ depth decoder → flow DiT → Flow-VAE → 32 kHz stereo | 文生音乐与参考 latent 翻唱，走异步 `/v1/generate` 任务接口 |

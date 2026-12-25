@@ -11,10 +11,10 @@ Deep documentation lives in `docs/`, where every page has an English `X.md` and 
 
 ## 1. What this is
 
-CWICK implements **fifteen checkpoints** on Apple Silicon Macs: nine text/multimodal models
+CWICK implements **sixteen checkpoints** on Apple Silicon Macs: ten text/multimodal models
 (GLM-5.3-flash, DeepSeek-V4.1-Flash-1017, MiniMax-M3.1-Flash, Qwen3.5-9B,
 Qwen4-35B-A3B-FP8, Inkling-2-Mini, WeMM-Video-35BA3B,
-NemoChonk-Nano-95B-A7B-Uncensored and Muse-Glimmer-1.5-30B-Uncensored) and six generation/speech pipelines
+NemoChonk-Nano-95B-A7B-Uncensored, Muse-Glimmer-1.5-30B-Uncensored and miniMind-3o-moe) and six generation/speech pipelines
 (MiniMax-H3-Image, MiniMax-H3, MiniMax-Music3, YuE2-3B, ACE-Music-V1-Flash and
 Sophon-Realtime-32B-Tag). One C
 binary reads its checkpoints without runtime conversion or pruning, with an
@@ -22,7 +22,7 @@ OpenAI-compatible server, a single-page console, a model library and five H5 app
 The large text models keep their weights on the SSD and stream them; the dense and
 smaller multimodal models are resident.
 
-**One model is resident at a time across all fifteen checkpoints.** Text/multimodal
+**One model is resident at a time across all sixteen checkpoints.** Text/multimodal
 checkpoints run whole: no pruning, no reduced top-k and no lowered precision. The
 resident model is reachable through the OpenAI-compatible APIs and, with `--jev`,
 `POST /v1/systemone`, which reads a typed decision from one prefill's distribution
@@ -52,7 +52,7 @@ prefill (a 490-token prompt in ≈13.6 s), with the CPU MXFP4 expert decode as t
   runtime weight-conversion step; Music3 uses its prepared checkpoint layout. One-off
   verification tools are plain C too (`tools/*.c`); shell only drives the compiler and
   the runs.
-- **Fifteen checkpoint paths**: nine text/multimodal backends and six generation/speech
+- **Sixteen checkpoint paths**: ten text/multimodal backends and six generation/speech
   pipelines share the process, sampler and server. Exactly one checkpoint or pipeline
   is resident; switching releases the old one before loading the new one. Each has its
   own loader, forward path and prompt or request contract. Adding one is another entry,
@@ -184,9 +184,9 @@ prefill (a 490-token prompt in ≈13.6 s), with the CPU MXFP4 expert decode as t
 
 ### ✅ Landed
 
-- Fifteen checkpoints are wired end to end: nine text/multimodal backends (GLM, DeepSeek,
+- Sixteen checkpoints are wired end to end: ten text/multimodal backends (GLM, DeepSeek,
   MiniMax-M3.1, Qwen3.5-9B, Qwen4-35B-A3B-FP8, Inkling-2-Mini, WeMM-Video-35BA3B,
-  NemoChonk-Nano-95B-A7B-Uncensored and Muse-Glimmer-1.5-30B-Uncensored) plus MiniMax-H3-Image,
+  NemoChonk-Nano-95B-A7B-Uncensored, Muse-Glimmer-1.5-30B-Uncensored and miniMind-3o-moe) plus MiniMax-H3-Image,
   MiniMax-H3, MiniMax-Music3, YuE2-3B, ACE-Music-V1-Flash and Sophon-Realtime-32B-Tag.
   All use `/v1/models` and the same validated switch path; only one is resident at a time. DeepSeek is bit-exact
   across the verified chain; GLM gets a structural check from `doctor` (see
@@ -224,6 +224,27 @@ prefill (a 490-token prompt in ≈13.6 s), with the CPU MXFP4 expert decode as t
   (`muse_stream_segment`); streaming deltas hold an incomplete UTF-8 tail and skip a
   leading close record, or a CJK character arrives as `◆` and thinking-off answers
   arrive in one late delta (numbers and the regression test are in `docs/MUSE*.md`).
+- miniMind-3o-moe (`mo_model.c` / `mo_vision.c` / `mo_prompt.c` / `mo_engine.c`)
+  is a 0.77 GiB BF16 checkpoint: an 8-layer ChatML decoder (768 wide, 8 Q / 4 KV,
+  per-head Q/K RMSNorm, 4-expert top-1 SwiGLU MoE) plus a 12-layer SigLIP2 P32-256
+  tower that turns a 256×256 image into 64 patch rows. Text+image through Chat
+  Completions, Responses, Anthropic Messages and System One; the whole checkpoint
+  is wired resident, the text raw checkpoint is converted once to
+  `model.safetensors` and SigLIP2 sits beside it. Prefill uses the Metal BF16 GEMM
+  batch; a one-row decode batch is a Metal round trip per projection and measured
+  slower than the CPU pool, so decode falls back to the CPU unless
+  `CWICK_MO_METAL_DECODE=1`. QKV and O projections run as f32 prepacked CPU
+  GEMMs (faster than the padded small-M Metal kernels), MoE batches all experts
+  into two command buffers, SiLU is a vector tanh, and decode uses a dedicated
+  5-worker pool. Measured on `--backend metal`: image prompt (≈100 tokens)
+  prefill ≈2.2–2.6k tok/s, a 236-token System One prefill ≈3.6k tok/s, decode
+  ≈465–490 tok/s; `./start.sh minimind-3o-moe`.
+  The tokenizer fixes one shared pre-tokenizer bug: `\s*[\r\n]+` must stop after
+  the line break, not consume the following space (`"\n thinking"` is `"\n"` then
+  `" th…"`); consuming it changed the prompt and degenerated the answer.
+  Its reasoning block is the HTML pair ` thinking` / `</think>` (ids 25/26), not
+  GLM's ` thinking` / `</think>`: rendering or splitting on the wrong pair leaves
+  every turn as reasoning with an empty `content`.
 - Qwen4-35B-A3B-FP8 runs whole (native FP8 experts + BF16 dense, no pruning or
   requantisation) through all four text interfaces plus System One. Its GPU
   single-step decode — one command buffer, serial encoder, zero-copy activations —
@@ -462,7 +483,7 @@ src/
   moe.c            routing + expert GEMV/GEMM
   sample.c         sampling (t<=0 argmax; top_k → top_p → draw, HF order)
   pfx.c            prefix-cache snapshots (KV checkpoints on disk)
-  models.c         model discovery + served aliases for all fifteen checkpoints
+  models.c         model discovery + served aliases for all sixteen checkpoints
   tokenizer.c      BPE; log.c logging; logcap.c the ring behind /v1/logs
   mem.c / pool.c   memory and the NEON thread pool; prof.c phase timing (CWICK_PROFILE=1)
   metal*.c/.m      Metal kernels and the zero-copy arena
@@ -474,6 +495,7 @@ src/
   wemm_*.c/.h/.m   WeMM Qwen3.5-MoE, prompt/media, ViT, Whisper/Q-Former, native decode
   nc_*.c/.h        NemoChonk-Nano-95B-A7B MoE: MXFP4 experts (NEON), chunked prefill,
                    vision tower, prompt and Tekken tokenizer; device GPU engine opt-in
+  mo_*.c/.h        miniMind-3o-moe 8-layer ChatML decoder + SigLIP2 P32-256 tower
   mg_*.c/.h        Muse-Glimmer-1.5-30B dense BF16 decoder + ViT-G/14 tower, to=ROLE
                    record prompt, whole-step Metal decode (kernels live in q35_shader.c)
   nc_drafter.c/.h  DFlash2 speculative drafter loader + CPU block-diffusion forward

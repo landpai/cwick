@@ -30,6 +30,7 @@
 #include "q35_prompt.h"
 #include "ik_prompt.h"
 #include "nc_prompt.h"
+#include "mo.h"
 #include "mg_prompt.h"
 #include "wemm_media.h"
 #include "wemm_prompt.h"
@@ -1007,6 +1008,12 @@ static void srv_probe_think_ids(server_ctx *srv) {
     static const char *glm_marks[2] = { "<think>", "</think>" };
     static const char *mm_marks[2] = { "<mm:think>", "</mm:think>" };
     static const char *nc_marks[2] = { "[THINK]", "[/THINK]" };
+    /* MiniMind-O's checkpoint spells the block with HTML tags, not the
+     * Chinese control words GLM uses. Getting this pair wrong leaves every
+     * answer classified as reasoning (content empty), and the engine's own
+     * close marker is then never recognised by the splitter. */
+    static const char *mo_marks[2] = { "\x3cthink\x3e",
+                                        "\x3c/think\x3e" };
     /* Muse-Glimmer has no reasoning tokens: reasoning is a `to=self` record
      * and the answer is the `to=user` record that follows it. The close
      * marker is the whole record boundary. */
@@ -1023,8 +1030,11 @@ static void srv_probe_think_ids(server_ctx *srv) {
      * an empty content, because the generated [/THINK] was never recognised. */
     const bool is_nc = ms && strncmp(ms->model_type, "nemochonk_nano", 14) == 0;
     const bool is_muse = ms && strncmp(ms->model_type, "muse_glimmer", 12) == 0;
+    const bool is_mo = ms && (strncmp(ms->model_type, "minimind-o", 10) == 0 ||
+                              strncmp(ms->model_type, "minimind_o", 10) == 0);
     const char **marks = is_mm ? mm_marks : (is_nc ? nc_marks
-                                      : (is_muse ? muse_marks : glm_marks));
+                                      : (is_muse ? muse_marks
+                                      : (is_mo ? mo_marks : glm_marks)));
     srv->think_open_mk = marks[0];
     srv->think_close_mk = marks[1];
     int64_t *dst[2] = { &srv->think_open_id, &srv->think_close_id };
@@ -1113,10 +1123,16 @@ static bool model_id_uses_muse(const char *id) {
     return id && strncasecmp(id, "muse_glimmer", 12) == 0;
 }
 
+static bool model_id_uses_mo(const char *id) {
+    return id && (strncasecmp(id, "minimind-o", 10) == 0 ||
+                  strncasecmp(id, "minimind_o", 10) == 0 ||
+                  strncasecmp(id, "minimind-3o-moe", 15) == 0);
+}
+
 static bool model_id_supports_media(const char *id) {
     return model_id_uses_ik(id) || model_id_uses_wemm(id) ||
            model_id_uses_q4(id) || model_id_uses_nc_media(id) ||
-           model_id_uses_muse(id);
+           model_id_uses_muse(id) || model_id_uses_mo(id);
 }
 
 static int validate_body(json_value *root, gen_request *gr, char *errbuf,
@@ -3292,6 +3308,20 @@ static const char *skip_think_opener(const char *text, const char *open_mk) {
 /* The generation prompt ends with "<|assistant|><think>", so a chat answer
  * starts inside the reasoning block: everything up to "</think>" is the
  * model's reasoning, everything after is what the user should see. */
+static bool reasoning_blank(const char *s) {
+    if (!s) return true;
+    for (; *s; s++)
+        if (*s != ' ' && *s != '\t' && *s != '\n' && *s != '\r') return false;
+    return true;
+}
+
+static void reasoning_drop_blank(char **p) {
+    if (p && *p && reasoning_blank(*p)) {
+        free(*p);
+        *p = NULL;
+    }
+}
+
 static void split_reasoning(const char *text, const char *open_mk,
                             const char *close_mk, bool closed_at_start,
                             char **reasoning, char **content) {
@@ -3314,6 +3344,7 @@ static void split_reasoning(const char *text, const char *open_mk,
         memcpy(r, text, rlen);
         r[rlen] = '\0';
         *reasoning = r;
+        reasoning_drop_blank(reasoning);
         const char *rest = close + strlen(close_tag);
         while (*rest == '\n' || *rest == '\r') rest++;
         *content = cwick_strdup(rest);
@@ -3321,6 +3352,7 @@ static void split_reasoning(const char *text, const char *open_mk,
     }
     /* no closing tag: the model is still thinking (hit max_tokens) */
     *reasoning = cwick_strdup(text);
+    reasoning_drop_blank(reasoning);
     *content = cwick_strdup("");
 }
 
@@ -5519,6 +5551,11 @@ static bool model_uses_nc_template(const cwick_engine *eng) {
     return spec && strncmp(spec->model_type, "nemochonk_nano", 14) == 0;
 }
 
+static bool model_uses_mo_template(const cwick_engine *eng) {
+    const cwick_model_spec *spec = cwick_engine_spec(eng);
+    return spec && model_id_uses_mo(spec->model_type);
+}
+
 static bool model_uses_muse_template(const cwick_engine *eng) {
     const cwick_model_spec *spec = eng ? cwick_engine_spec(eng) : NULL;
     return spec && model_id_uses_muse(spec->model_type);
@@ -5859,6 +5896,42 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
     } else if (gr->is_chat && gr->messages_json && model_uses_mm_template(eng)) {
         st = mm_chat_encode(srv->tok, gr->messages_json, gr->tools_json,
                             gr->effort_level, &ids, &nids, err);
+    } else if (gr->is_chat && gr->messages_json && model_uses_mo_template(eng)) {
+        char **imgs = NULL;
+        size_t nimgs = 0;
+        st = mo_prompt_encode(srv->tok, gr->messages_json, gr->tools_json,
+                              gr->effort_level, &imgs, &nimgs, &ids, &nids, err);
+        if (st == CWICK_OK && nimgs) {
+            uint32_t image_token_id = 0;
+            cwick_image_batch batch;
+            memset(&batch, 0, sizeof(batch));
+            CWICK_INFO(req_tag(gr->rid), "vision: encoding %zu image(s) for MiniMind-O",
+                       nimgs);
+            st = cwick_engine_image_token_id(eng, srv->tok, &image_token_id, err);
+            if (st == CWICK_OK)
+                st = cwick_engine_prepare_images(eng, (const char *const *)imgs,
+                                                 nimgs, &batch, err);
+            if (st == CWICK_OK) {
+                uint32_t *expanded = NULL;
+                int64_t n_expanded = 0;
+                st = cwick_expand_image_placeholders(ids, nids, image_token_id,
+                                                     &batch, &expanded,
+                                                     &n_expanded, err);
+                if (st == CWICK_OK)
+                    st = cwick_engine_set_images(eng, batch.embeds, batch.n_tokens,
+                                                 batch.image_tokens, batch.n_images,
+                                                 err);
+                if (st == CWICK_OK) {
+                    free(ids);
+                    ids = expanded;
+                    nids = n_expanded;
+                } else {
+                    free(expanded);
+                }
+            }
+            cwick_image_batch_free(&batch);
+        }
+        mo_prompt_free_images(imgs, nimgs);
     } else if (gr->is_chat && gr->messages_json && model_uses_ik_template(eng)) {
         char **imgs = NULL;
         size_t nimgs = 0;
@@ -6018,7 +6091,7 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
         (gr->is_chat && srv->think_close_id >= 0 && nids > 0 &&
          ((int64_t)ids[nids - 1] == srv->think_close_id ||
           ((model_uses_mm_template(eng) || model_uses_q35_template(eng) ||
-            model_uses_wemm_template(eng)) &&
+            model_uses_wemm_template(eng) || model_uses_mo_template(eng)) &&
            prompt_token_near_end(ids, nids, srv->think_close_id, 4))));
 
     /* ---- prefix cache: replay the part of the prompt already prefilled --
@@ -6049,6 +6122,7 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
     const bool pfx_q4 = pfx_spec && model_id_uses_q4(pfx_spec->model_type) &&
                         !(pfxq && pfxq[0] == '0' && pfxq[1] == '\0'); /* default on; =0 off */
     const bool pfx_eligible = !model_uses_ik_template(eng) &&
+        !model_uses_mo_template(eng) &&
         (!model_uses_wemm_template(eng) || pfx_q4);
     if (srv->pfx && nids > 1 && pfx_eligible) {
         pthread_mutex_lock(&srv->pfx_mtx);
@@ -6181,6 +6255,14 @@ static void run_generation(server_ctx *srv, gen_request *gr, int fd,
              * thinking phase runs until max_tokens with content=0. */
             bool open_at_start =
                 nids > 0 && (int64_t)ids[nids - 1] == srv->think_open_id;
+            if (!open_at_start && !pfx_closed_at_start &&
+                model_uses_mo_template(eng))
+                /* MiniMind's template either opens the block or closes it.
+                 * Its ` thinking` spelling is not a single token in context
+                 * (only `</think>` is), so the token scan cannot see the
+                 * opening marker; the renderer's closed form is already
+                 * reflected in pfx_closed_at_start, so "not closed" is open. */
+                open_at_start = true;
             if (!open_at_start && !pfx_closed_at_start &&
                 model_uses_q35_template(eng))
                 open_at_start = prompt_token_near_end(ids, nids,

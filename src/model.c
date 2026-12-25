@@ -24,6 +24,7 @@
 #include "nc_tok.h"
 #include "q4.h"
 #include "mg.h"
+#include "mo.h"
 #include "util.h"
 
 #include <stdlib.h>
@@ -1195,6 +1196,12 @@ cwick_status cwick_model_spec_load(const char *path, cwick_model_spec *spec,
     }
     if (strncmp(model_type, "muse_glimmer", 12) == 0) {
         cwick_status st = mg_spec_fill(root, cfg, NULL, spec, err);
+        cwick_json_free(root);
+        return st;
+    }
+    if (strcmp(model_type, "minimind-o") == 0 ||
+        strncmp(model_type, "minimind_o", 10) == 0) {
+        cwick_status st = mo_spec_fill(root, cfg, NULL, spec, err);
         cwick_json_free(root);
         return st;
     }

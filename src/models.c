@@ -92,6 +92,7 @@ bool cwick_model_served_alias(const char *root, char *out, size_t cap) {
          "NemoChonk-Nano-95B-A7B-Uncensored"},
         {"Muse-Glimmer-1.5-30B-Uncensored",
          "Muse-Glimmer-1.5-30B-Uncensored"},
+        {"minimind-3o-moe", "minimind-3o-moe"},
         /* The Qwen3.5 hybrid's config.json carries a training-run artifact as
          * its inner model_type ("qwen3_5_text") — that string is the kernel
          * selector, not a name any client should have to guess. Its release
@@ -484,6 +485,8 @@ bool cwick_model_type_supported(const char *mt) {
         TYPE_HAS_PREFIX(mt, "nemochonk_nano")) return true;
     /* Muse-Glimmer: dense BF16 decoder + ViT-G/14 tower, text/image/video. */
     if (TYPE_HAS_PREFIX(mt, "muse_glimmer")) return true;
+    /* MiniMind-O: 8-layer ChatML decoder + SigLIP2 tower, text/image. */
+    if (strcmp(mt, "minimind-o") == 0 || TYPE_HAS_PREFIX(mt, "minimind_o")) return true;
     if (strcmp(mt, "glm5_next") == 0 ||
         strcmp(mt, "glm-5.3-flash") == 0) return true;
     /* Full-duplex speech: a listening decoder plus a speaking stack, driven by
@@ -544,23 +547,22 @@ bool cwick_model_root_supported(const char *root, char *why, size_t whycap) {
 }
 #undef TYPE_HAS_PREFIX
 
-int cwick_models_scan_dir(const char *dir, cwick_model_list *l) {
-    if (!dir || !*dir) return 0;
+/* `depth` counts directory levels below the scanned root. A checkpoint is
+ * normally <root>/<owner>/<name>, so two levels are needed; deeper trees are
+ * checkpoint internals and must not be walked. */
+static int models_scan_recursive(const char *dir, cwick_model_list *l, int depth) {
     struct stat st;
-    if (stat(dir, &st) != 0) {
-        CWICK_INFO("models", "--models-dir %s is not readable (skipped)", dir);
-        return -1;
-    }
-    /* A directory that *is* a checkpoint: list it as itself. */
+    if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) return 0;
     int added = 0;
-    char id[CWICK_MODEL_ID_MAX];
-    if (cwick_model_dir_probe(dir, id, sizeof(id)) &&
-        cwick_models_list_add(l, id, dir))
-        added++;
-
+    if (depth > 0) {
+        char id[CWICK_MODEL_ID_MAX];
+        if (cwick_model_dir_probe(dir, id, sizeof(id)) &&
+            cwick_models_list_add(l, id, dir))
+            added++;
+    }
+    if (depth >= 2) return added;
     DIR *d = opendir(dir);
-    if (!d) return added;                 /* a file, not a directory: fine */
-
+    if (!d) return added;
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
@@ -570,10 +572,20 @@ int cwick_models_scan_dir(const char *dir, cwick_model_list *l) {
         if (snprintf(child, sizeof(child), "%s/%s", dir, de->d_name) >=
             (int)sizeof(child))
             continue;
-        char cid[CWICK_MODEL_ID_MAX];
-        if (!cwick_model_dir_probe(child, cid, sizeof(cid))) continue;
-        if (cwick_models_list_add(l, cid, child)) added++;
+        struct stat cst;
+        if (stat(child, &cst) != 0 || !S_ISDIR(cst.st_mode)) continue;
+        added += models_scan_recursive(child, l, depth + 1);
     }
     closedir(d);
     return added;
+}
+
+int cwick_models_scan_dir(const char *dir, cwick_model_list *l) {
+    if (!dir || !*dir) return 0;
+    struct stat st;
+    if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        CWICK_INFO("models", "--models-dir %s is not readable (skipped)", dir);
+        return -1;
+    }
+    return models_scan_recursive(dir, l, 0);
 }

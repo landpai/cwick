@@ -3,7 +3,8 @@
 #
 # Usage: ./start.sh [glm-5.3-flash | deepSeek-v4.1-flash-1017 | MiniMax-M3.1-Flash
 #                    | qwen3.5-9b | NemoChonk-Nano-95B-A7B-Uncensored
-#                    | WeMM-Video-35BA3B | Muse-Glimmer-1.5-30B-Uncensored | yue2]
+#                    | WeMM-Video-35BA3B | Muse-Glimmer-1.5-30B-Uncensored
+#                    | minimind-3o-moe | yue2]
 # (bare "glm" / "deepseek" / "minimax" / "qwen" / "wemm" / "music" work too; default is
 # deepSeek-v4.1-flash-1017 — switching models later needs no restart:
 # POST /v1/models/switch.)
@@ -105,6 +106,12 @@ case "$1" in
         # 128K context costs 13.6 GiB of f32 KV; the model itself allows 1M.
         ROOT=./models/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored
         CTX=131072 ;;
+    minimind|minimind-3o-moe|MiniMind-O)
+        # 0.77 GiB of BF16 text+vision weights: the whole checkpoint is wired
+        # resident, so decode reads RAM. 32K is the checkpoint's own ceiling;
+        # its KV is only 0.77 MiB per position (8 layers x 4 KV heads x 96).
+        ROOT=./models/jingyaogong/minimind-3o-moe
+        CTX=32768 ;;
     yue2|music)
         # Keep WeMM resident for App5 source-audio captioning and quality review;
         # all music backends are registered for lazy hot switching.
@@ -122,7 +129,7 @@ case "$1" in
         ROOT=./models/deepseek-ai/DeepSeek-V4.1-Flash-1017
         CTX=500000 ;;
     *)
-        echo "unknown model '$1' (want glm-5.3-flash, deepSeek-v4.1-flash-1017, MiniMax-M3.1-Flash, qwen3.5-9b, WeMM-Video-35BA3B, Qwen4-35B-A3B-FP8, NemoChonk-Nano-95B-A7B-Uncensored, Muse-Glimmer-1.5-30B-Uncensored or yue2)" >&2
+        echo "unknown model '$1' (want glm-5.3-flash, deepSeek-v4.1-flash-1017, MiniMax-M3.1-Flash, qwen3.5-9b, WeMM-Video-35BA3B, Qwen4-35B-A3B-FP8, NemoChonk-Nano-95B-A7B-Uncensored, Muse-Glimmer-1.5-30B-Uncensored, minimind-3o-moe or yue2)" >&2
         exit 2 ;;
 esac
 
