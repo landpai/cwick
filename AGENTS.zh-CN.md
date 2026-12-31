@@ -97,6 +97,22 @@ prefill ≈34–45 tok/s（490 token 的 prompt ≈13.6 s），瓶颈是 CPU 上
   更快），MoE 把全部专家合并成两个 command buffer，SiLU 用向量 tanh，decode 使用
   独立的 5 worker 线程池。`--backend metal` 实测：图像 prompt（≈100 token）prefill
   ≈2.2–2.6k tok/s，236 token 的 System One prefill ≈3.6k tok/s，decode ≈465–490 tok/s；
+  在 x86_64（macOS 10.14，Intel m3-7Y32，2 物理核）上，内嵌 shader 原先因
+  该系统缺少 `<metal_simdgroup_matrix>` 头文件而编译失败。现用
+  `CWICK_METAL_MMA` 门控矩阵单元内核（Apple Silicon 为 1、x86_64 为 0），
+  并用 `cwick_u64` 别名承载 64 位偏移，`--backend metal` 在 Intel Mac 上
+  也能启动 BF16 GEMV 路径。同一 64 token greedy 解码交替五轮实测：
+  CPU AVX2 130.8–133.3 tok/s（中位 132.7），Metal 131.0–133.4 tok/s（中位
+  131.6，另有一次 95.2 抖动），输出逐字节一致；CPU 有一轮受宿主机负载影响
+  停顿 83 s。Intel 核显与 CPU 共用系统内存，带宽受限的 GEMV 没有加速，
+  此处的结论是 Metal 与 CPU 持平。BF16 GEMV 原先退化为标量 double 循环。改用运行时分派的 AVX2+FMA 内核并将
+  decode 线程池调为 2 worker 后，同一 64 token greedy 解码实测
+  8.08 → 123–133 tok/s，输出逐字节一致；CWICK_MO_DECODE_THREADS=1/2/3/5
+  分别为 132/133/122/81 tok/s（6 路并行在 2 核机器上过度订阅）。
+  同级 `siglip2-base-p32-256-ve` 视觉塔就位后（常驻 0.77 GiB），图像对话实测
+  单图编码 ≈1.9 s（90 prompt token）、decode ≈121 tok/s。AVX2 的 f32 累加在
+  真实权重上与标量基线逐字节一致；`gemm == gemv` 单测使用的均匀随机 bf16
+  位模式含 ~3e38 极值，x86_64 上与 Accelerate sgemm 的求和顺序差异会被放大。
   `./start.sh minimind-3o-moe`。同时修复了共享
   pre-tokenizer 的一个 bug：`\s*[\r\n]+` 必须停在换行后，不能吞掉其后的空格
   （`"\n thinking"` 应为 `"\n"` + `" th…"`），否则 prompt 变化会让回答退化。

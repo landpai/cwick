@@ -638,6 +638,10 @@ static int q4_state_init(q4_model *m) {
     m->conv_state = (float **)cwick_xmalloc((size_t)c->n_layers * sizeof(float *));
     m->kcache = (float **)cwick_xmalloc((size_t)c->n_layers * sizeof(float *));
     m->vcache = (float **)cwick_xmalloc((size_t)c->n_layers * sizeof(float *));
+    m->idxcache = (float **)cwick_xmalloc((size_t)c->n_layers * sizeof(float *));
+    m->idxblk = (float **)cwick_xmalloc((size_t)c->n_layers * sizeof(float *));
+    for (int l = 0; l < c->n_layers; l++)
+        m->idxcache[l] = m->idxblk[l] = NULL;
     uint64_t state = 0;
     for (int l = 0; l < c->n_layers; l++) {
         if (c->is_linear[l]) {
@@ -658,6 +662,16 @@ static int q4_state_init(q4_model *m) {
             m->kcache[l] = (float *)q4_calloc(kv, sizeof(float));
             m->vcache[l] = (float *)q4_calloc(kv, sizeof(float));
             state += (uint64_t)kv * 2 * sizeof(float);
+            /* QSA indexer: raw key per position plus one pooled block key per
+             * `index_compress` tokens. Block count rounds up so the partial
+             * tail block always has a slot once it completes. */
+            int comp = c->index_compress > 0 ? c->index_compress : 4;
+            size_t idim = (size_t)(c->index_head_dim > 0 ? c->index_head_dim : 128);
+            size_t idx = (size_t)c->max_seq * idim;
+            size_t nblk = (size_t)(c->max_seq / comp) + 2;
+            m->idxcache[l] = (float *)q4_calloc(idx, sizeof(float));
+            m->idxblk[l] = (float *)q4_calloc(nblk * idim, sizeof(float));
+            state += (uint64_t)(idx + nblk * idim) * sizeof(float);
         }
     }
     m->ple_prev = (int *)q4_calloc(2, sizeof(int));
@@ -784,16 +798,20 @@ void q4_model_close(q4_model *m) {
     for (int l = 0; l < m->cfg.n_layers; l++) {
         free(m->ssm_state[l]); free(m->conv_state[l]);
         free(m->kcache[l]); free(m->vcache[l]);
+        free(m->idxcache[l]); free(m->idxblk[l]);
         m->ssm_state[l] = NULL; m->conv_state[l] = NULL;
         m->kcache[l] = NULL; m->vcache[l] = NULL;
+        m->idxcache[l] = NULL; m->idxblk[l] = NULL;
     }
     free(m->ssm_state); free(m->conv_state); free(m->kcache); free(m->vcache);
+    free(m->idxcache); free(m->idxblk);
     free(m->ple_prev); free(m->ple_hist);
     free(m->x); free(m->R); free(m->mixed); free(m->blk);
     free(m->inj); free(m->xn);
     free(m->scratch_a); free(m->scratch_b); free(m->scratch_c);
     free(m->logits); free(m->attn_p);
     m->ssm_state = m->conv_state = m->kcache = m->vcache = NULL;
+    m->idxcache = m->idxblk = NULL;
     m->ple_prev = NULL; m->ple_hist = NULL;
     m->x = m->R = m->mixed = m->blk = NULL;
     m->inj = m->xn = NULL;
@@ -930,8 +948,10 @@ cwick_status q4_spec_fill(void *root, void *cfg, const char *dir,
  * reduction, so unlike the bf16-narrowed Qwen3.5 snapshot these rows stay
  * f32. The PLE n-gram ring and conv history are part of the state too:
  * omitting them would change the next token whenever a PLE layer is
- * active. Layout: [per-linear-layer ssm][conv] then [per-full-layer K][V]
- * for `pos` rows, then the PLE ring (2 ints) and conv history.            */
+ * active. Layout: [per-linear-layer ssm][conv] then, for every full layer,
+ * [K][V] rows and the raw QSA indexer keys for `pos` rows, then the PLE ring
+ * (2 ints) and conv history. The pooled block keys are derived from the raw
+ * keys on restore, so they are not stored.                              */
 static size_t q4_prefix_ssm_bytes(const q4_config *c) {
     return (size_t)c->lin_v_heads * c->lin_v_dim * c->lin_k_dim * sizeof(float);
 }
@@ -942,6 +962,10 @@ static size_t q4_prefix_conv_bytes(const q4_config *c) {
 }
 static size_t q4_prefix_kv_row(const q4_config *c) {
     return (size_t)c->n_kv_heads * c->head_dim * sizeof(float);
+}
+static size_t q4_prefix_idx_row(const q4_config *c) {
+    int idim = c->index_head_dim > 0 ? c->index_head_dim : 128;
+    return (size_t)idim * sizeof(float);
 }
 static size_t q4_prefix_ple_bytes(const q4_config *c) {
     return 2 * sizeof(int) +
@@ -954,8 +978,9 @@ size_t q4_prefix_bytes(const q4_model *m, int64_t pos) {
     if (pos > c->max_seq) pos = c->max_seq;
     size_t n = 0;
     for (int l = 0; l < c->n_layers; l++)
-        n += c->is_linear[l] ? (q4_prefix_ssm_bytes(c) + q4_prefix_conv_bytes(c))
-                             : 2 * (size_t)pos * q4_prefix_kv_row(c);
+        n += c->is_linear[l]
+                 ? (q4_prefix_ssm_bytes(c) + q4_prefix_conv_bytes(c))
+                 : (size_t)pos * (2 * q4_prefix_kv_row(c) + q4_prefix_idx_row(c));
     return n + q4_prefix_ple_bytes(c);
 }
 
@@ -966,6 +991,7 @@ int q4_prefix_pack(const q4_model *m, int64_t pos, void *buf, size_t cap) {
     uint8_t *o = (uint8_t *)buf;
     const size_t ssm = q4_prefix_ssm_bytes(c), conv = q4_prefix_conv_bytes(c);
     const size_t row = q4_prefix_kv_row(c);
+    const size_t irow = q4_prefix_idx_row(c);
     /* Two passes, grouped by layer kind, because that is the layout
      * q4_prefix_bytes(q4_prefix_apply) work in: every recurrent layer's state
      * first, then every full-attention layer's rows, then PLE. The layer
@@ -983,6 +1009,7 @@ int q4_prefix_pack(const q4_model *m, int64_t pos, void *buf, size_t cap) {
         if (c->is_linear[l]) continue;
         memcpy(o, m->kcache[l], (size_t)pos * row); o += (size_t)pos * row;
         memcpy(o, m->vcache[l], (size_t)pos * row); o += (size_t)pos * row;
+        memcpy(o, m->idxcache[l], (size_t)pos * irow); o += (size_t)pos * irow;
     }
     memcpy(o, m->ple_prev, 2 * sizeof(int)); o += 2 * sizeof(int);
     memcpy(o, m->ple_hist, q4_prefix_ple_bytes(c) - 2 * sizeof(int));
@@ -995,14 +1022,15 @@ int q4_prefix_apply(q4_model *m, const void *buf, size_t len, int64_t want,
     const q4_config *c = &m->cfg;
     const size_t ssm = q4_prefix_ssm_bytes(c), conv = q4_prefix_conv_bytes(c);
     const size_t row = q4_prefix_kv_row(c), ple = q4_prefix_ple_bytes(c);
-    /* pack layout: [recurrence][KV rows for every full layer][PLE].
+    const size_t irow = q4_prefix_idx_row(c);
+    /* pack layout: [recurrence][KV+index rows for every full layer][PLE].
      * bytes(0) = recurrence + PLE, so the KV region starts at fixed - ple. */
     const size_t fixed = q4_prefix_bytes(m, 0);
     const size_t kv_base = fixed - ple;
     (void)kv_base;
     int n_full = 0;
     for (int l = 0; l < c->n_layers; l++) if (!c->is_linear[l]) n_full++;
-    const size_t stride = 2 * row * (size_t)(n_full > 0 ? n_full : 1);
+    const size_t stride = (2 * row + irow) * (size_t)(n_full > 0 ? n_full : 1);
     if (len < fixed || (len - fixed) % stride != 0) return -1;
     int64_t have = (int64_t)((len - fixed) / stride);
     if (have <= 0 || have > c->max_seq) return -1;
@@ -1021,6 +1049,10 @@ int q4_prefix_apply(q4_model *m, const void *buf, size_t len, int64_t want,
         if (c->is_linear[l]) continue;
         memcpy(m->kcache[l], i, (size_t)pos * row); i += (size_t)have * row;
         memcpy(m->vcache[l], i, (size_t)pos * row); i += (size_t)have * row;
+        memcpy(m->idxcache[l], i, (size_t)pos * irow); i += (size_t)have * irow;
+        int comp = c->index_compress > 0 ? c->index_compress : 4;
+        for (int64_t b = 0; b < pos / comp; b++)
+            q4_idx_block_build(m, &m->layers[l], l, b);
     }
     memcpy(m->ple_prev, i, 2 * sizeof(int)); i += 2 * sizeof(int);
     memcpy(m->ple_hist, i, ple - 2 * sizeof(int));

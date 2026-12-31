@@ -552,7 +552,11 @@ static void *mo_pool_worker(void *arg) {
             while ((g = atomic_load_explicit(&g_mo_pool.gen, memory_order_acquire)) == seen &&
                    !atomic_load_explicit(&g_mo_pool.stop, memory_order_relaxed) &&
                    cwick_prof_ns() - t0 < 50000)
+                #if defined(__aarch64__)
                 __asm__ __volatile__("yield" ::: "memory");
+#else
+                __asm__ __volatile__("pause" ::: "memory");
+#endif
             if (g == seen) {
                 pthread_mutex_lock(&g_mo_pool.mtx);
                 if (atomic_load_explicit(&g_mo_pool.gen, memory_order_acquire) == seen &&
@@ -579,7 +583,15 @@ static void *mo_pool_worker(void *arg) {
 }
 
 static void mo_pool_start(void) {
+    /* Five workers plus the caller measured best on Apple Silicon performance
+     * cores. On a 2-physical-core x86_64 host the same 6-way split
+     * oversubscribes: 81 tok/s at 5 workers vs 133 tok/s at 2 workers with
+     * the AVX2 kernel (same 64-token decode, same output). */
+#if defined(__aarch64__)
     int want = 5;
+#else
+    int want = 2;
+#endif
     const char *e = getenv("CWICK_MO_DECODE_THREADS");
     if (e && *e) {
         int v = atoi(e);
@@ -660,7 +672,11 @@ static void mo_gemv_slices(const cwick_gemv_bf16_item *items, int n) {
     uint64_t t0 = cwick_prof_ns();
     while (atomic_load_explicit(&g_mo_pool.done, memory_order_acquire) < g_mo_pool.n &&
            cwick_prof_ns() - t0 < 200000)
-        __asm__ __volatile__("yield" ::: "memory");
+        #if defined(__aarch64__)
+                __asm__ __volatile__("yield" ::: "memory");
+#else
+                __asm__ __volatile__("pause" ::: "memory");
+#endif
     if (atomic_load_explicit(&g_mo_pool.done, memory_order_acquire) < g_mo_pool.n) {
         pthread_mutex_lock(&g_mo_pool.done_mtx);
         while (atomic_load_explicit(&g_mo_pool.done, memory_order_acquire) < g_mo_pool.n)

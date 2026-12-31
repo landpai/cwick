@@ -239,6 +239,27 @@ prefill (a 490-token prompt in ≈13.6 s), with the CPU MXFP4 expert decode as t
   5-worker pool. Measured on `--backend metal`: image prompt (≈100 tokens)
   prefill ≈2.2–2.6k tok/s, a 236-token System One prefill ≈3.6k tok/s, decode
   ≈465–490 tok/s; `./start.sh minimind-3o-moe`.
+  On x86_64 (macOS 10.14, Intel m3-7Y32, 2 physical cores), the embedded
+  shader originally failed to compile because this OS has no
+  `<metal_simdgroup_matrix>` header. Matrix-unit kernels are now gated by
+  `CWICK_METAL_MMA` (1 on Apple Silicon, 0 on x86_64) and 64-bit offsets use
+  the `cwick_u64` alias, so `--backend metal` brings up the BF16 GEMV path on
+  Intel Macs too. Same 64-token greedy decode, five alternating runs:
+  CPU AVX2 130.8-133.3 tok/s (median 132.7), Metal 131.0-133.4 tok/s (median
+  131.6, one 95.2 dip), output byte-identical; one outlier CPU run stalled
+  83 s under host load. No speedup on the Intel integrated GPU (memory-bound
+  GEMV, shared system RAM), so Metal parity is the expected result here.
+  The BF16 GEMV kernel previously fell back to a scalar
+  double loop. A runtime-dispatched AVX2+FMA kernel plus a 2-worker decode
+  pool measured 8.08 -> 123-133 tok/s on the same 64-token greedy decode,
+  with byte-identical output; CWICK_MO_DECODE_THREADS=1/2/3/5 gave
+  132/133/122/81 tok/s (6-way split oversubscribes the 2-core host).
+  With the sibling `siglip2-base-p32-256-ve` tower present (0.77 GiB total
+  resident), an image chat request encodes 1 image in ~1.9 s (90 prompt
+  tokens) and decodes at ~121 tok/s. The f32 AVX2 accumulation matches the
+  scalar baseline byte-for-byte on real weights; the synthetic
+  `gemm == gemv` test with uniformly random bf16 bits (values up to 3e38)
+  can differ by summation order against Accelerate's sgemm on x86_64.
   The tokenizer fixes one shared pre-tokenizer bug: `\s*[\r\n]+` must stop after
   the line break, not consume the following space (`"\n thinking"` is `"\n"` then
   `" th…"`); consuming it changed the prompt and degenerated the answer.

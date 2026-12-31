@@ -331,6 +331,7 @@ static cwick_status q4_generate_core(q4_engine *e, const uint32_t *prompt,
     double decode_t0 = q4_now_ms();
     double last_rep = decode_t0;
     double loop_gap_t0 = 0.0, loop_gap_ms = 0.0, fwd_ms = 0.0;
+    double smp_ms = 0.0, sink_ms = 0.0;
     int64_t loop_gap_n = 0, fwd_n = 0;
     int64_t steps_accounted = 0, gen_accounted = 0;
 
@@ -436,7 +437,9 @@ static cwick_status q4_generate_core(q4_engine *e, const uint32_t *prompt,
             }
         }
 
+        double smp_t0 = q4_now_ms();
         uint32_t next = cwick_sampler_pick(&smp, e->logits, V);
+        smp_ms += q4_now_ms() - smp_t0;
         if (getenv("CWICK_Q4_GREEDY")) {
             int64_t best = 0;
             for (int64_t i = 1; i < V; i++)
@@ -532,7 +535,12 @@ static cwick_status q4_generate_core(q4_engine *e, const uint32_t *prompt,
             loop_stopped = true;
             break;
         }
-        if (sink && !sink(user, next, gen - 1)) { sink_stopped = true; break; }
+        if (sink) {
+            double sk_t0 = q4_now_ms();
+            int sk_ok = sink(user, next, gen - 1);
+            sink_ms += q4_now_ms() - sk_t0;
+            if (!sk_ok) { sink_stopped = true; break; }
+        }
         if (k + 1 >= max_new) break;
 
         if (e->pos + 1 > e->capacity) break;
@@ -577,6 +585,11 @@ static cwick_status q4_generate_core(q4_engine *e, const uint32_t *prompt,
                 loop_gap_n ? loop_gap_ms / (double)loop_gap_n : 0.0,
                 (long long)fwd_n, (long long)loop_gap_n);
 
+    if (getenv("CWICK_Q4_LOOPTIME"))
+        fprintf(stderr, "Tsplit fwd %.2fms smp %.2fms sink %.2fms per token\n",
+                fwd_n ? fwd_ms / (double)fwd_n : 0.0,
+                fwd_n ? smp_ms / (double)fwd_n : 0.0,
+                fwd_n ? sink_ms / (double)fwd_n : 0.0);
     double decode_ms = q4_now_ms() - decode_t0;
     {
         char ph[48];

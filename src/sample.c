@@ -24,6 +24,9 @@
 #include <unistd.h>
 
 #include <Accelerate/Accelerate.h>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #include "json.h"
 #include "util.h"
@@ -362,7 +365,23 @@ static int cmp_cand_desc(const void *a, const void *b) {
 static uint32_t argmax_of(const float *x, int64_t n) {
     uint32_t best = 0;
     float bestv = -INFINITY;
-    for (int64_t i = 0; i < n; i++) {
+    int64_t i = 0;
+#if defined(__ARM_NEON)
+    /* Four-wide scan with the same strict-> tie rule: only a block whose
+       lane maximum beats the running best enters the scalar lane walk. */
+    for (; i + 4 <= n; i += 4) {
+        float32x4_t v = vld1q_f32(x + i);
+        float m = vmaxvq_f32(v);
+        if (m > bestv) {
+            float a[4];
+            vst1q_f32(a, v);
+            for (int k = 0; k < 4; k++) {
+                if (a[k] > bestv) { bestv = a[k]; best = (uint32_t)(i + k); }
+            }
+        }
+    }
+#endif
+    for (; i < n; i++) {
         if (x[i] > bestv) { bestv = x[i]; best = (uint32_t)i; }
     }
     return best;
@@ -547,7 +566,8 @@ uint32_t cwick_sampler_pick(cwick_sampler *s, float *x, int64_t n) {
     }
 
     /* 1. repetition penalties, on the raw logits (OpenAI/HF order). */
-    if (s->counts) {
+    if (s->counts &&
+        (s->cfg.presence_penalty != 0.0f || s->cfg.frequency_penalty != 0.0f)) {
         const float pr = s->cfg.presence_penalty;
         const float fr = s->cfg.frequency_penalty;
         for (int64_t i = 0; i < n; i++) {

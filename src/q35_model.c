@@ -43,6 +43,10 @@
 #include <arm_neon.h>
 #endif
 
+#if !defined(__aarch64__)
+#include "neon_compat.h"
+#endif
+
 #include "json.h"
 #include "log.h"
 #include "mem.h"
@@ -96,7 +100,19 @@ static double prof_gemm_ms, prof_rec_ms, prof_attn_ms, prof_act_ms;
 /* Attention has three parts with different fixes, so "attention is 6 seconds"
  * is not actionable. These are written from inside the pool, hence atomics;
  * one add per tile per phase is noise next to a tile that costs ~100 us. */
+#if !defined(__aarch64__)
+/* Profiling counters only: scalar on non-Apple-Silicon hosts where clang
+ * lacks atomic_fetch_add on _Atomic(double). */
+static double prof_qk_ms, prof_sm_ms, prof_av_ms;
+#define CWICK_PROF_ADD(p, v)   (*(p) += (v))
+#define CWICK_PROF_LOAD(p)     (*(p))
+#define CWICK_PROF_STORE(p, v) (*(p) = (v))
+#else
 static _Atomic double prof_qk_ms, prof_sm_ms, prof_av_ms;
+#define CWICK_PROF_ADD(p, v)   atomic_fetch_add_explicit((p), (v), memory_order_relaxed)
+#define CWICK_PROF_LOAD(p)     atomic_load_explicit((p), memory_order_relaxed)
+#define CWICK_PROF_STORE(p, v) atomic_store_explicit((p), (v), memory_order_relaxed)
+#endif
 
 /* out[i] = in[i] * rsqrt(mean(in^2) + eps) * (1 + w[i]). The RMS is taken over
  * the whole vector, which for this checkpoint means one head.
@@ -1856,12 +1872,9 @@ static void mixer_attn(q35_model *m, int l, int s, int n, int64_t pos) {
         }
         if (tp0 > 0.0) {
             double tp3 = q35_prof_ms();
-            atomic_fetch_add_explicit(&prof_qk_ms, tp1 - tp0,
-                                      memory_order_relaxed);
-            atomic_fetch_add_explicit(&prof_sm_ms, tp2 - tp1,
-                                      memory_order_relaxed);
-            atomic_fetch_add_explicit(&prof_av_ms, tp3 - tp2,
-                                      memory_order_relaxed);
+            CWICK_PROF_ADD(&prof_qk_ms, tp1 - tp0);
+            CWICK_PROF_ADD(&prof_sm_ms, tp2 - tp1);
+            CWICK_PROF_ADD(&prof_av_ms, tp3 - tp2);
         }
         goto gate;
     }
@@ -1890,12 +1903,9 @@ static void mixer_attn(q35_model *m, int l, int s, int n, int64_t pos) {
                    0.0f, o, qdim);
             if (tp0 > 0.0) {
                 double tp3 = q35_prof_ms();
-                atomic_fetch_add_explicit(&prof_qk_ms, tp1 - tp0,
-                                          memory_order_relaxed);
-                atomic_fetch_add_explicit(&prof_sm_ms, tp2 - tp1,
-                                          memory_order_relaxed);
-                atomic_fetch_add_explicit(&prof_av_ms, tp3 - tp2,
-                                          memory_order_relaxed);
+                CWICK_PROF_ADD(&prof_qk_ms, tp1 - tp0);
+                CWICK_PROF_ADD(&prof_sm_ms, tp2 - tp1);
+                CWICK_PROF_ADD(&prof_av_ms, tp3 - tp2);
             }
         }
     }
@@ -2118,9 +2128,9 @@ static int forward_chunk(q35_model *m, const int32_t *ids, int n, int64_t pos,
 
     if (q35_prof_on()) {
         double tot = prof_gemm_ms + prof_rec_ms + prof_attn_ms + prof_act_ms;
-        double qk = atomic_load_explicit(&prof_qk_ms, memory_order_relaxed);
-        double sm = atomic_load_explicit(&prof_sm_ms, memory_order_relaxed);
-        double av = atomic_load_explicit(&prof_av_ms, memory_order_relaxed);
+        double qk = CWICK_PROF_LOAD(&prof_qk_ms);
+        double sm = CWICK_PROF_LOAD(&prof_sm_ms);
+        double av = CWICK_PROF_LOAD(&prof_av_ms);
         double inner = qk + sm + av;
         CWICK_INFO("q35prof", "chunk n=%d total %.0f ms — gemm %.0f (%.0f%%), "
                    "delta-rule %.0f (%.0f%%), attention %.0f (%.0f%%), "
@@ -2136,9 +2146,9 @@ static int forward_chunk(q35_model *m, const int32_t *ids, int n, int64_t pos,
                        qk, 100.0 * qk / inner, sm, 100.0 * sm / inner,
                        av, 100.0 * av / inner);
         prof_gemm_ms = prof_rec_ms = prof_attn_ms = prof_act_ms = 0.0;
-        atomic_store_explicit(&prof_qk_ms, 0.0, memory_order_relaxed);
-        atomic_store_explicit(&prof_sm_ms, 0.0, memory_order_relaxed);
-        atomic_store_explicit(&prof_av_ms, 0.0, memory_order_relaxed);
+        CWICK_PROF_STORE(&prof_qk_ms, 0.0);
+        CWICK_PROF_STORE(&prof_sm_ms, 0.0);
+        CWICK_PROF_STORE(&prof_av_ms, 0.0);
     }
     if (dbg) {
         int best[5] = {-1, -1, -1, -1, -1};

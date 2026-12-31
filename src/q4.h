@@ -182,6 +182,12 @@ typedef struct q4_model {
     /* full-attn KV cache: kcache[l][pos][kv_head*head_dim], vcache likewise */
     float **kcache;
     float **vcache;
+    /* QSA indexer state, one entry per full-attention layer:
+     * idxcache[l][pos][index_head_dim] holds the un-normalised projection of
+     * each token; idxblk[l][block][index_head_dim] holds the pooled, normed
+     * and rotated key that the block selector scores against. */
+    float **idxcache;
+    float **idxblk;
 
     /* PLE history: n-gram token ring and dilated conv history. */
     int *ple_prev;               /* [ngram-1] */
@@ -242,6 +248,11 @@ int q4_model_forward(q4_model *m, const int32_t *ids, int n, int64_t pos,
  * the single-command-buffer schedule hands back to the host, because the
  * n-gram hash reads a ring of token ids rather than a tensor. */
 void q4_ple_layer_host(q4_model *m, q4_layer *L, int l, int token, float *R);
+void q4_ple_emb_host(q4_model *m, q4_layer *L, int token, float *emb);
+
+/* Build QSA block key `b` from the four raw indexer keys at positions 4b..4b+3.
+ * Shared by the CPU prefill/decode paths and the prefix-cache restore. */
+void q4_idx_block_build(q4_model *m, q4_layer *L, int l, int64_t b);
 
 /* Checksums of the recurrent state after one decode step, for the CPU/GPU
  * comparison: two paths whose residuals agree bit-for-bit can still drift on

@@ -107,8 +107,10 @@ static NSMutableArray              *g_keep;
  * drops to kernel time. See docs/DECISIONS.md, "residency set".
  *
  * nil when the OS is older than 15 or CWICK_MTL_NO_RESIDENCY is set. */
+#if defined(__MAC_15_0)
 static id<MTLResidencySet>          g_res
     __attribute__((availability(macos, introduced = 15.0)));
+#endif /* __MAC_15_0 */
 static int                          g_res_dirty;
 static uint64_t                     g_res_min;
 static size_t                       g_copy_max;
@@ -182,6 +184,21 @@ static double now_s(void) {
 /* lifecycle                                                           */
 /* ------------------------------------------------------------------ */
 
+static inline double cwick_q35_cb_start(id<MTLCommandBuffer> cb) {
+#if defined(__aarch64__)
+    return cb.GPUStartTime;
+#else
+    (void)cb; return 0.0;
+#endif
+}
+static inline double cwick_q35_cb_end(id<MTLCommandBuffer> cb) {
+#if defined(__aarch64__)
+    return cb.GPUEndTime;
+#else
+    (void)cb; return 0.0;
+#endif
+}
+
 int q35m_init(void) {
     if (g_ready) return 0;
     g_dev = MTLCreateSystemDefaultDevice();
@@ -195,6 +212,7 @@ int q35m_init(void) {
     /* Opt out with CWICK_MTL_NO_RESIDENCY=1 to re-measure the cost this
      * removes: without it the step still works, just an order of magnitude
      * slower as soon as it is split across command buffers. */
+#if defined(__MAC_15_0)
     if (@available(macOS 15.0, *)) {
         if (!getenv("CWICK_MTL_NO_RESIDENCY")) {
             MTLResidencySetDescriptor *rd =
@@ -235,6 +253,7 @@ int q35m_init(void) {
                            rerr ? rerr.localizedDescription.UTF8String : "?");
         }
     }
+#endif /* __MAC_15_0 */
 
     NSError *err = nil;
     NSString *src = [NSString stringWithUTF8String:cwick_q35_shader_source()];
@@ -263,7 +282,9 @@ int q35m_init(void) {
     g_maxtime = (uint64_t)g_dev.maxBufferLength;
     g_ready = 1;
     int res_on = 0;
+#if defined(__MAC_15_0)
     if (@available(macOS 15.0, *)) res_on = g_res != nil;
+#endif /* __MAC_15_0 */
     CWICK_INFO("q35gpu", "%s up: %d kernels in %.0f ms, max buffer %.2f GiB, residency set %s",
                g_dev.name.UTF8String, P_N, (now_s() - t0) * 1e3,
                (double)g_maxtime / 1073741824.0, res_on ? "on" : "off");
@@ -278,8 +299,10 @@ void q35m_shutdown(void) {
     g_nwrap = 0;
     g_capwrap = 0;
     g_enc = nil; g_cb = nil;
+#if defined(__MAC_15_0)
     if (@available(macOS 15.0, *))
         if (g_res) { [g_queue removeResidencySet:g_res]; g_res = nil; }
+#endif /* __MAC_15_0 */
     g_keep = nil;
     for (int i = 0; i < P_N; i++) g_pso[i] = nil;
     for (int i = 0; i < PM_N; i++) g_mgpso[i] = nil;
@@ -314,8 +337,10 @@ void *q35m_alloc(size_t bytes, int shared, void **host) {
 void q35m_free(void *h) {
     if (!h || !g_keep) return;
     id<MTLBuffer> b = (__bridge id<MTLBuffer>)h;
+#if defined(__MAC_15_0)
     if (@available(macOS 15.0, *))
         if (g_res) { [g_res removeAllocation:b]; g_res_dirty = 1; }
+#endif /* __MAC_15_0 */
     [g_keep removeObjectIdenticalTo:b];
 }
 
@@ -325,12 +350,14 @@ void q35m_free(void *h) {
  * needs to see before the first command buffer references them. */
 static void q35m_hold(id<MTLBuffer> b) {
     if (!b) return;
+#if defined(__MAC_15_0)
     if (@available(macOS 15.0, *)) {
         if (!g_res) return;
         if (g_res_min && (uint64_t)b.length < g_res_min) return;
         [g_res addAllocation:b];
         g_res_dirty = 1;
     }
+#endif /* __MAC_15_0 */
 }
 
 /* Adopt a range of the mapped checkpoint as a no-copy buffer.
@@ -458,6 +485,7 @@ int q35m_bind_copy(const void *p, size_t len, void **buf, size_t *off) {
 
 int q35m_begin(void) {
     if (!g_ready || g_enc) return 0;
+#if defined(__MAC_15_0)
     if (@available(macOS 15.0, *)) {
         if (g_res_dirty) {
             g_res_dirty = 0;
@@ -472,6 +500,7 @@ int q35m_begin(void) {
             if (!g_res_on) { [g_queue addResidencySet:g_res]; g_res_on = 1; }
         }
     }
+#endif /* __MAC_15_0 */
     g_cb = [g_queue commandBuffer];
     if (!g_cb) return 0;
     /* Serial on purpose: see the file header. */
@@ -503,7 +532,7 @@ static int q35m_reap_one(void) {
          * so any conclusion drawn from their difference is an artifact. */
         fprintf(stderr, "Tq wait=%.1fus gpu=%.1fus nifl=%d %s\n",
                 (t2 - t1) * 1e6,
-                (cb.GPUEndTime - cb.GPUStartTime) * 1e6, g_nifl,
+                (cwick_q35_cb_end(cb) - cwick_q35_cb_start(cb)) * 1e6, g_nifl,
                 ok ? "" : "FAILED");
     }
     if (!ok && cb.error)

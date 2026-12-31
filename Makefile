@@ -90,7 +90,11 @@ TEST_SRCS = src/util.c src/json.c src/mem.c src/log.c src/logcap.c src/auth.c sr
             src/ace_decoder.c src/ace_lm.c src/ace_dit.c src/yue2_text.m src/yue2_model.c src/yue2_vae.c tests/test_cwick.c
 
 test: $(TEST_SRCS) $(HDRS)
-	node --check apps/music/app.js
+	@if command -v node >/dev/null 2>&1; then \
+		node --check apps/music/app.js; \
+	else \
+		echo "note: node not found; skipped JS syntax check"; \
+	fi
 	$(CC) $(CFLAGS) -o tests/test_cwick $(TEST_SRCS) $(LDFLAGS)
 	./tests/test_cwick
 

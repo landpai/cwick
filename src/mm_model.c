@@ -31,6 +31,10 @@
 #include <arm_neon.h>
 #endif
 
+#if !defined(__aarch64__)
+#include "neon_compat.h"
+#endif
+
 #include "cwick.h"
 #include "ds.h"
 #include "json.h"
@@ -258,7 +262,6 @@ typedef struct {
 /* Rows [c0,c1) of the weight, each decoded once and then dotted with all n
  * activations. That is what keeps prefill affordable: a 128-position chunk
  * would otherwise re-read (and re-decode) the whole matrix per position. */
-#if defined(__aarch64__)
 /* Decode 8 packed e4m3 values straight into two f32 vectors and fold them into
  * `acc`. This is the whole difference between this kernel losing and winning:
  * decoding a row into scratch and dotting it afterwards moves 2x the data and
@@ -286,6 +289,7 @@ static void mm_trace(const char *what, int L, const float *v, size_t n) {
             (unsigned long long)(h >> 32));
 }
 
+#if defined(__aarch64__)
 /* There is one reduction order that every *verify-sized* call has to use, and
  * it is the order the single-activation kernel below uses: within each
  * 32-element block the two 8-element groups go into two chains, the chains are
@@ -1792,11 +1796,11 @@ static void mm_index_scores(mm_model *m, const float *iq, int64_t limit) {
  * item in a long-prompt prefill (398 ms of an 830 ms per-token step at 270
  * positions), because it converts and multiplies one element per iteration
  * with no ILP. */
-#if defined(__aarch64__)
 static inline float32x4_t mm_bf16x4(uint16x4_t h) {
     return vreinterpretq_f32_u32(vshll_n_u16(h, 16));
 }
 
+#if defined(__aarch64__)
 static inline float mm_dot_bf16(const uint16_t *k, const float *q, int HD) {
     float32x4_t a0 = vdupq_n_f32(0.0f), a1 = a0, a2 = a0, a3 = a0;
     int i = 0;

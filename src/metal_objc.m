@@ -189,9 +189,23 @@ void cwick_metal_gpu_busy_reset_bridge(void) {
 }
 double cwick_metal_gpu_busy_ms_bridge(int which) { return g_gpu_busy_s[which] * 1000.0; }
 double cwick_metal_gemm_host_ms_bridge(int which) { return g_gemm_host_s[which] * 1000.0; }
+static inline double cwick_cb_start(id<MTLCommandBuffer> cb) {
+#if defined(__aarch64__)
+    return cb.GPUStartTime;
+#else
+    (void)cb; return 0.0;   /* GPU timestamps unavailable on macOS 10.14 SDK */
+#endif
+}
+static inline double cwick_cb_end(id<MTLCommandBuffer> cb) {
+#if defined(__aarch64__)
+    return cb.GPUEndTime;
+#else
+    (void)cb; return 0.0;
+#endif
+}
 static inline void gpu_busy_add(id<MTLCommandBuffer> cb, int kind) {
     if (!cb) return;
-    double a = cb.GPUStartTime, b = cb.GPUEndTime;
+    double a = cwick_cb_start(cb), b = cwick_cb_end(cb);
     if (b > a && a > 0.0) { g_gpu_busy_s[0] += (b - a); g_gpu_busy_s[kind] += (b - a); }
 }
 
@@ -1605,7 +1619,7 @@ int cwick_metal_batch_end_bridge(void *vb) {    struct cwick_batch_s *b = (struc
         fprintf(stderr, "B n=%d enc=%.1fus commit+wait=%.1fus gpu=%.1fus "
                         "bx=%zu bo=%zu\n",
                 b->ncp, (_t1 - _t0) * 1e6, (_t2 - _t1) * 1e6,
-                (b->cb.GPUEndTime - b->cb.GPUStartTime) * 1e6,
+                (cwick_cb_end(b->cb) - cwick_cb_start(b->cb)) * 1e6,
                 b->bx_used, b->bo_used);
     b->cb = nil;
     if (!ok) {
@@ -1720,7 +1734,7 @@ int cwick_metal_gemv_fp8(const void *w_fp8, const float *scale_inv,
         if (getenv("CWICK_METAL_TIME")) {
             fprintf(stderr, "T enc=%.1fus commit=%.1fus wait=%.1fus gpu=%.1fus\n",
                     (_t1-_t0)*1e6, (_t2-_t1)*1e6, (_t3-_t2)*1e6,
-                    (cb.GPUEndTime - cb.GPUStartTime)*1e6);
+                    (cwick_cb_end(cb) - cwick_cb_start(cb))*1e6);
         }
     }
     return 1;
@@ -1789,8 +1803,8 @@ int cwick_metal_gemv_bf16(const void *w_bf16, const float *x, float *out,
         if (getenv("CWICK_METAL_TIME"))
             fprintf(stderr, "Tb enc=%.1fus commit=%.1fus wait=%.1fus gpu=%.1fus k=%u cols=%u\n",
                     (_t1-_t0)*1e6, (_t2-_t1)*1e6,
-                    (_t2-_t1)*1e6 - (cb.GPUEndTime - cb.GPUStartTime)*1e6,
-                    (cb.GPUEndTime - cb.GPUStartTime)*1e6, k, cols);
+                    (_t2-_t1)*1e6 - (cwick_cb_end(cb) - cwick_cb_start(cb))*1e6,
+                    (cwick_cb_end(cb) - cwick_cb_start(cb))*1e6, k, cols);
     }
     return 1;
 }
@@ -3216,10 +3230,10 @@ int cwick_metal_q4_attn(const float *qg, const float *kc, const float *vc,
         g_qa_wait_ns += arena_ticks() - tw0;
         g_qa_wall_ns += arena_ticks() - qa_t0;
         g_qa_n++;
-        if (cb.GPUStartTime > 0.0 && cb.GPUEndTime > cb.GPUStartTime) {
-            g_qa_gpu_ns += (uint64_t)((cb.GPUEndTime - cb.GPUStartTime) * 1e9);
-            if (cb.GPUStartTime > tc)
-                g_qa_gap_ns += (uint64_t)((cb.GPUStartTime - tc) * 1e9);
+        if (cwick_cb_start(cb) > 0.0 && cwick_cb_end(cb) > cwick_cb_start(cb)) {
+            g_qa_gpu_ns += (uint64_t)((cwick_cb_end(cb) - cwick_cb_start(cb)) * 1e9);
+            if (cwick_cb_start(cb) > tc)
+                g_qa_gap_ns += (uint64_t)((cwick_cb_start(cb) - tc) * 1e9);
         }
         if (cb.status != MTLCommandBufferStatusCompleted || cb.error) {
             if (g_mdiag_left > 0) { g_mdiag_left--;
@@ -3543,7 +3557,7 @@ int cwick_metal_bf16_batch_end_bridge(void *vb) {
     if (getenv("CWICK_METAL_TIME")) {
         _t1 = cwick_metal_now_s();
         fprintf(stderr, "Tbatch n=%d wait=%.1fus gpu=%.1fus\n", b->n,
-                (_t1-_t0)*1e6, (b->cb.GPUEndTime - b->cb.GPUStartTime)*1e6);
+                (_t1-_t0)*1e6, (cwick_cb_end(b->cb) - cwick_cb_start(b->cb))*1e6);
     }
     int ok = (b->cb.status == MTLCommandBufferStatusCompleted && !b->cb.error);
     if (ok)
@@ -3717,7 +3731,7 @@ int cwick_metal_ik_packed_batch_end_bridge(void *vb) {
     if (getenv("CWICK_METAL_TIME")) {
         t1 = cwick_metal_now_s();
         fprintf(stderr, "Tik n=%d wait=%.1fus gpu=%.1fus\n", b->n,
-                (t1 - t0) * 1e6, (b->cb.GPUEndTime - b->cb.GPUStartTime) * 1e6);
+                (t1 - t0) * 1e6, (cwick_cb_end(b->cb) - cwick_cb_start(b->cb)) * 1e6);
     }
     int ok = (b->cb.status == MTLCommandBufferStatusCompleted && !b->cb.error);
     if (ok)
@@ -4123,7 +4137,7 @@ int cwick_metal_ds_batch_wait(void *vh) {
                        b->it[i].obytes);
         if (getenv("CWICK_METAL_DS_TIME"))
             fprintf(stderr, "dsgpu n=%d gpu=%.1fms wall=%.1fms\n", b->n,
-                    (b->cb.GPUEndTime - b->cb.GPUStartTime) * 1e3,
+                    (cwick_cb_end(b->cb) - cwick_cb_start(b->cb)) * 1e3,
                     (cwick_metal_now_s() - b->t_submit) * 1e3);
     }
     b->n = 0;

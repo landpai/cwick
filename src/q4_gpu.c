@@ -61,6 +61,7 @@ int      q35m_flush(void);
  * next group's encoding runs while the previous group is still executing; only
  * a consumer that reads the result on the host needs the blocking form. */
 int      q35m_flush_async(void);
+int      q35m_barrier(void);
 int      q35m_sync(void);
 void     q35m_abort(void);
 int q35m_gemv(void *W, size_t woff, uint32_t k, uint32_t cols,
@@ -128,6 +129,105 @@ int q4m_moe_combine(void *y, size_t yoff, void *wts, size_t woff, void *shy,
                     size_t ooff, uint32_t dim, uint32_t topk);
 int q4m_dot(void *x, size_t xoff, void *v, size_t voff, void *out,
             size_t ooff, uint32_t n);
+int q4m_gemv_multi(void *out, size_t ooff, void *x, size_t xoff,
+                   void *w0, size_t w0o, uint32_t c0, size_t o0,
+                   void *w1, size_t w1o, uint32_t c1, size_t o1,
+                   void *w2, size_t w2o, uint32_t c2, size_t o2,
+                   void *w3, size_t w3o, uint32_t c3, size_t o3,
+                   uint32_t k, uint32_t actmask, float divisor);
+int q4m_gemv2_gu(void *w0, size_t w0o, void *w1, size_t w1o,
+                 void *x, size_t xoff, void *out, size_t ooff,
+                 void *shin, size_t shino, void *shgw, size_t shgwo,
+                 void *sgout, size_t sgo, uint32_t k, uint32_t cols,
+                 uint32_t e);
+int q4m_moe_gemv_gu(void *w, size_t woff, void *sc, size_t scoff,
+                    void *ids, size_t idoff, void *x, size_t xoff,
+                    void *out, size_t ooff,
+                    void *wog, size_t wogoff, void *sog, size_t sogoff,
+                    void *wou, size_t wouoff, void *sou, size_t souoff,
+                    uint32_t k, uint32_t cols, uint32_t srows,
+                    uint32_t ncb, uint32_t slots);
+int q4m_hc_combine_rms(void *R, size_t roff, void *out, size_t ooff,
+                       void *blk, size_t boff, void *inj, size_t ioff,
+                       void *w, size_t woff, uint32_t e, uint32_t hc,
+                       uint32_t wstride, float eps);
+int q4m_hc_gate_inj(void *gate, size_t goff, void *xn, size_t xoff,
+                    void *mixed, size_t moff, void *tmp, size_t toff,
+                    void *inj, size_t ioff, uint32_t e, uint32_t hc);
+int q4m_hc_up_gate_inj(void *w, size_t woff, void *x, size_t xoff,
+                       void *xn, size_t xnoff, void *tmp, size_t tmpoff,
+                       void *mixed, size_t moff, void *inj, size_t ioff,
+                       uint32_t k, uint32_t e, uint32_t hc);
+int q4m_gdn_fused(void *S, size_t soff, void *qkv, size_t qoff, void *z,
+                  size_t zoff, void *nw, size_t nwoff, void *ga, size_t gaoff,
+                  void *gb, size_t gboff, void *alog, size_t alooff, void *dtb,
+                  size_t dtboff, void *out, size_t ooff,
+                  uint32_t hk, uint32_t hv, uint32_t key_dim, uint32_t val_dim,
+                  uint32_t group, float eps);
+int q4m_moe_shared_combine(void *shg, size_t shgoff, void *shd, size_t shdoff,
+                           void *mixed, size_t moff, void *shgw, size_t shgwoff,
+                           void *y, size_t yoff, void *wts, size_t wtoff,
+                           void *out, size_t ooff, uint32_t sf, uint32_t e,
+                           uint32_t topk);
+int q4m_conv_l2(void *mix, size_t moff, void *convT, size_t coff,
+                void *st, size_t soff, void *stp, size_t stpoff,
+                void *y, size_t yoff, uint32_t qkv, uint32_t taps,
+                uint32_t nheads, uint32_t qheads, float eps, float qscale);
+int q4m_attn_combine_gate(void *part, size_t po, void *o, size_t oo,
+                          void *qg, size_t qo, uint32_t nchunks,
+                          uint32_t heads, uint32_t hd);
+int q4m_head_gemv16(void *w, size_t woff, void *x, size_t xoff, void *out,
+                    size_t ooff, uint32_t k, uint32_t cols, uint32_t lead);
+int q4m_attn_scores_gqa(void *q, size_t qo, void *kc, size_t ko,
+                        void *s, size_t so, void *sel, size_t seloff,
+                        uint32_t heads, uint32_t hd,
+                        uint32_t kv, uint32_t keys, uint32_t group,
+                        float scale, uint32_t idx);
+int q4m_attn_av_gqa(void *s, size_t so, void *vc, size_t vo,
+                    void *part, size_t po, void *sel, size_t seloff,
+                    uint32_t heads, uint32_t hd,
+                    uint32_t kv, uint32_t keys, uint32_t group,
+                    uint32_t chunk, uint32_t nchunks, uint32_t idx);
+int q4m_attn_flash_short(void *q, size_t qo, void *kc, size_t ko,
+                         void *vc, size_t vo, void *qg, size_t qgo,
+                         void *o, size_t oo, uint32_t heads, uint32_t hd,
+                         uint32_t kv, uint32_t keys, uint32_t group,
+                         float scale);
+int q4m_qsa_qkn(void *qkraw, size_t qkoff, void *qout, size_t qooff,
+                void *qnw, size_t qnoff, void *kc, size_t kcoff,
+                void *cos, size_t co, void *sin, size_t so,
+                uint32_t nq, uint32_t hd, uint32_t rotary, float eps);
+int q4m_qsa_blockkey(void *raw, size_t rawoff, void *blk, size_t blkoff,
+                     void *knw, size_t knoff, void *cos, size_t co,
+                     void *sin, size_t so, uint32_t hd, uint32_t rotary,
+                     uint32_t comp, float eps);
+int q4m_qsa_scores(void *qidx, size_t qioff, void *blk, size_t blkoff,
+                   void *scores, size_t soff, uint32_t nh, uint32_t hd,
+                   uint32_t nblk, float scale);
+int q4m_qsa_topk(void *scores, size_t soff, void *sel, size_t seloff,
+                 uint32_t nblk, uint32_t k, uint32_t bs, uint32_t tail,
+                 uint32_t limit);
+int q4m_qsa_gather(void *sel, size_t seloff, void *kc, size_t kcoff,
+                   void *vc, size_t vcoff, void *kbuf, size_t kboff,
+                   void *vbuf, size_t vboff, uint32_t count, uint32_t kvdim);
+int q4m_ple_gate(void *keyn, size_t koff, void *query, size_t qoff, void *val,
+                 size_t voff, void *gated, size_t goff, uint32_t dim,
+                 uint32_t hc);
+int q4m_ple_conv(void *normed, size_t noff, void *cw, size_t coff, void *hist,
+                 size_t hoff, void *gated, size_t goff, void *R, size_t roff,
+                 uint32_t hd, uint32_t conv, uint32_t dil, uint32_t hrows);
+int q4m_hc_down_silu(void *wd, size_t wdo, void *wi, size_t wio,
+                     void *x, size_t xoff, void *lo, size_t looff,
+                     void *tmp, size_t tmpoff, uint32_t rank, uint32_t hc,
+                     uint32_t k);
+int q4m_moe_shared_combine2(void *shg, size_t shgoff, void *shd, size_t shdoff,
+                            void *mixed, size_t moff, void *shgw, size_t shgwoff,
+                            void *out, size_t ooff, void *dw, size_t dwoff,
+                            void *ds, size_t dsoff, void *ids, size_t idoff,
+                            void *eg, size_t egoff, void *wod, size_t wodo,
+                            void *sod, size_t sodo, void *wts, size_t wtoff,
+                            uint32_t sf, uint32_t e, uint32_t topk,
+                            uint32_t f, uint32_t ncb);
 
 /* ------------------------------------------------------------------ */
 /* gate                                                                */
@@ -148,6 +248,30 @@ int q4_gpu_step_available(void) { return on_off_env("CWICK_Q4_GPU_STEP", 1); }
  * side-by-side run with CWICK_Q4_GPU_STEP=0 can be diffed without a second
  * copy of the model in memory. */
 static int q4g_trace(void) { return on_off_env("CWICK_Q4_GPU_TRACE", 0); }
+
+/* Fused dispatches are the default (they keep the same per-row arithmetic
+ * and cut ~590 launches per step). Any diagnostic that reads an intermediate
+ * buffer between the stages they merge switches back to the separate path, so
+ * every existing A/B keeps working unchanged. CWICK_Q4_GPU_FUSE=0 forces it. */
+static int q4g_fuse_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        v = on_off_env("CWICK_Q4_GPU_FUSE", 1);
+        static const char *const dbg[] = {
+            "CWICK_Q4_GPU_DUMP_STAGE", "CWICK_Q4_GPU_DUMP",
+            "CWICK_Q4_GPU_MIXTRACE", "CWICK_Q4_GPU_NORMTRACE",
+            "CWICK_Q4_GPU_STAGE", "CWICK_Q4_GPU_LAYERTRACE",
+            "CWICK_Q4_GPU_ROUTERCHECK", "CWICK_Q4_GPU_MOECHECK",
+            "CWICK_Q4_GPU_KCHECK", "CWICK_Q4_GPU_HCCPU",
+            "CWICK_Q4_GPU_WONLY", "CWICK_Q4_GPU_WCHECK",
+            "CWICK_Q4_GPU_PROJPROBE", "CWICK_Q4_GPU_CSTPROBE",
+            "CWICK_Q4_GPU_STATE", "CWICK_Q4_STATE_TRACE",
+        };
+        for (size_t i = 0; v && i < sizeof(dbg) / sizeof(dbg[0]); i++)
+            if (getenv(dbg[i])) v = 0;
+    }
+    return v;
+}
 
 /* Defined below; used by the encoding helpers. */
 static int  g_sd_on = -1;
@@ -218,12 +342,14 @@ typedef struct {
     gb lconv, lalog, ldt, lnorm;
     gb ssm, cst;                        /* GDN state */
     gb aq, ak, av, ao, aqn, akn;        /* full attention */
-    gb kc, vc;
+    gb akqk;                            /* QSA indexer projection */
+    gb kc, vc, ic, ibc;                 /* KV + indexer raw/block caches */
     gb router, shg, shu, shd, shgw;     /* MoE dense parts */
     gb guw, gus, dw, ds;                /* expert windows (weights, scales) */
     gb wog, sou;                        /* per-expert byte offsets: gate */
     gb wou, sou2;                       /* ... up */
     gb wod, sod;                        /* ... down */
+    gb pk, pv, pconv, phist;            /* PLE projections, conv, history */
     int ok;
 } q4g_layer;
 
@@ -242,12 +368,17 @@ typedef struct {
     size_t o_mixbase, o_outmix;   /* per-layer mix slots, final mixer */
     size_t o_qkv, o_conv, o_z, o_ga, o_gb, o_decay, o_beta, o_o;
     size_t o_qg, o_q, o_kraw, o_v, o_scores, o_part;
-    size_t o_rlog, o_eg, o_eu, o_ey, o_shg, o_shu, o_shy, o_sgate;
+    size_t o_rlog, o_eg, o_eu, o_ey, o_shg, o_shu, o_shy, o_sgate, o_ple_key, o_ple_keyn, o_ple_query, o_ple_val, o_ple_gated, o_ple_normed;
     size_t o_logits;
+    size_t o_idxqk, o_qidx, o_qsas, o_qsasel, o_qsak, o_qsav;
+    size_t off_ple_kn, off_ple_qn, off_ple_cn;
+    size_t off_idxqn, off_idxkn;
 
     void *buf_ids, *buf_wts, *buf_selmap;
     void *buf_xn;                       /* CPU-computed RMS output, shared */
     float *host_xn;
+    void *buf_ple_emb;                  /* host-gathered n-gram embedding rows */
+    float *host_ple_emb;
     void *buf_normall;                  /* all layer/final norms in one resident buffer */
     float *host_normall;
     size_t off_final_norm;
@@ -412,7 +543,8 @@ static int q4g_bind_layer(q4g_layer *B, q4_layer *L, const q4_config *c,
             !BIND_MAT(B->av, L->attn_v, "attn_v") ||
             !BIND_MAT(B->ao, L->attn_o, "attn_o") ||
             !BIND_VEC(B->aqn, L->attn_q_norm, "attn_q_norm") ||
-            !BIND_VEC(B->akn, L->attn_k_norm, "attn_k_norm"))
+            !BIND_VEC(B->akn, L->attn_k_norm, "attn_k_norm") ||
+            !BIND_MAT(B->akqk, L->idx_qk, "idx_qk"))
             return 0;
     }
 
@@ -454,8 +586,292 @@ static int q4g_bind_layer(q4g_layer *B, q4_layer *L, const q4_config *c,
     B->sou2 = q4g_table(l, 3, (const uint8_t *)L->moe_win[0].s, us, ne, 4u);
     B->wod = q4g_table(l, 4, L->moe_win[2].w, dp, ne, 1u);
     B->sod = q4g_table(l, 5, (const uint8_t *)L->moe_win[2].s, dsx, ne, 4u);
+    if (L->has_ple) {
+        if (!BIND_MAT(B->pk, L->ple_key, "ple_key") ||
+            !BIND_MAT(B->pv, L->ple_value, "ple_value") ||
+            !BIND_VEC(B->pconv, L->ple_conv, "ple_conv"))
+            return 0;
+        const size_t hist_bytes = (size_t)9 * (size_t)HD * sizeof(float);
+        if (!q4g_bind_state(G.m->ple_hist, hist_bytes, &B->phist, "ple_hist"))
+            return 0;
+    }
     B->ok = 1;
     return 1;
+}
+
+static int q4_qsa_valid(const q4_config *c);
+
+/* Kernel-level self-test for the QSA path: drives q4_qsa_qkn, blockkey,
+ * scores, topk and gather on synthetic data and compares each against a scalar
+ * reference written from the reference implementation's formulas. Run with
+ * CWICK_Q4_QSA_CHECK=1; it overwrites one layer's index/KV state and block 0..7
+ * raw rows, which the first prefill rewrites anyway. */
+static void q4g_qsa_ref_rope(float *v, int rd, const float *cos,
+                             const float *sin) {
+    int half = rd / 2;
+    for (int i = 0; i < half; i++) {
+        float a = v[i], b = v[i + half];
+        v[i] = a * cos[i] - b * sin[i];
+        v[i + half] = a * sin[i] + b * cos[i];
+    }
+}
+
+static void q4g_qsa_selftest(q4_model *m) {
+    const q4_config *c = &m->cfg;
+    int lf = -1;
+    for (int l = 0; l < c->n_layers; l++)
+        if (!c->is_linear[l]) { lf = l; break; }
+    if (lf < 0 || !q4_qsa_valid(c)) {
+        fprintf(stderr, "q4g: QSA selftest skipped (no full layer / shape)\n");
+        return;
+    }
+    q4g_layer *B = &G.lay[lf];
+    const int idim = c->index_head_dim, nh = c->index_heads;
+    const int rd = c->rotary_dim, half = rd / 2;
+    const float eps = c->rms_eps;
+    float *qw = G.host_normall + G.off_idxqn + (size_t)lf * idim;
+    float *kw = G.host_normall + G.off_idxkn + (size_t)lf * idim;
+    int fails = 0;
+    /* The test runs lazily at the first decode step, after prefill has built
+     * the real state. Back up every row it overwrites and put them back so a
+     * check run cannot change the generation it was attached to. */
+    const int nblk_chk = 600, bs_chk = 4, tail_chk = 2;
+    const int limit_chk = nblk_chk * bs_chk + tail_chk;
+    const int kvdim_chk = c->n_kv_heads * c->head_dim;
+    float *save_raw = (float *)malloc((size_t)(9) * (size_t)idim * sizeof(float));
+    float *save_blk = (float *)malloc((size_t)2 * (size_t)idim * sizeof(float));
+    float *save_k = (float *)malloc((size_t)limit_chk * (size_t)kvdim_chk * sizeof(float));
+    float *save_v = (float *)malloc((size_t)limit_chk * (size_t)kvdim_chk * sizeof(float));
+    if (!save_raw || !save_blk || !save_k || !save_v) {
+        free(save_raw); free(save_blk); free(save_k); free(save_v);
+        return;
+    }
+    for (int j = 0; j < 8; j++)
+        memcpy(save_raw + (size_t)j * idim,
+               m->idxcache[lf] + (size_t)j * idim, (size_t)idim * sizeof(float));
+    memcpy(save_raw + (size_t)8 * idim,
+           m->idxcache[lf] + (size_t)200 * idim, (size_t)idim * sizeof(float));
+    memcpy(save_blk, m->idxblk[lf], (size_t)2 * (size_t)idim * sizeof(float));
+    memcpy(save_k, m->kcache[lf], (size_t)limit_chk * (size_t)kvdim_chk * sizeof(float));
+    memcpy(save_v, m->vcache[lf], (size_t)limit_chk * (size_t)kvdim_chk * sizeof(float));
+
+    /* qkn at pos 200: random q/[raw key], norm+rope check and the verbatim
+     * raw-key store. */
+    const int qpos = 200;
+    float qsrc[4 * 128], ksrc[128];
+    for (int i = 0; i < nh * idim; i++)
+        qsrc[i] = sinf(0.013f * (float)(i + 1)) * 1.7f;
+    for (int i = 0; i < idim; i++)
+        ksrc[i] = cosf(0.017f * (float)(i + 3)) * 0.9f;
+    memcpy(G.host + G.o_idxqk, qsrc, sizeof(qsrc));
+    memcpy(G.host + G.o_idxqk + nh * idim, ksrc, sizeof(ksrc));
+    const size_t qn_off = BOFF((size_t)G.off_idxqn + (size_t)lf * idim);
+    const size_t kn_off = BOFF((size_t)G.off_idxkn + (size_t)lf * idim);
+    const size_t qrow = (size_t)qpos * (size_t)idim * sizeof(float);
+    const size_t qroff = (size_t)qpos * G.rope_half * sizeof(float);
+    if (!q35m_begin() ||
+        !q4m_qsa_qkn(G.arena, BOFF(G.o_idxqk), G.arena, BOFF(G.o_qidx),
+                     G.buf_normall, qn_off, B->ic.b, B->ic.o + qrow,
+                     G.rope_cos.b, G.rope_cos.o + qroff, G.rope_sin.b,
+                     G.rope_sin.o + qroff, (uint32_t)nh, (uint32_t)idim,
+                     (uint32_t)rd, eps) || !q35m_flush()) {
+        fprintf(stderr, "q4g: QSA selftest qkn dispatch failed\n");
+        return;
+    }
+    double qerr = 0, kerr = 0;
+    for (int h = 0; h < nh; h++) {
+        float ref[128];
+        for (int d = 0; d < idim; d++) ref[d] = qsrc[h * idim + d];
+        double ss = 0;
+        for (int d = 0; d < idim; d++) ss += (double)ref[d] * ref[d];
+        float r = (float)(1.0 / sqrt(ss / idim + eps));
+        for (int d = 0; d < idim; d++)
+            ref[d] = ref[d] * r * (1.0f + qw[d]);
+        q4g_qsa_ref_rope(ref, rd, m->rope_cos + (size_t)qpos * half,
+                         m->rope_sin + (size_t)qpos * half);
+        for (int d = 0; d < idim; d++) {
+            double e = fabs((double)G.host[G.o_qidx + h * idim + d] - ref[d]);
+            if (e > qerr) qerr = e;
+        }
+    }
+    for (int d = 0; d < idim; d++)
+        kerr = fmax(kerr, fabs((double)m->idxcache[lf][(size_t)qpos * idim + d] -
+                               (double)ksrc[d]));
+    if (qerr > 2e-5 || kerr > 0.0) {
+        fprintf(stderr, "q4g: QSA selftest qkn FAIL qerr %.3g kerr %.3g\n",
+                qerr, kerr);
+        fails++;
+    } else {
+        fprintf(stderr, "q4g: QSA selftest qkn ok (qerr %.2g)\n", qerr);
+    }
+
+    /* Block keys: fill eight raw rows (two blocks), build block 0 and 1. */
+    for (int p = 0; p < 8; p++)
+        for (int d = 0; d < idim; d++)
+            m->idxcache[lf][(size_t)p * idim + d] =
+                sinf(0.031f * (float)(p * idim + d + 1)) * 1.1f;
+    if (!q35m_begin()) return;
+    for (int b = 0; b < 2; b++) {
+        const size_t r0 = (size_t)(b * 4) * idim * sizeof(float);
+        const size_t boff = (size_t)b * idim * sizeof(float);
+        const size_t broff = (size_t)(b * 4) * G.rope_half * sizeof(float);
+        if (!q4m_qsa_blockkey(B->ic.b, B->ic.o + r0, B->ibc.b, B->ibc.o + boff,
+                              G.buf_normall, kn_off, G.rope_cos.b,
+                              G.rope_cos.o + broff, G.rope_sin.b,
+                              G.rope_sin.o + broff, (uint32_t)idim,
+                              (uint32_t)rd, 4u, eps)) {
+            fprintf(stderr, "q4g: QSA selftest blockkey dispatch failed\n");
+            return;
+        }
+    }
+    if (!q35m_flush()) return;
+    double bkerr = 0;
+    for (int b = 0; b < 2; b++) {
+        float ref[128];
+        for (int d = 0; d < idim; d++) {
+            double s = 0;
+            for (int j = 0; j < 4; j++)
+                s += m->idxcache[lf][(size_t)(b * 4 + j) * idim + d];
+            ref[d] = (float)(s / 4.0);
+        }
+        double ss = 0;
+        for (int d = 0; d < idim; d++) ss += (double)ref[d] * ref[d];
+        float r = (float)(1.0 / sqrt(ss / idim + eps));
+        for (int d = 0; d < idim; d++) ref[d] = ref[d] * r * (1.0f + kw[d]);
+        q4g_qsa_ref_rope(ref, rd, m->rope_cos + (size_t)(b * 4) * half,
+                         m->rope_sin + (size_t)(b * 4) * half);
+        for (int d = 0; d < idim; d++)
+            bkerr = fmax(bkerr, fabs((double)m->idxblk[lf][(size_t)b * idim + d] -
+                                     (double)ref[d]));
+    }
+    if (bkerr > 2e-5) {
+        fprintf(stderr, "q4g: QSA selftest blockkey FAIL %.3g\n", bkerr);
+        fails++;
+    } else {
+        fprintf(stderr, "q4g: QSA selftest blockkey ok (err %.2g)\n", bkerr);
+    }
+
+    /* Scores over the two blocks with the qidx from the qkn test. */
+    if (!q35m_begin() ||
+        !q4m_qsa_scores(G.arena, BOFF(G.o_qidx), B->ibc.b, B->ibc.o,
+                        G.arena, BOFF(G.o_qsas), (uint32_t)nh, (uint32_t)idim,
+                        2u, 1.0f / sqrtf((float)idim)) || !q35m_flush()) {
+        fprintf(stderr, "q4g: QSA selftest scores dispatch failed\n");
+        return;
+    }
+    double scerr = 0;
+    for (int b = 0; b < 2; b++) {
+        double tot = 0;
+        for (int h = 0; h < nh; h++) {
+            double dot = 0;
+            for (int d = 0; d < idim; d++)
+                dot += (double)G.host[G.o_qidx + h * idim + d] *
+                       (double)m->idxblk[lf][(size_t)b * idim + d];
+            if (dot > 0) tot += dot;
+        }
+        tot /= sqrt((double)idim);
+        scerr = fmax(scerr, fabs((double)G.host[G.o_qsas + b] - tot));
+    }
+    if (scerr > 1e-4) {
+        fprintf(stderr, "q4g: QSA selftest scores FAIL %.3g\n", scerr);
+        fails++;
+    } else {
+        fprintf(stderr, "q4g: QSA selftest scores ok (err %.2g)\n", scerr);
+    }
+
+    /* Top-k over 600 synthetic scores (duplicates included). */
+    const int nblk = 600, kblk = 512, bs = 4, tail = 2;
+    const int limit = nblk * bs + tail;
+    float *hs = G.host + G.o_qsas;
+    int *sel = (int *)(G.host + G.o_qsasel);
+    for (int i = 0; i < nblk; i++) hs[i] = (float)((i * 37 + 11) % 613) / 10.0f;
+    float sorted[600];
+    memcpy(sorted, hs, sizeof(sorted));
+    for (int i = 1; i < nblk; i++)
+        for (int j = i; j > 0 && sorted[j] > sorted[j - 1]; j--) {
+            float t = sorted[j];
+            sorted[j] = sorted[j - 1];
+            sorted[j - 1] = t;
+        }
+    const float T = sorted[kblk - 1];
+    int cnt_gt = 0;
+    for (int i = 0; i < nblk; i++) if (hs[i] > T) cnt_gt++;
+    if (!q35m_begin() ||
+        !q4m_qsa_topk(G.arena, BOFF(G.o_qsas), G.arena, BOFF(G.o_qsasel),
+                      (uint32_t)nblk, (uint32_t)kblk, (uint32_t)bs,
+                      (uint32_t)tail, (uint32_t)limit) || !q35m_flush()) {
+        fprintf(stderr, "q4g: QSA selftest topk dispatch failed\n");
+        return;
+    }
+    int seen[600];
+    memset(seen, 0, sizeof(seen));
+    int sgt = 0, bad = 0, uniq = 0;
+    for (int slot = 0; slot < kblk; slot++) {
+        int b = sel[slot * bs] / bs;
+        if (b < 0 || b >= nblk) { bad++; continue; }
+        for (int j = 0; j < bs; j++)
+            if (sel[slot * bs + j] != b * bs + j) bad++;
+        if (!seen[b]) { seen[b] = 1; uniq++; }
+        if (hs[b] > T) sgt++;
+        if (hs[b] < T) bad++;
+    }
+    if (sel[kblk * bs] != nblk * bs || sel[kblk * bs + 1] != nblk * bs + 1)
+        bad++;
+    if (bad || uniq != kblk || sgt != cnt_gt) {
+        fprintf(stderr, "q4g: QSA selftest topk FAIL bad=%d uniq=%d sgt=%d "
+                        "exp_gt=%d T=%.2f\n", bad, uniq, sgt, cnt_gt, T);
+        fails++;
+    } else {
+        fprintf(stderr, "q4g: QSA selftest topk ok (gt=%d tail ok)\n", sgt);
+    }
+
+    /* Gather selected rows from synthetic K/V caches. */
+    const int kvdim = c->n_kv_heads * c->head_dim;
+    const int selcount = kblk * bs + tail;
+    for (int p = 0; p < limit; p++)
+        for (int d = 0; d < kvdim; d++) {
+            m->kcache[lf][(size_t)p * kvdim + d] =
+                (float)p + 0.001f * (float)d;
+            m->vcache[lf][(size_t)p * kvdim + d] =
+                -(float)p - 0.001f * (float)d;
+        }
+    if (!q35m_begin() ||
+        !q4m_qsa_gather(G.arena, BOFF(G.o_qsasel), B->kc.b, B->kc.o,
+                        B->vc.b, B->vc.o, G.arena, BOFF(G.o_qsak), G.arena,
+                        BOFF(G.o_qsav), (uint32_t)selcount,
+                        (uint32_t)kvdim) || !q35m_flush()) {
+        fprintf(stderr, "q4g: QSA selftest gather dispatch failed\n");
+        return;
+    }
+    double gerr = 0;
+    for (int r = 0; r < selcount; r++) {
+        int p = sel[r];
+        for (int d = 0; d < kvdim; d++) {
+            gerr = fmax(gerr,
+                        fabs((double)G.host[G.o_qsak + (size_t)r * kvdim + d] -
+                             (double)m->kcache[lf][(size_t)p * kvdim + d]));
+            gerr = fmax(gerr,
+                        fabs((double)G.host[G.o_qsav + (size_t)r * kvdim + d] -
+                             (double)m->vcache[lf][(size_t)p * kvdim + d]));
+        }
+    }
+    if (gerr > 0.0) {
+        fprintf(stderr, "q4g: QSA selftest gather FAIL %.3g\n", gerr);
+        fails++;
+    } else {
+        fprintf(stderr, "q4g: QSA selftest gather ok (%d rows)\n", selcount);
+    }
+    fprintf(stderr, "q4g: QSA selftest %s\n", fails ? "FAILED" : "PASS");
+    fflush(stderr);
+    for (int j = 0; j < 8; j++)
+        memcpy(m->idxcache[lf] + (size_t)j * idim,
+               save_raw + (size_t)j * idim, (size_t)idim * sizeof(float));
+    memcpy(m->idxcache[lf] + (size_t)200 * idim,
+           save_raw + (size_t)8 * idim, (size_t)idim * sizeof(float));
+    memcpy(m->idxblk[lf], save_blk, (size_t)2 * (size_t)idim * sizeof(float));
+    memcpy(m->kcache[lf], save_k, (size_t)limit_chk * (size_t)kvdim_chk * sizeof(float));
+    memcpy(m->vcache[lf], save_v, (size_t)limit_chk * (size_t)kvdim_chk * sizeof(float));
+    free(save_raw); free(save_blk); free(save_k); free(save_v);
 }
 
 int q4_gpu_open(q4_model *m) {
@@ -520,6 +936,18 @@ int q4_gpu_open(q4_model *m) {
     G.o_v = q4g_alloc((size_t)kvdim);
     G.o_scores = q4g_alloc((size_t)H * (size_t)c->max_seq);
     G.o_part = q4g_alloc((size_t)64 * (size_t)H * (size_t)HDa);
+    {
+        const int idim = c->index_head_dim > 0 ? c->index_head_dim : 128;
+        const int comp = c->index_compress > 0 ? c->index_compress : 4;
+        const int ibudget = c->index_budget > 0 ? c->index_budget : 2048;
+        G.o_idxqk = q4g_alloc((size_t)(c->index_heads + c->index_kv_heads) *
+                              (size_t)idim);
+        G.o_qidx = q4g_alloc((size_t)c->index_heads * (size_t)idim);
+        G.o_qsas = q4g_alloc((size_t)(c->max_seq / comp) + 8u);
+        G.o_qsasel = q4g_alloc((size_t)(ibudget + comp + 8));
+        G.o_qsak = q4g_alloc((size_t)(ibudget + comp) * (size_t)kvdim);
+        G.o_qsav = q4g_alloc((size_t)(ibudget + comp) * (size_t)kvdim);
+    }
     G.o_rlog = q4g_alloc((size_t)NE);
     G.o_eg = q4g_alloc((size_t)K * (size_t)F);
     G.o_eu = q4g_alloc((size_t)K * (size_t)F);
@@ -528,6 +956,12 @@ int q4_gpu_open(q4_model *m) {
     G.o_shu = q4g_alloc((size_t)SF);
     G.o_shy = q4g_alloc((size_t)E);
     G.o_sgate = q4g_alloc((size_t)1);
+    G.o_ple_key = q4g_alloc((size_t)HD);
+    G.o_ple_keyn = q4g_alloc((size_t)HD);
+    G.o_ple_query = q4g_alloc((size_t)HD);
+    G.o_ple_val = q4g_alloc((size_t)E);
+    G.o_ple_gated = q4g_alloc((size_t)HD);
+    G.o_ple_normed = q4g_alloc((size_t)HD);
     G.o_logits = q4g_alloc((size_t)c->vocab);
     G.a_cap = G.a_top;
 
@@ -549,15 +983,28 @@ int q4_gpu_open(q4_model *m) {
     G.buf_wts = q35m_alloc((size_t)K * sizeof(float), 1, &wts_host);
     G.buf_selmap = q35m_alloc((size_t)NE * sizeof(int32_t), 1, NULL);
     G.buf_xn = q35m_alloc(BOFF((size_t)HD), 1, (void **)&G.host_xn);
+    G.buf_ple_emb = q35m_alloc(BOFF((size_t)E), 1, (void **)&G.host_ple_emb);
     if (!G.buf_ids || !G.buf_wts || !G.buf_selmap ||
-        !G.buf_xn || !G.host_xn) return 0;
+        !G.buf_xn || !G.host_xn || !G.buf_ple_emb || !G.host_ple_emb) return 0;
     /* Small copied norm buffers lose their contents between command buffers.
      * One combined >1 MiB allocation stays in the residency set and keeps the
      * exact same host bytes the CPU path uses. */
     G.n_lay = c->n_layers;
     G.off_final_norm = (size_t)2 * (size_t)HD * (size_t)G.n_lay;
     {
-        const size_t nn = G.off_final_norm + (size_t)HD;
+        int plel = -1;
+        for (int l = 0; l < G.n_lay; l++)
+            if (m->layers[l].has_ple) { plel = l; break; }
+        size_t nn = G.off_final_norm + (size_t)HD;
+        if (plel >= 0) {
+            G.off_ple_kn = nn; nn += (size_t)HD;
+            G.off_ple_qn = nn; nn += (size_t)HD;
+            G.off_ple_cn = nn; nn += (size_t)HD;
+        }
+        const size_t idim = (size_t)(c->index_head_dim > 0
+                                         ? c->index_head_dim : 128);
+        G.off_idxqn = nn; nn += (size_t)G.n_lay * idim;
+        G.off_idxkn = nn; nn += (size_t)G.n_lay * idim;
         void *h = NULL;
         G.buf_normall = q35m_alloc(BOFF(nn), 1, &h);
         if (!G.buf_normall || !h) return 0;
@@ -570,6 +1017,27 @@ int q4_gpu_open(q4_model *m) {
         }
         memcpy(G.host_normall + G.off_final_norm, m->final_norm.v,
                (size_t)HD * sizeof(float));
+        if (plel >= 0) {
+            memcpy(G.host_normall + G.off_ple_kn,
+                   m->layers[plel].ple_key_norm.v, (size_t)HD * sizeof(float));
+            memcpy(G.host_normall + G.off_ple_qn,
+                   m->layers[plel].ple_query_norm.v, (size_t)HD * sizeof(float));
+            memcpy(G.host_normall + G.off_ple_cn,
+                   m->layers[plel].ple_conv_norm.v, (size_t)HD * sizeof(float));
+        }
+        memset(G.host_normall + G.off_idxqn, 0,
+               (size_t)2 * (size_t)G.n_lay * idim * sizeof(float));
+        for (int l = 0; l < G.n_lay; l++) {
+            q4_layer *L = &m->layers[l];
+            if (!L->is_linear && L->idx_q_norm.v &&
+                L->idx_q_norm.n == (int)idim)
+                memcpy(G.host_normall + G.off_idxqn + (size_t)l * idim,
+                       L->idx_q_norm.v, idim * sizeof(float));
+            if (!L->is_linear && L->idx_k_norm.v &&
+                L->idx_k_norm.n == (int)idim)
+                memcpy(G.host_normall + G.off_idxkn + (size_t)l * idim,
+                       L->idx_k_norm.v, idim * sizeof(float));
+        }
     }
     G.ids_host = (int32_t *)ids_host;
     G.wts_host = (float *)wts_host;
@@ -630,10 +1098,23 @@ int q4_gpu_open(q4_model *m) {
             if (!q4g_bind_state(m->kcache[l], kv_bytes, &G.lay[l].kc, "kcache") ||
                 !q4g_bind_state(m->vcache[l], kv_bytes, &G.lay[l].vc, "vcache"))
                 return 0;
+            const int comp = c->index_compress > 0 ? c->index_compress : 4;
+            const size_t idim = (size_t)(c->index_head_dim > 0
+                                             ? c->index_head_dim : 128);
+            const size_t ic_bytes = (size_t)c->max_seq * idim * sizeof(float);
+            const size_t ib_bytes = ((size_t)(c->max_seq / comp) + 2u) * idim *
+                                    sizeof(float);
+            if (!m->idxcache[l] || !m->idxblk[l] ||
+                !q4g_bind_state(m->idxcache[l], ic_bytes, &G.lay[l].ic,
+                                "idxcache") ||
+                !q4g_bind_state(m->idxblk[l], ib_bytes, &G.lay[l].ibc,
+                                "idxblk"))
+                return 0;
         }
     }
 
     G.ready = 1;
+    if (getenv("CWICK_Q4_QSA_CHECK")) q4g_qsa_selftest(m);
     if (getenv("CWICK_Q4_GPU_RMSTEST")) {
         float *x = G.host + G.o_R;
         float *y = G.host + G.o_xn;
@@ -730,7 +1211,7 @@ void q4_gpu_close(void) {
 /* ------------------------------------------------------------------ */
 static int enc_hc_mix(const q4g_layer *B, const gb *norm, const gb *down,
                       const gb *up, const gb *injw, size_t o_xn, size_t o_mixed,
-                      const q4_config *c) {
+                      const q4_config *c, int fuse_prev) {
     const int E = c->dim, HC = c->hc_count, HD = E * HC, RANK = c->hc_lowrank;
     if (getenv("CWICK_Q4_GPU_MIXTRACE")) {
         /* Reading G.host without landing the buffer only shows the last host
@@ -803,6 +1284,47 @@ static int enc_hc_mix(const q4g_layer *B, const gb *norm, const gb *down,
     float *xn_host = G.host + o_xn;
     const size_t norm_off = BOFF(((size_t)g_cur_layer * 2u +
                                   (norm == &B->hc_fn ? 1u : 0u)) * (size_t)HD);
+    if (q4g_fuse_on()) {
+        if (fuse_prev) {
+            if (!q4m_hc_combine_rms(G.arena, BOFF(G.o_R), G.arena, BOFF(o_xn),
+                                    G.arena, BOFF(G.o_blk), G.arena,
+                                    BOFF(G.o_inj), G.buf_normall, norm_off,
+                                    (uint32_t)E, (uint32_t)HC, (uint32_t)E,
+                                    c->rms_eps))
+                return 0;
+        } else if (!q4m_hc_rms(G.arena, BOFF(G.o_R), G.buf_normall, norm_off,
+                               G.arena, BOFF(o_xn), (uint32_t)E, (uint32_t)E,
+                               c->rms_eps, (uint32_t)HC))
+            return 0;
+        if (getenv("CWICK_Q4_NO_HCDOWN") ||
+            !q4m_hc_down_silu(down->b, down->o, injw->b, injw->o,
+                              G.arena, BOFF(o_xn), G.arena, BOFF(G.o_lo),
+                              G.arena, BOFF(G.o_tmp), (uint32_t)RANK,
+                              (uint32_t)HC, (uint32_t)HD)) {
+            if (!q4m_gemv_multi(G.arena, 0, G.arena, BOFF(o_xn),
+                                down->b, down->o, (uint32_t)RANK,
+                                BOFF(G.o_lo), injw->b, injw->o, (uint32_t)HC,
+                                BOFF(G.o_tmp), NULL, 0, 0, 0, NULL, 0, 0, 0,
+                                (uint32_t)HD, 1u, (float)HC))
+                return 0;
+        }
+        if (getenv("CWICK_Q4_NO_UGI")) {
+            if (!q35m_gemv(up->b, up->o, (uint32_t)RANK, (uint32_t)HD,
+                           G.arena, BOFF(G.o_lo), G.arena, BOFF(G.o_gate)))
+                return 0;
+            if (!q4m_hc_gate_inj(G.arena, BOFF(G.o_gate), G.arena,
+                                 BOFF(o_xn), G.arena, BOFF(o_mixed), G.arena,
+                                 BOFF(G.o_tmp), G.arena, BOFF(G.o_inj),
+                                 (uint32_t)E, (uint32_t)HC))
+                return 0;
+        } else if (!q4m_hc_up_gate_inj(up->b, up->o, G.arena, BOFF(G.o_lo),
+                                       G.arena, BOFF(o_xn), G.arena,
+                                       BOFF(G.o_tmp), G.arena, BOFF(o_mixed),
+                                       G.arena, BOFF(G.o_inj), (uint32_t)RANK,
+                                       (uint32_t)E, (uint32_t)HC))
+            return 0;
+        return 1;
+    }
     if (getenv("CWICK_Q4_GPU_HCCPU")) {
         const float *x = G.host + G.o_R;
         const float *w = (const float *)norm->host;
@@ -945,44 +1467,78 @@ static int enc_linear(const q4g_layer *B, const q4_config *c, int64_t pos) {
 
     if (!q4g_wcheck(G.dbg_m, "lin-pre-proj")) return 0;
     q4g_projprobe("pre-proj");
-    if (!q35m_gemv(B->lqkv.b, B->lqkv.o, (uint32_t)D, (uint32_t)qkv,
-                   G.arena, BOFF(G.o_mixed), G.arena, BOFF(G.o_qkv)))
-        return 0;
-    if (!q35m_gemv(B->lz.b, B->lz.o, (uint32_t)D, (uint32_t)vd,
-                   G.arena, BOFF(G.o_mixed), G.arena, BOFF(G.o_z)))
-        return 0;
-    if (!q35m_gemv(B->la.b, B->la.o, (uint32_t)D, (uint32_t)HV,
-                   G.arena, BOFF(G.o_mixed), G.arena, BOFF(G.o_ga)))
-        return 0;
-    if (!q35m_gemv(B->lb.b, B->lb.o, (uint32_t)D, (uint32_t)HV,
-                   G.arena, BOFF(G.o_mixed), G.arena, BOFF(G.o_gb)))
-        return 0;
+    if (q4g_fuse_on()) {
+        if (!getenv("CWICK_Q4_GPU_SKIPPROJ") &&
+            !q4m_gemv_multi(G.arena, 0, G.arena, BOFF(G.o_mixed),
+                            B->lqkv.b, B->lqkv.o, (uint32_t)qkv,
+                            BOFF(G.o_qkv),
+                            B->lz.b, B->lz.o, (uint32_t)vd, BOFF(G.o_z),
+                            B->la.b, B->la.o, (uint32_t)HV, BOFF(G.o_ga),
+                            B->lb.b, B->lb.o, (uint32_t)HV, BOFF(G.o_gb),
+                            (uint32_t)D, 0u, 1.0f))
+            return 0;
+    } else {
+        if (!q35m_gemv(B->lqkv.b, B->lqkv.o, (uint32_t)D, (uint32_t)qkv,
+                       G.arena, BOFF(G.o_mixed), G.arena, BOFF(G.o_qkv)))
+            return 0;
+        if (!q35m_gemv(B->lz.b, B->lz.o, (uint32_t)D, (uint32_t)vd,
+                       G.arena, BOFF(G.o_mixed), G.arena, BOFF(G.o_z)))
+            return 0;
+        if (!q35m_gemv(B->la.b, B->la.o, (uint32_t)D, (uint32_t)HV,
+                       G.arena, BOFF(G.o_mixed), G.arena, BOFF(G.o_ga)))
+            return 0;
+        if (!q35m_gemv(B->lb.b, B->lb.o, (uint32_t)D, (uint32_t)HV,
+                       G.arena, BOFF(G.o_mixed), G.arena, BOFF(G.o_gb)))
+            return 0;
+    }
     if (!q4g_wcheck(G.dbg_m, "lin-pre-conv")) return 0;
     /* conv + SiLU, and the sliding window advances in place. The state is
      * bound at its own allocation, which q4_model sizes at conv_kernel rows so
      * that this kernel's redundant last row stays inside it. */
-    if (!q35m_conv_silu(G.arena, BOFF(G.o_qkv), B->lconv.b, B->lconv.o,
-                        B->cst.b, B->cst.o, B->cst.b, B->cst.o,
-                        G.arena, BOFF(G.o_conv), (uint32_t)qkv,
-                        (uint32_t)c->conv_kernel))
-        return 0;
-    if (!q4g_wcheck(G.dbg_m, "lin-post-conv")) return 0;
-    if (!q4m_l2norm(G.arena, BOFF(G.o_conv), (uint32_t)HK, c->l2_eps,
-                    1.0f / sqrtf((float)dk), (uint32_t)(2 * HK)))
-        return 0;
-    if (!q4g_wcheck(G.dbg_m, "lin-post-l2")) return 0;
-    if (!q35m_gdn_gates(G.arena, BOFF(G.o_ga), G.arena, BOFF(G.o_gb),
-                        B->lalog.b, B->lalog.o, B->ldt.b, B->ldt.o,
-                        G.arena, BOFF(G.o_decay), G.arena, BOFF(G.o_beta),
-                        (uint32_t)HV))
-        return 0;
-    if (!q4g_wcheck(G.dbg_m, "lin-post-gates")) return 0;
-    if (!q4m_gdn(B->ssm.b, B->ssm.o, G.arena, BOFF(G.o_conv), G.arena,
-                 BOFF(G.o_z), B->lnorm.b, B->lnorm.o, G.arena, BOFF(G.o_decay),
-                 G.arena, BOFF(G.o_beta), G.arena, BOFF(G.o_o), (uint32_t)dk,
-                 (uint32_t)dv, (uint32_t)kd, (uint32_t)vd,
-                 (uint32_t)(HV / HK), c->rms_eps))
-        return 0;
+    if (q4g_fuse_on() && !getenv("CWICK_Q4_NO_CONVL2")) {
+        if (!q4m_conv_l2(G.arena, BOFF(G.o_qkv), B->lconv.b, B->lconv.o,
+                         B->cst.b, B->cst.o, B->cst.b, B->cst.o,
+                         G.arena, BOFF(G.o_conv), (uint32_t)qkv,
+                         (uint32_t)c->conv_kernel, (uint32_t)(2 * HK),
+                         (uint32_t)HK, c->l2_eps,
+                         1.0f / sqrtf((float)dk)))
+            return 0;
+    } else {
+        if (!q35m_conv_silu(G.arena, BOFF(G.o_qkv), B->lconv.b, B->lconv.o,
+                            B->cst.b, B->cst.o, B->cst.b, B->cst.o,
+                            G.arena, BOFF(G.o_conv), (uint32_t)qkv,
+                            (uint32_t)c->conv_kernel))
+            return 0;
+        if (!q4g_wcheck(G.dbg_m, "lin-post-conv")) return 0;
+        if (!q4m_l2norm(G.arena, BOFF(G.o_conv), (uint32_t)HK, c->l2_eps,
+                        1.0f / sqrtf((float)dk), (uint32_t)(2 * HK)))
+            return 0;
+        if (!q4g_wcheck(G.dbg_m, "lin-post-l2")) return 0;
+    }
+    if (q4g_fuse_on() && !getenv("CWICK_Q4_NO_GDNF") &&
+        !getenv("CWICK_Q4_GPU_SKIPGDN")) {
+        if (!q4m_gdn_fused(B->ssm.b, B->ssm.o, G.arena, BOFF(G.o_conv),
+                           G.arena, BOFF(G.o_z), B->lnorm.b, B->lnorm.o,
+                           G.arena, BOFF(G.o_ga), G.arena, BOFF(G.o_gb),
+                           B->lalog.b, B->lalog.o, B->ldt.b, B->ldt.o,
+                           G.arena, BOFF(G.o_o), (uint32_t)dk, (uint32_t)dv,
+                           (uint32_t)kd, (uint32_t)vd,
+                           (uint32_t)(HV / HK), c->rms_eps))
+            return 0;
+    } else {
+        if (!q35m_gdn_gates(G.arena, BOFF(G.o_ga), G.arena, BOFF(G.o_gb),
+                            B->lalog.b, B->lalog.o, B->ldt.b, B->ldt.o,
+                            G.arena, BOFF(G.o_decay), G.arena, BOFF(G.o_beta),
+                            (uint32_t)HV))
+            return 0;
+        if (!q4g_wcheck(G.dbg_m, "lin-post-gates")) return 0;
+        if (!q4m_gdn(B->ssm.b, B->ssm.o, G.arena, BOFF(G.o_conv), G.arena,
+                     BOFF(G.o_z), B->lnorm.b, B->lnorm.o, G.arena,
+                     BOFF(G.o_decay), G.arena, BOFF(G.o_beta), G.arena,
+                     BOFF(G.o_o), (uint32_t)dk, (uint32_t)dv, (uint32_t)kd,
+                     (uint32_t)vd, (uint32_t)(HV / HK), c->rms_eps))
+            return 0;
+    }
     if (!q4g_wcheck(G.dbg_m, "lin-post-gdn")) return 0;
     if (!q35m_gemv(B->lo.b, B->lo.o, (uint32_t)vd, (uint32_t)D,
                    G.arena, BOFF(G.o_o), G.arena, BOFF(G.o_blk)))
@@ -990,25 +1546,48 @@ static int enc_linear(const q4g_layer *B, const q4_config *c, int64_t pos) {
     return 1;
 }
 
+/* QSA block-sparse decode: the checkpoint ships an indexer per full-attention
+ * layer (4 query heads + 1 key head, head_dim 128) that selects at most
+ * index_budget/compress blocks of `compress` tokens. Selection is exact top-k
+ * as in the reference implementation; when the whole history fits in the
+ * budget (the same condition as "all complete blocks selected") the dense path
+ * is kept, so short contexts are byte-identical to it. CWICK_Q4_QSA=0 forces
+ * the dense path for an A/B. */
+static int q4_qsa_on(void) { return on_off_env("CWICK_Q4_QSA", 1); }
+static int q4_qsa_valid(const q4_config *c) {
+    return c->index_heads == 4 && c->index_head_dim == 128 &&
+           c->index_kv_heads == 1 && c->index_compress == 4 &&
+           c->index_budget > 0 && (c->index_budget % c->index_compress) == 0;
+}
+
 static int enc_full(const q4g_layer *B, const q4_config *c, int64_t pos) {
     const int D = c->dim, H = c->n_heads, KVH = c->n_kv_heads;
     const int HD = c->head_dim, RD = c->rotary_dim;
     const int qdim = H * HD, kvdim = KVH * HD;
     const uint32_t keys = (uint32_t)(pos + 1);
-    uint32_t chunk = 256u, nchunks;
-    if (keys < chunk) chunk = keys;
-    nchunks = (keys + chunk - 1u) / chunk;
-    if (nchunks > 64u) { nchunks = 64u; chunk = (keys + 63u) / 64u; }
 
-    if (!q35m_gemv(B->aq.b, B->aq.o, (uint32_t)D, (uint32_t)(2 * qdim),
-                   G.arena, BOFF(G.o_mixed), G.arena, BOFF(G.o_qg)))
-        return 0;
-    if (!q35m_gemv(B->ak.b, B->ak.o, (uint32_t)D, (uint32_t)kvdim,
-                   G.arena, BOFF(G.o_mixed), G.arena, BOFF(G.o_kraw)))
-        return 0;
-    if (!q35m_gemv(B->av.b, B->av.o, (uint32_t)D, (uint32_t)kvdim,
-                   G.arena, BOFF(G.o_mixed), G.arena, BOFF(G.o_v)))
-        return 0;
+    if (q4g_fuse_on()) {
+        if (!getenv("CWICK_Q4_GPU_SKIPPROJ") &&
+            !q4m_gemv_multi(G.arena, 0, G.arena, BOFF(G.o_mixed),
+                            B->aq.b, B->aq.o, (uint32_t)(2 * qdim),
+                            BOFF(G.o_qg),
+                            B->ak.b, B->ak.o, (uint32_t)kvdim,
+                            BOFF(G.o_kraw),
+                            B->av.b, B->av.o, (uint32_t)kvdim, BOFF(G.o_v),
+                            NULL, 0, 0, 0,
+                            (uint32_t)D, 0u, 1.0f))
+            return 0;
+    } else {
+        if (!q35m_gemv(B->aq.b, B->aq.o, (uint32_t)D, (uint32_t)(2 * qdim),
+                       G.arena, BOFF(G.o_mixed), G.arena, BOFF(G.o_qg)))
+            return 0;
+        if (!q35m_gemv(B->ak.b, B->ak.o, (uint32_t)D, (uint32_t)kvdim,
+                       G.arena, BOFF(G.o_mixed), G.arena, BOFF(G.o_kraw)))
+            return 0;
+        if (!q35m_gemv(B->av.b, B->av.o, (uint32_t)D, (uint32_t)kvdim,
+                       G.arena, BOFF(G.o_mixed), G.arena, BOFF(G.o_v)))
+            return 0;
+    }
     /* q/k norm + rotary, writing k straight into the cache row for this
      * position: the same trick q35_gpu.c uses to avoid a third buffer. */
     const size_t krow = B->kc.o + (size_t)pos * (size_t)kvdim * sizeof(float);
@@ -1022,6 +1601,46 @@ static int enc_full(const q4g_layer *B, const q4_config *c, int64_t pos) {
         return 0;
     if (!q35m_kv_store(G.arena, BOFF(G.o_v), B->vc.b, vrow, (uint32_t)kvdim))
         return 0;
+    /* QSA indexer: project `mixed` through index_qk_proj, norm+rotate the four
+     * query heads and stage the raw key row; on every fourth token also build
+     * the pooled block key that the selector scores. */
+    if (q4_qsa_on() && q4_qsa_valid(c)) {
+        const int idim = c->index_head_dim;
+        const int nh = c->index_heads;
+        const int comp = c->index_compress;
+        const int qkcols = (nh + c->index_kv_heads) * idim;
+        if (!q35m_gemv(B->akqk.b, B->akqk.o, (uint32_t)D, (uint32_t)qkcols,
+                       G.arena, BOFF(G.o_mixed), G.arena, BOFF(G.o_idxqk)))
+            return 0;
+        const size_t qn_off = BOFF((size_t)G.off_idxqn +
+                                   (size_t)g_cur_layer * (size_t)idim);
+        const size_t kn_off = BOFF((size_t)G.off_idxkn +
+                                   (size_t)g_cur_layer * (size_t)idim);
+        const size_t row_off = (size_t)pos * (size_t)idim * sizeof(float);
+        if (!q4m_qsa_qkn(G.arena, BOFF(G.o_idxqk), G.arena, BOFF(G.o_qidx),
+                         G.buf_normall, qn_off, B->ic.b, B->ic.o + row_off,
+                         G.rope_cos.b, G.rope_cos.o + roff,
+                         G.rope_sin.b, G.rope_sin.o + roff, (uint32_t)nh,
+                         (uint32_t)idim, (uint32_t)RD, c->rms_eps) ||
+            !q35m_barrier())
+            return 0;
+        if (((pos + 1) % comp) == 0) {
+            const int64_t b = pos / comp;
+            const size_t r0 = (size_t)(pos - (comp - 1)) *
+                              (size_t)idim * sizeof(float);
+            const size_t boff = (size_t)b * (size_t)idim * sizeof(float);
+            const size_t broff = (size_t)(pos - (comp - 1)) *
+                                 G.rope_half * sizeof(float);
+            if (!q4m_qsa_blockkey(B->ic.b, B->ic.o + r0, B->ibc.b,
+                                  B->ibc.o + boff, G.buf_normall, kn_off,
+                                  G.rope_cos.b, G.rope_cos.o + broff,
+                                  G.rope_sin.b, G.rope_sin.o + broff,
+                                  (uint32_t)idim, (uint32_t)RD,
+                                  (uint32_t)comp, c->rms_eps) ||
+                !q35m_barrier())
+                return 0;
+        }
+    }
     if (getenv("CWICK_Q4_GPU_KCHECK") && G.dbg_m) {
         /* Land the two state writes and read the row back before the rest of
          * the layer runs. A row that is right here and wrong at the end of the
@@ -1041,22 +1660,113 @@ static int enc_full(const q4g_layer *B, const q4_config *c, int64_t pos) {
         fflush(stderr);
         if (!q35m_begin()) return 0;
     }
-    if (!q35m_scores(G.arena, BOFF(G.o_q), B->kc.b, B->kc.o, G.arena,
-                     BOFF(G.o_scores), (uint32_t)H, (uint32_t)HD,
-                     (uint32_t)kvdim, keys, (uint32_t)(H / KVH),
-                     1.0f / sqrtf((float)HD)))
-        return 0;
-    if (!q35m_softmax(G.arena, BOFF(G.o_scores), (uint32_t)H, keys)) return 0;
-    if (!q35m_av(G.arena, BOFF(G.o_scores), B->vc.b, B->vc.o, G.arena,
-                 BOFF(G.o_part), (uint32_t)H, (uint32_t)HD, (uint32_t)kvdim,
-                 keys, (uint32_t)(H / KVH), chunk, nchunks))
-        return 0;
-    if (!q35m_av_combine(G.arena, BOFF(G.o_part), G.arena, BOFF(G.o_o),
-                         nchunks, (uint32_t)H, (uint32_t)HD))
-        return 0;
-    if (!q35m_attn_gate(G.arena, BOFF(G.o_o), G.arena, BOFF(G.o_qg),
-                        (uint32_t)H, (uint32_t)HD))
-        return 0;
+    void *kcb = B->kc.b;
+    size_t kco = B->kc.o;
+    void *vcb = B->vc.b;
+    size_t vco = B->vc.o;
+    uint32_t akeys = keys;
+    uint32_t idx_mode = 0;
+    size_t seloff = 0;
+    const int gq = KVH > 0 ? H / KVH : 0;
+    int gqa_min = 512;
+    if (getenv("CWICK_Q4_GQA_MIN"))
+        gqa_min = atoi(getenv("CWICK_Q4_GQA_MIN"));
+    const int gqa_ok_base = q4g_fuse_on() && !getenv("CWICK_Q4_NO_GQA") &&
+                            KVH > 0 && (H % KVH) == 0 && gq == 8;
+    if (q4_qsa_on() && q4_qsa_valid(c)) {
+        const uint32_t comp = (uint32_t)c->index_compress;
+        const uint32_t kblk = (uint32_t)(c->index_budget / c->index_compress);
+        const uint32_t nfull = keys / comp;
+        if (nfull > kblk) {
+            /* Complete blocks exceed the budget: pick kblk blocks plus the
+             * always-visible tail. The GQA kernels take the index list
+             * directly, so no compact copy is made; the non-GQA fallback
+             * gathers into contiguous rows first. */
+            const uint32_t tail = keys - nfull * comp;
+            const uint32_t selcount = kblk * comp + tail;
+            const int idim = c->index_head_dim;
+            const float qsc = 1.0f / sqrtf((float)idim);
+            if (!q4m_qsa_scores(G.arena, BOFF(G.o_qidx), B->ibc.b, B->ibc.o,
+                                G.arena, BOFF(G.o_qsas),
+                                (uint32_t)c->index_heads, (uint32_t)idim,
+                                nfull, qsc) || !q35m_barrier())
+                return 0;
+            if (!q4m_qsa_topk(G.arena, BOFF(G.o_qsas), G.arena,
+                              BOFF(G.o_qsasel), nfull, kblk, comp, tail, keys) ||
+                !q35m_barrier())
+                return 0;
+            if (gqa_ok_base && selcount >= (uint32_t)gqa_min) {
+                idx_mode = 1;
+                seloff = BOFF(G.o_qsasel);
+            } else {
+                if (!q4m_qsa_gather(G.arena, BOFF(G.o_qsasel), B->kc.b,
+                                    B->kc.o, B->vc.b, B->vc.o, G.arena,
+                                    BOFF(G.o_qsak), G.arena, BOFF(G.o_qsav),
+                                    selcount, (uint32_t)kvdim))
+                    return 0;
+                kcb = G.arena;
+                kco = BOFF(G.o_qsak);
+                vcb = G.arena;
+                vco = BOFF(G.o_qsav);
+            }
+            akeys = selcount;
+        }
+    }
+    uint32_t achunk = 256u, anchunks;
+    if (akeys < achunk) achunk = akeys;
+    anchunks = (akeys + achunk - 1u) / achunk;
+    if (anchunks > 64u) { anchunks = 64u; achunk = (akeys + 63u) / 64u; }
+    if (q4g_fuse_on() && akeys <= 256u &&
+        getenv("CWICK_Q4_USE_FLASH") &&
+        q4m_attn_flash_short(G.arena, BOFF(G.o_q), kcb, kco,
+                             vcb, vco, G.arena, BOFF(G.o_qg),
+                             G.arena, BOFF(G.o_o), (uint32_t)H,
+                             (uint32_t)HD, (uint32_t)kvdim, akeys,
+                             (uint32_t)(H / KVH),
+                             1.0f / sqrtf((float)HD))) {
+        /* fused scores+softmax+av+gate done */
+    } else {
+        const int gqa = gqa_ok_base && akeys >= (uint32_t)gqa_min;
+        if (gqa) {
+            if (!q4m_attn_scores_gqa(G.arena, BOFF(G.o_q), kcb, kco,
+                                     G.arena, BOFF(G.o_scores), G.arena,
+                                     seloff, (uint32_t)H,
+                                     (uint32_t)HD, (uint32_t)kvdim, akeys,
+                                     (uint32_t)gq, 1.0f / sqrtf((float)HD),
+                                     idx_mode))
+                return 0;
+        } else if (!q35m_scores(G.arena, BOFF(G.o_q), kcb, kco,
+                                G.arena, BOFF(G.o_scores), (uint32_t)H,
+                                (uint32_t)HD, (uint32_t)kvdim, akeys,
+                                (uint32_t)(H / KVH), 1.0f / sqrtf((float)HD)))
+            return 0;
+        if (!q35m_softmax(G.arena, BOFF(G.o_scores), (uint32_t)H, akeys)) return 0;
+        if (gqa) {
+            if (!q4m_attn_av_gqa(G.arena, BOFF(G.o_scores), vcb, vco,
+                                 G.arena, BOFF(G.o_part), G.arena, seloff,
+                                 (uint32_t)H,
+                                 (uint32_t)HD, (uint32_t)kvdim, akeys,
+                                 (uint32_t)gq, achunk, anchunks, idx_mode))
+                return 0;
+        } else if (!q35m_av(G.arena, BOFF(G.o_scores), vcb, vco,
+                            G.arena, BOFF(G.o_part), (uint32_t)H, (uint32_t)HD,
+                            (uint32_t)kvdim, akeys, (uint32_t)(H / KVH),
+                            achunk, anchunks))
+            return 0;
+        if (q4g_fuse_on()) {
+            if (!q4m_attn_combine_gate(G.arena, BOFF(G.o_part), G.arena,
+                                       BOFF(G.o_o), G.arena, BOFF(G.o_qg),
+                                       anchunks, (uint32_t)H, (uint32_t)HD))
+                return 0;
+        } else {
+            if (!q35m_av_combine(G.arena, BOFF(G.o_part), G.arena, BOFF(G.o_o),
+                                 anchunks, (uint32_t)H, (uint32_t)HD))
+                return 0;
+            if (!q35m_attn_gate(G.arena, BOFF(G.o_o), G.arena, BOFF(G.o_qg),
+                                (uint32_t)H, (uint32_t)HD))
+                return 0;
+        }
+    }
     if (!q35m_gemv(B->ao.b, B->ao.o, (uint32_t)qdim, (uint32_t)D,
                    G.arena, BOFF(G.o_o), G.arena, BOFF(G.o_blk)))
         return 0;
@@ -1188,17 +1898,29 @@ static int enc_moe(const q4g_layer *B0, const q4_config *c) {
         q4g_sdump("wts", wtsf, K);
         if (!q35m_begin()) return 0;
     }
+    const int fuse_gu = q4g_fuse_on() && !getenv("CWICK_Q4_MOE16") && !(sk & Q4G_SKIP_GU);
     if (!(sk & Q4G_SKIP_GU)) {
-        if (!q4m_moe_gemv(B->guw.b, B->guw.o, B->gus.b, B->gus.o, G.buf_ids, 0,
-                          G.arena, BOFF(G.o_mixed), G.arena, BOFF(G.o_eg),
-                          B->wog.b, B->wog.o, B->sou.b, B->sou.o, (uint32_t)E,
-                          (uint32_t)F, srows_gu, ncb_gu, (uint32_t)K, 0u))
-            return 0;
-        if (!q4m_moe_gemv(B->guw.b, B->guw.o, B->gus.b, B->gus.o, G.buf_ids, 0,
-                          G.arena, BOFF(G.o_mixed), G.arena, BOFF(G.o_eu),
-                          B->wou.b, B->wou.o, B->sou2.b, B->sou2.o, (uint32_t)E,
-                          (uint32_t)F, srows_gu, ncb_gu, (uint32_t)K, 0u))
-            return 0;
+        if (fuse_gu) {
+            if (!q4m_moe_gemv_gu(B->guw.b, B->guw.o, B->gus.b, B->gus.o,
+                                 G.buf_ids, 0, G.arena, BOFF(G.o_mixed),
+                                 G.arena, BOFF(G.o_eg),
+                                 B->wog.b, B->wog.o, B->sou.b, B->sou.o,
+                                 B->wou.b, B->wou.o, B->sou2.b, B->sou2.o,
+                                 (uint32_t)E, (uint32_t)F, srows_gu, ncb_gu,
+                                 (uint32_t)K))
+                return 0;
+        } else {
+            if (!q4m_moe_gemv(B->guw.b, B->guw.o, B->gus.b, B->gus.o, G.buf_ids, 0,
+                              G.arena, BOFF(G.o_mixed), G.arena, BOFF(G.o_eg),
+                              B->wog.b, B->wog.o, B->sou.b, B->sou.o, (uint32_t)E,
+                              (uint32_t)F, srows_gu, ncb_gu, (uint32_t)K, 0u))
+                return 0;
+            if (!q4m_moe_gemv(B->guw.b, B->guw.o, B->gus.b, B->gus.o, G.buf_ids, 0,
+                              G.arena, BOFF(G.o_mixed), G.arena, BOFF(G.o_eu),
+                              B->wou.b, B->wou.o, B->sou2.b, B->sou2.o, (uint32_t)E,
+                              (uint32_t)F, srows_gu, ncb_gu, (uint32_t)K, 0u))
+                return 0;
+        }
     }
     if (getenv("CWICK_Q4_GPU_MOECHECK") && G.dbg_m) {
         const q4_layer *Lh = &G.dbg_m->layers[G.cur];
@@ -1243,10 +1965,15 @@ static int enc_moe(const q4g_layer *B0, const q4_config *c) {
         free(dst);
         if (!q35m_begin()) return 0;
     }
-    if (!q35m_silu_mul(G.arena, BOFF(G.o_eg), G.arena, BOFF(G.o_eu),
+    if (!fuse_gu && !(sk & Q4G_SKIP_GU) &&
+        !q35m_silu_mul(G.arena, BOFF(G.o_eg), G.arena, BOFF(G.o_eu),
                        (uint32_t)(K * F)))
         return 0;
-    if (!(sk & Q4G_SKIP_DN) &&
+    const int fuse_sh2 = q4g_fuse_on() &&
+                         !(sk & (Q4G_SKIP_CB | Q4G_SKIP_SH | Q4G_SKIP_DN)) &&
+                         !getenv("CWICK_Q4_NO_SHC") &&
+                         !getenv("CWICK_Q4_NO_SHCDOWN");
+    if (!(sk & Q4G_SKIP_DN) && !fuse_sh2 &&
         !q4m_moe_gemv(B->dw.b, B->dw.o, B->ds.b, B->ds.o, G.buf_ids, 0,
                       G.arena, BOFF(G.o_eg), G.arena, BOFF(G.o_ey),
                       B->wod.b, B->wod.o, B->sod.b, B->sod.o, (uint32_t)F,
@@ -1278,15 +2005,53 @@ static int enc_moe(const q4g_layer *B0, const q4_config *c) {
 
     /* shared expert: bf16, and its scalar gate is a plain dot product */
     if (!(sk & Q4G_SKIP_SH)) {
-        if (!q35m_gemv(B->shg.b, B->shg.o, (uint32_t)E, (uint32_t)SF,
-                       G.arena, BOFF(G.o_mixed), G.arena, BOFF(G.o_shg)))
-            return 0;
-        if (!q35m_gemv(B->shu.b, B->shu.o, (uint32_t)E, (uint32_t)SF,
-                       G.arena, BOFF(G.o_mixed), G.arena, BOFF(G.o_shu)))
-            return 0;
-        if (!q35m_silu_mul(G.arena, BOFF(G.o_shg), G.arena, BOFF(G.o_shu),
-                           (uint32_t)SF))
-            return 0;
+        if (q4g_fuse_on()) {
+            if (!q4m_gemv2_gu(B->shg.b, B->shg.o, B->shu.b, B->shu.o,
+                              G.arena, BOFF(G.o_mixed), G.arena,
+                              BOFF(G.o_shg), G.arena, BOFF(G.o_mixed),
+                              B->shgw.b, B->shgw.o, G.arena, BOFF(G.o_sgate),
+                              (uint32_t)E, (uint32_t)SF, (uint32_t)E))
+                return 0;
+        } else {
+            if (!q35m_gemv(B->shg.b, B->shg.o, (uint32_t)E, (uint32_t)SF,
+                           G.arena, BOFF(G.o_mixed), G.arena, BOFF(G.o_shg)))
+                return 0;
+            if (!q35m_gemv(B->shu.b, B->shu.o, (uint32_t)E, (uint32_t)SF,
+                           G.arena, BOFF(G.o_mixed), G.arena, BOFF(G.o_shu)))
+                return 0;
+            if (!q35m_silu_mul(G.arena, BOFF(G.o_shg), G.arena, BOFF(G.o_shu),
+                               (uint32_t)SF))
+                return 0;
+        }
+        if (fuse_sh2) {
+            if (!q4m_moe_shared_combine2(G.arena, BOFF(G.o_shg),
+                                         B->shd.b, B->shd.o,
+                                         G.arena, BOFF(G.o_mixed),
+                                         G.arena, BOFF(G.o_sgate),
+                                         G.arena, BOFF(G.o_blk),
+                                         B->dw.b, B->dw.o, B->ds.b, B->ds.o,
+                                         G.buf_ids, 0,
+                                         G.arena, BOFF(G.o_eg),
+                                         B->wod.b, B->wod.o,
+                                         B->sod.b, B->sod.o, G.buf_wts, 0,
+                                         (uint32_t)SF, (uint32_t)E,
+                                         (uint32_t)K, (uint32_t)F,
+                                         (uint32_t)ncb_d))
+                return 0;
+            return 1;
+        }
+        if (q4g_fuse_on() && !(sk & Q4G_SKIP_CB) && !getenv("CWICK_Q4_NO_SHC")) {
+            if (!q4m_moe_shared_combine(G.arena, BOFF(G.o_shg),
+                                        B->shd.b, B->shd.o,
+                                        G.arena, BOFF(G.o_mixed),
+                                        B->shgw.b, B->shgw.o,
+                                        G.arena, BOFF(G.o_ey), G.buf_wts, 0,
+                                        G.arena, BOFF(G.o_blk),
+                                        (uint32_t)SF, (uint32_t)E,
+                                        (uint32_t)K))
+                return 0;
+            return 1;
+        }
         if (!q35m_gemv(B->shd.b, B->shd.o, (uint32_t)SF, (uint32_t)E,
                        G.arena, BOFF(G.o_shg), G.arena, BOFF(G.o_shy)))
             return 0;
@@ -1324,6 +2089,44 @@ static int enc_ple_split(q4_model *m, q4_layer *L, int l, int32_t id) {
     memcpy(R, m->R, (size_t)HD * sizeof(float));
     q4g_sdump("ple2", R, HD);
     return q35m_begin();
+}
+
+/* GPU PLE layer: the host hashed the history and gathered the embedding rows
+ * before the command buffer opened; here the two projections, three grouped
+ * norms, the stream gate and the dilated conv run as ordinary dispatches in
+ * the same buffer, so the layer never needs a flush or a host round trip. */
+static int enc_ple_gpu(q4_model *m, int l) {
+    const q4_config *c = &m->cfg;
+    const int E = c->dim, HC = c->hc_count, HD = E * HC;
+    const q4g_layer *B = &G.lay[l];
+    if (!q4m_gemv_multi(G.arena, 0, G.buf_ple_emb, 0,
+                        B->pk.b, B->pk.o, (uint32_t)HD, BOFF(G.o_ple_key),
+                        B->pv.b, B->pv.o, (uint32_t)E, BOFF(G.o_ple_val),
+                        NULL, 0, 0, 0, NULL, 0, 0, 0,
+                        (uint32_t)E, 0u, 1.0f))
+        return 0;
+    if (!q4m_hc_rms(G.arena, BOFF(G.o_ple_key), G.buf_normall,
+                    BOFF(G.off_ple_kn), G.arena, BOFF(G.o_ple_keyn),
+                    (uint32_t)E, (uint32_t)E, c->rms_eps, (uint32_t)HC))
+        return 0;
+    if (!q4m_hc_rms(G.arena, BOFF(G.o_R), G.buf_normall,
+                    BOFF(G.off_ple_qn), G.arena, BOFF(G.o_ple_query),
+                    (uint32_t)E, (uint32_t)E, c->rms_eps, (uint32_t)HC))
+        return 0;
+    if (!q4m_ple_gate(G.arena, BOFF(G.o_ple_keyn), G.arena,
+                      BOFF(G.o_ple_query), G.arena, BOFF(G.o_ple_val),
+                      G.arena, BOFF(G.o_ple_gated), (uint32_t)E, (uint32_t)HC))
+        return 0;
+    if (!q4m_hc_rms(G.arena, BOFF(G.o_ple_gated), G.buf_normall,
+                    BOFF(G.off_ple_cn), G.arena, BOFF(G.o_ple_normed),
+                    (uint32_t)E, (uint32_t)E, c->rms_eps, (uint32_t)HC))
+        return 0;
+    if (!q4m_ple_conv(G.arena, BOFF(G.o_ple_normed),
+                      B->pconv.b, B->pconv.o, B->phist.b, B->phist.o,
+                      G.arena, BOFF(G.o_ple_gated), G.arena, BOFF(G.o_R),
+                      (uint32_t)HD, 4u, 3u, 9u))
+        return 0;
+    return 1;
 }
 
 /* Health of the residual bank, read back through the shared arena. A step that
@@ -1467,6 +2270,13 @@ int q4_gpu_step(q4_model *m, int32_t id, int64_t pos, float *logits) {
         if (!q35m_sync()) return 0;
         q4g_refresh_small();
     }
+    const int plel = c->ple_layer >= 0 && c->ple_layer < G.n_lay &&
+                     m->layers[c->ple_layer].has_ple ? c->ple_layer : -1;
+    const int gpu_ple = plel >= 0 && q4g_fuse_on() &&
+                        !getenv("CWICK_Q4_GPU_NOPLE") &&
+                        !getenv("CWICK_Q4_PLE_HOST");
+    if (gpu_ple)
+        q4_ple_emb_host(m, &m->layers[plel], id, G.host_ple_emb);
 
     if (!q35m_begin()) return 0;
     for (int s = 0; s < HC; s++) {
@@ -1538,6 +2348,8 @@ int q4_gpu_step(q4_model *m, int32_t id, int64_t pos, float *logits) {
      * step is then wrong, but it is the only way to measure what the
      * expert windows cost the driver without editing the schedule. */
     const int nomoe = getenv("CWICK_Q4_GPU_NOMOE") != NULL;
+    const int skipp = getenv("CWICK_Q4_GPU_SKIPPART")
+                          ? atoi(getenv("CWICK_Q4_GPU_SKIPPART")) : 0;
     const int vd_g = c->lin_v_heads * c->lin_v_dim;
     const int K_g = c->top_k;
     /* Where the step's time goes, in two numbers that the Tq lines cannot
@@ -1558,10 +2370,13 @@ int q4_gpu_step(q4_model *m, int32_t id, int64_t pos, float *logits) {
             fflush(stderr);
         }
         if (!B->ok) { q35m_abort(); return 0; }
-        if (L->has_ple && !getenv("CWICK_Q4_GPU_NOPLE") &&
-            !enc_ple_split(m, L, l, id)) {
-            q35m_abort();
-            return 0;
+        if (L->has_ple && !getenv("CWICK_Q4_GPU_NOPLE")) {
+            if (gpu_ple) {
+                if (!enc_ple_gpu(m, l)) { q35m_abort(); return 0; }
+            } else if (!enc_ple_split(m, L, l, id)) {
+                q35m_abort();
+                return 0;
+            }
         }
         if (getenv("CWICK_Q4_GPU_WONLY") &&
             !strcmp(getenv("CWICK_Q4_GPU_WONLY"), "layer-top") &&
@@ -1574,8 +2389,11 @@ int q4_gpu_step(q4_model *m, int32_t id, int64_t pos, float *logits) {
         if (l <= 1) { char tg[32]; snprintf(tg, sizeof(tg), "L%d-top", l);
                       q4g_normcheck(m, tg, 2); }
         /* attention stream */
-        if (!enc_hc_mix(B, &B->hc_an, &B->hc_ad, &B->hc_au, &B->hc_ai,
-                        G.o_xn, G.o_mixed, c)) { q35m_abort(); return 0; }
+        const int fuse_path = q4g_fuse_on();
+        if (!(skipp & 1) &&
+            !enc_hc_mix(B, &B->hc_an, &B->hc_ad, &B->hc_au, &B->hc_ai,
+                        G.o_xn, G.o_mixed, c,
+                        fuse_path && l > 0)) { q35m_abort(); return 0; }
         if (getenv("CWICK_Q4_GPU_MIXTRACE") && l <= 1) {
             if (!q35m_flush()) return 0;
             q4g_normcheck(m, "post-amix", 2);
@@ -1594,7 +2412,7 @@ int q4_gpu_step(q4_model *m, int32_t id, int64_t pos, float *logits) {
             if (!q35m_begin()) return 0;
         }
         if (L->is_linear) {
-            if (!enc_linear(B, c, pos)) { q35m_abort(); return 0; }
+            if (!(skipp & 2) && !enc_linear(B, c, pos)) { q35m_abort(); return 0; }
             if (stage && l == stage_at) {
                 if (!q35m_flush()) return 0;
                 q4g_dbg("blk", G.host + G.o_blk, E);
@@ -1602,7 +2420,8 @@ int q4_gpu_step(q4_model *m, int32_t id, int64_t pos, float *logits) {
                 if (!q35m_begin()) return 0;
             }
         } else {
-            if (!enc_full(B, c, pos)) { q35m_abort(); return 0; }
+            if (!(skipp & 2) && !getenv("CWICK_Q4_GPU_SKIPFULL") &&
+                !enc_full(B, c, pos)) { q35m_abort(); return 0; }
             if (stage && l == stage_at) {
                 if (!q35m_flush()) return 0;
                 q4g_dbg("blk", G.host + G.o_blk, E);
@@ -1625,7 +2444,8 @@ int q4_gpu_step(q4_model *m, int32_t id, int64_t pos, float *logits) {
             q4g_normcheck(m, "pre-comb", 2);
             if (!q35m_begin()) return 0;
         }
-        if (!q4m_hc_combine(G.arena, BOFF(G.o_R), G.arena, BOFF(G.o_blk),
+        if (!fuse_path &&
+            !q4m_hc_combine(G.arena, BOFF(G.o_R), G.arena, BOFF(G.o_blk),
                             G.arena, BOFF(G.o_inj), (uint32_t)E,
                             (uint32_t)HC)) { q35m_abort(); return 0; }
         if (getenv("CWICK_Q4_GPU_MIXTRACE") && l <= 1) {
@@ -1643,8 +2463,9 @@ int q4_gpu_step(q4_model *m, int32_t id, int64_t pos, float *logits) {
          * buffer is the shape that goes stale. */
         G.o_mixed = G.o_mixbase + (size_t)(2 * l + 1) * (size_t)E;
         if (!q4g_wcheck(m, "layer-mid")) { q35m_abort(); return 0; }
-        if (!enc_hc_mix(B, &B->hc_fn, &B->hc_fd, &B->hc_fu, &B->hc_fi,
-                        G.o_xn, G.o_mixed, c)) { q35m_abort(); return 0; }
+        if (!(skipp & 1) &&
+            !enc_hc_mix(B, &B->hc_fn, &B->hc_fd, &B->hc_fu, &B->hc_fi,
+                        G.o_xn, G.o_mixed, c, fuse_path)) { q35m_abort(); return 0; }
         if (g_sd_on || getenv("CWICK_Q4_GPU_DUMP_STAGE")) {
             if (!q35m_flush()) return 0;
             q4g_sdump("fmix", G.host + G.o_mixed, E);
@@ -1674,7 +2495,8 @@ int q4_gpu_step(q4_model *m, int32_t id, int64_t pos, float *logits) {
             q4g_dbg("shy", G.host + G.o_shy, E);
             if (!q35m_begin()) return 0;
         }
-        if (!q4m_hc_combine(G.arena, BOFF(G.o_R), G.arena, BOFF(G.o_blk),
+        if (!fuse_path &&
+            !q4m_hc_combine(G.arena, BOFF(G.o_R), G.arena, BOFF(G.o_blk),
                             G.arena, BOFF(G.o_inj), (uint32_t)E,
                             (uint32_t)HC)) { q35m_abort(); return 0; }
         if (g_sd_on || getenv("CWICK_Q4_GPU_DUMP_STAGE")) {
@@ -1700,6 +2522,7 @@ int q4_gpu_step(q4_model *m, int32_t id, int64_t pos, float *logits) {
     }
 
     G.o_mixed = G.o_outmix;
+    if (!(skipp & 4)) {
     if (g_rdump || getenv("CWICK_Q4_GPU_DUMP")) {
         /* The mixer overwrites the residual buffers, so the last layer's R has
          * to be landed and copied out before it runs. */
@@ -1710,32 +2533,71 @@ int q4_gpu_step(q4_model *m, int32_t id, int64_t pos, float *logits) {
 
     /* output mixer: normalise the streams, project through the low rank, and
      * fold the streams together with the same sigmoid gate hc_mix uses. */
-    if (!q4m_hc_rms(G.arena, BOFF(G.o_R), G.buf_normall,
-                    BOFF(G.off_final_norm), G.arena, BOFF(G.o_xn),
-                    (uint32_t)E, (uint32_t)E, c->rms_eps,
-                    (uint32_t)HC)) { q35m_abort(); return 0; }
-    if (!q35m_gemv(G.ohc_down.b, G.ohc_down.o, (uint32_t)HD,
-                   (uint32_t)c->hc_lowrank, G.arena, BOFF(G.o_xn), G.arena,
-                   BOFF(G.o_lo))) { q35m_abort(); return 0; }
-    if (!q4m_silu_scale(G.arena, BOFF(G.o_lo), (uint32_t)c->hc_lowrank,
+    if (q4g_fuse_on()) {
+        if (!q4m_hc_combine_rms(G.arena, BOFF(G.o_R), G.arena, BOFF(G.o_xn),
+                                G.arena, BOFF(G.o_blk), G.arena, BOFF(G.o_inj),
+                                G.buf_normall, BOFF(G.off_final_norm),
+                                (uint32_t)E, (uint32_t)HC, (uint32_t)E,
+                                c->rms_eps)) { q35m_abort(); return 0; }
+    } else {
+        if (!q4m_hc_combine(G.arena, BOFF(G.o_R), G.arena, BOFF(G.o_blk),
+                            G.arena, BOFF(G.o_inj), (uint32_t)E,
+                            (uint32_t)HC)) { q35m_abort(); return 0; }
+        if (!q4m_hc_rms(G.arena, BOFF(G.o_R), G.buf_normall,
+                        BOFF(G.off_final_norm), G.arena, BOFF(G.o_xn),
+                        (uint32_t)E, (uint32_t)E, c->rms_eps,
                         (uint32_t)HC)) { q35m_abort(); return 0; }
-    if (!q35m_gemv(G.ohc_up.b, G.ohc_up.o, (uint32_t)c->hc_lowrank,
-                   (uint32_t)HD, G.arena, BOFF(G.o_lo), G.arena,
-                   BOFF(G.o_gate))) { q35m_abort(); return 0; }
-    if (!q4m_hc_gate(G.arena, BOFF(G.o_gate), G.arena, BOFF(G.o_xn), G.arena,
-                     BOFF(G.o_mixed), (uint32_t)E, (uint32_t)HC)) {
-        q35m_abort();
-        return 0;
+    }
+    if (q4g_fuse_on()) {
+        if (!q4m_gemv_multi(G.arena, 0, G.arena, BOFF(G.o_xn),
+                            G.ohc_down.b, G.ohc_down.o,
+                            (uint32_t)c->hc_lowrank, BOFF(G.o_lo),
+                            NULL, 0, 0, 0, NULL, 0, 0, 0, NULL, 0, 0, 0,
+                            (uint32_t)HD, 1u, (float)HC))
+            { q35m_abort(); return 0; }
+        if (!q4m_hc_up_gate_inj(G.ohc_up.b, G.ohc_up.o, G.arena, BOFF(G.o_lo),
+                                G.arena, BOFF(G.o_xn), G.arena, BOFF(G.o_tmp),
+                                G.arena, BOFF(G.o_mixed), G.arena,
+                                BOFF(G.o_inj), (uint32_t)c->hc_lowrank,
+                                (uint32_t)E, (uint32_t)HC))
+            { q35m_abort(); return 0; }
+    } else {
+        if (!q35m_gemv(G.ohc_down.b, G.ohc_down.o, (uint32_t)HD,
+                       (uint32_t)c->hc_lowrank, G.arena, BOFF(G.o_xn), G.arena,
+                       BOFF(G.o_lo))) { q35m_abort(); return 0; }
+        if (!q4m_silu_scale(G.arena, BOFF(G.o_lo), (uint32_t)c->hc_lowrank,
+                            (uint32_t)HC)) { q35m_abort(); return 0; }
+        if (!q35m_gemv(G.ohc_up.b, G.ohc_up.o, (uint32_t)c->hc_lowrank,
+                       (uint32_t)HD, G.arena, BOFF(G.o_lo), G.arena,
+                       BOFF(G.o_gate))) { q35m_abort(); return 0; }
+        if (!q4m_hc_gate(G.arena, BOFF(G.o_gate), G.arena, BOFF(G.o_xn),
+                         G.arena, BOFF(G.o_mixed), (uint32_t)E,
+                         (uint32_t)HC)) {
+            q35m_abort();
+            return 0;
+        }
     }
     if (stage) {
         if (!q35m_flush()) return 0;
         q4g_dbg("outmix", G.host + G.o_mixed, E);
         if (!q35m_begin()) return 0;
     }
-    if (!q35m_gemv(G.head.b, G.head.o, (uint32_t)E, (uint32_t)c->vocab,
-                   G.arena, BOFF(G.o_mixed), G.arena, BOFF(G.o_logits))) {
-        q35m_abort();
-        return 0;
+    {
+        const uint32_t ph = (uint32_t)(G.head.o & 15u);
+        const uint32_t lead = (ph == 8u) ? 4u : (ph == 0u ? 0u : 99u);
+        if (lead != 99u && (E % 8) == 0 &&
+            getenv("CWICK_Q4_HEAD16") &&
+            q4m_head_gemv16(G.head.b, G.head.o, G.arena, BOFF(G.o_mixed),
+                            G.arena, BOFF(G.o_logits), (uint32_t)E,
+                            (uint32_t)c->vocab, lead)) {
+            /* wide 16-byte head gemv */
+        } else if (!q35m_gemv(G.head.b, G.head.o, (uint32_t)E,
+                              (uint32_t)c->vocab, G.arena, BOFF(G.o_mixed),
+                              G.arena, BOFF(G.o_logits))) {
+            q35m_abort();
+            return 0;
+        }
+    }
     }
     if (ltrace) {
         fprintf(stderr, "q4g: %d layers encoded, committing\n", n_lay);

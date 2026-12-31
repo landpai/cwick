@@ -39,6 +39,9 @@
 # (or --password) before starting, otherwise cwick generates one and prints it
 # once in the auth: startup line. HTTP only; use a trusted Wi-Fi or a TLS proxy.
 cd "$(dirname "$0")" || exit 1
+# Ensure the runtime directories exist on a fresh checkout (logs tee,
+# sqlite store and prefix-cache snapshots).
+mkdir -p logs dbs pfxcache
 
 # The music model the server pre-registers for /v1/generate. MiniMax-Music3,
 # YuE2-3B and ACE-Music-V1-Flash are all hot-switchable from the settings page.

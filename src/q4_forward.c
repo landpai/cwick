@@ -542,6 +542,34 @@ static void rope_apply(float *v, int rd, const float *cos, const float *sin) {
     }
 }
 
+void q4_idx_block_build(q4_model *m, q4_layer *L, int l, int64_t b) {
+    const q4_config *c = &m->cfg;
+    const int idim = c->index_head_dim > 0 ? c->index_head_dim : 128;
+    const int comp = c->index_compress > 0 ? c->index_compress : 4;
+    if (idim <= 0 || idim > 512 || !m->idxcache[l] || !m->idxblk[l]) return;
+    const float *raw = m->idxcache[l] + (size_t)(b * comp) * (size_t)idim;
+    float *dst = m->idxblk[l] + (size_t)b * (size_t)idim;
+    float tmp[512];
+    for (int d = 0; d < idim; d++) {
+        float s = 0.0f;
+        for (int j = 0; j < comp; j++) s += raw[(size_t)j * idim + d];
+        tmp[d] = s / (float)comp;
+    }
+    float ss = 0.0f;
+    for (int d = 0; d < idim; d++) ss += tmp[d] * tmp[d];
+    const float r = 1.0f / sqrtf(ss / (float)idim + c->rms_eps);
+    const float *kw = L->idx_k_norm.v;
+    for (int d = 0; d < idim; d++)
+        dst[d] = tmp[d] * r * (kw ? (1.0f + kw[d]) : 1.0f);
+    int rd = c->rotary_dim;
+    if (rd > idim) rd = idim;
+    if (rd >= 2 && m->rope_cos && m->rope_sin) {
+        const float *rc = m->rope_cos + (size_t)(b * comp) * (size_t)(c->rotary_dim / 2);
+        const float *rs = m->rope_sin + (size_t)(b * comp) * (size_t)(c->rotary_dim / 2);
+        rope_apply(dst, rd, rc, rs);
+    }
+}
+
 /* Gate reduction: mixed[d] = mean_s sigmoid(gate[s*E+d]) * xn[s*E+d].
  *
  * The only expensive part is 4 x E expf per call, and this runs twice per
@@ -768,6 +796,28 @@ static void ple_layer(q4_model *m, q4_layer *L, int l, int token, float *R) {
     free(val); free(gated); free(normed);
 }
 
+/* Host-side half of the GPU PLE layer: hash the token history and gather the
+ * n-gram embedding rows into a float vector the GPU projections read. The
+ * projections, norms, gate and dilated conv all run in the GPU step. */
+void q4_ple_emb_host(q4_model *m, q4_layer *L, int token, float *emb) {
+    const int nh = L->n_ple_heads, hd = L->ngram_head_dim;
+    uint32_t rows[16];
+    static float lut[256];
+    static int lut_ready;
+    if (!lut_ready) {
+        for (int i = 0; i < 256; i++) lut[i] = ds_e4m3_to_f32((uint8_t)i);
+        lut_ready = 1;
+    }
+    ple_step(m, L, token, m->ple_prev, rows);
+    const float sc = L->ngram_scale;
+    for (int h = 0; h < nh; h++) {
+        const uint8_t *row = ngram_row(m, L, rows[h]);
+        if (!row) continue;
+        float *dst = emb + (size_t)h * (size_t)hd;
+        for (int d = 0; d < hd; d++) dst[d] = lut[row[d]] * sc;
+    }
+}
+
 void q4_state_trace(q4_model *m, int64_t pos, const char *who) {
     if (!getenv("CWICK_Q4_STATE_TRACE")) return;
     const q4_config *c = &m->cfg;
@@ -983,6 +1033,169 @@ static void q4_gdn_range(void *argp, int64_t i0, int64_t i1) {
                 }
             }
             a->o[(size_t)vh * dv + j] = acc;
+        }
+    }
+}
+
+/* Chunked forms of the same kernels: one dispatch covers every token in the
+ * chunk, with each channel (conv) or each (value head, row half) (recurrence)
+ * walking the tokens in order inside its leaf. The sequential state update and
+ * the per-element arithmetic order are unchanged, so the result stays
+ * bit-identical to one dispatch per token; the only difference is that a
+ * 512-token chunk costs one fork/join per layer instead of 512. */
+typedef struct {
+    const float *w, *hist;
+    const float *qkv_all;
+    float *conv_all;
+    int qkv, K, n;
+} q4_conv_batch_arg;
+
+static void q4_conv_batch_range(void *argp, int64_t c0, int64_t c1) {
+    q4_conv_batch_arg *a = (q4_conv_batch_arg *)argp;
+    const int qkv = a->qkv, K = a->K, n = a->n;
+    float *hist = (float *)a->hist;
+    for (int64_t ch = c0; ch < c1; ch++) {
+        for (int t = 0; t < n; t++) {
+            double acc = (double)a->w[(size_t)ch * K + (K - 1)]
+                       * a->qkv_all[(size_t)t * qkv + ch];
+            for (int k = 0; k + 1 < K; k++) {
+                int idx = t + k;
+                float hv = idx < K - 1
+                    ? hist[(size_t)idx * qkv + ch]
+                    : a->qkv_all[(size_t)(idx - (K - 1)) * qkv + ch];
+                acc += (double)a->w[(size_t)ch * K + k] * hv;
+            }
+            a->conv_all[(size_t)t * qkv + ch] = silu((float)acc);
+        }
+        for (int k = 0; k + 1 < K; k++) {
+            int idx = n + k;
+            float hv = idx < K - 1
+                ? hist[(size_t)idx * qkv + ch]
+                : a->qkv_all[(size_t)(idx - (K - 1)) * qkv + ch];
+            hist[(size_t)k * qkv + ch] = hv;
+        }
+    }
+}
+
+typedef struct {
+    const q4_layer *L;
+    const float *conv_all, *z_all, *b_all, *a_all;
+    float *o_all;
+    float *S;
+    int kd, qkv, vd, n, dk, dv, HV, group;
+    int scalar;
+} q4_gdn_batch_arg;
+
+static void q4_gdn_batch_range(void *argp, int64_t i0, int64_t i1) {
+    q4_gdn_batch_arg *a = (q4_gdn_batch_arg *)argp;
+    const int dk = a->dk, dv = a->dv, n = a->n, qkv = a->qkv, vd = a->vd;
+    for (int64_t i = i0; i < i1; i++) {
+        int vh = (int)(i >> 1);
+        int half = (int)(i & 1);
+        int j0 = half ? dv / 2 : 0;
+        int j1 = half ? dv : dv / 2;
+        int kh = vh / a->group;
+        float a_log = a->L->lin_a_log.v[vh];
+        float dt = a->L->lin_dt_bias.v[vh];
+        float *S = a->S + (size_t)vh * dv * dk;
+        for (int t = 0; t < n; t++) {
+            const float *conv = a->conv_all + (size_t)t * qkv;
+            const float *qh = conv + (size_t)kh * dk;
+            const float *kk = conv + a->kd + (size_t)kh * dk;
+            const float *vv = conv + 2 * a->kd + (size_t)vh * dv;
+            const float *z = a->z_all + (size_t)t * vd;
+            const float *gb = a->b_all + (size_t)t * a->HV;
+            const float *ga = a->a_all + (size_t)t * a->HV;
+            float *o = a->o_all + (size_t)t * vd;
+            float g = -expf(a_log) * softplus(ga[vh] + dt);
+            float decay = expf(g);
+            float bet = sigmoid(gb[vh]);
+            (void)z;
+            for (int j = j0; j < j1; j++) {
+                float *sj = S + (size_t)j * dk;
+                float dot = 0.0f;
+#if defined(__aarch64__) && defined(__ARM_NEON__)
+                if (!a->scalar) {
+                    float32x4_t vdec = vdupq_n_f32(decay), d0 = vdupq_n_f32(0.0f),
+                                d1 = d0;
+                    for (int i2 = 0; i2 + 8 <= dk; i2 += 8) {
+                        float32x4_t s0 = vmulq_f32(vld1q_f32(sj + i2), vdec);
+                        float32x4_t s1 = vmulq_f32(vld1q_f32(sj + i2 + 4), vdec);
+                        d0 = vfmaq_f32(d0, s0, vld1q_f32(kk + i2));
+                        d1 = vfmaq_f32(d1, s1, vld1q_f32(kk + i2 + 4));
+                        vst1q_f32(sj + i2, s0);
+                        vst1q_f32(sj + i2 + 4, s1);
+                    }
+                    dot = vaddvq_f32(vaddq_f32(d0, d1));
+                    for (int i2 = dk - (dk & 7); i2 < dk; i2++) {
+                        sj[i2] *= decay;
+                        dot += sj[i2] * kk[i2];
+                    }
+                } else
+#endif
+                {
+                    for (int i2 = 0; i2 < dk; i2++) {
+                        sj[i2] *= decay;
+                        dot += sj[i2] * kk[i2];
+                    }
+                }
+                float delta = bet * (vv[j] - dot);
+                float acc = 0.0f;
+#if defined(__aarch64__) && defined(__ARM_NEON__)
+                if (!a->scalar) {
+                    float32x4_t vd2 = vdupq_n_f32(delta), e0 = vdupq_n_f32(0.0f),
+                                e1 = e0;
+                    for (int i2 = 0; i2 + 8 <= dk; i2 += 8) {
+                        float32x4_t s0 = vfmaq_f32(vld1q_f32(sj + i2),
+                                                   vld1q_f32(kk + i2), vd2);
+                        float32x4_t s1 = vfmaq_f32(vld1q_f32(sj + i2 + 4),
+                                                   vld1q_f32(kk + i2 + 4), vd2);
+                        e0 = vfmaq_f32(e0, s0, vld1q_f32(qh + i2));
+                        e1 = vfmaq_f32(e1, s1, vld1q_f32(qh + i2 + 4));
+                        vst1q_f32(sj + i2, s0);
+                        vst1q_f32(sj + i2 + 4, s1);
+                    }
+                    acc = vaddvq_f32(vaddq_f32(e0, e1));
+                    for (int i2 = dk - (dk & 7); i2 < dk; i2++) {
+                        sj[i2] += kk[i2] * delta;
+                        acc += sj[i2] * qh[i2];
+                    }
+                } else
+#endif
+                {
+                    for (int i2 = 0; i2 < dk; i2++) {
+                        sj[i2] += kk[i2] * delta;
+                        acc += sj[i2] * qh[i2];
+                    }
+                }
+                o[(size_t)vh * dv + j] = acc;
+            }
+        }
+    }
+}
+
+typedef struct {
+    const q4_layer *L;
+    const float *z_all;
+    float *o_all;
+    int HV, vd, dv, n;
+    float rms_eps;
+} q4_pf_onorm_batch_arg;
+
+static void q4_pf_onorm_batch_range(void *argp, int64_t t0, int64_t t1) {
+    q4_pf_onorm_batch_arg *a = (q4_pf_onorm_batch_arg *)argp;
+    for (int64_t t = t0; t < t1; t++) {
+        float *o = a->o_all + (size_t)t * a->vd;
+        const float *z = a->z_all + (size_t)t * a->vd;
+        for (int vh = 0; vh < a->HV; vh++) {
+            float *oh = o + (size_t)vh * a->dv;
+            float ss = 0.0f;
+            for (int j = 0; j < a->dv; j++) ss += oh[j] * oh[j];
+            float r = 1.0f / sqrtf(ss / (float)a->dv + a->rms_eps);
+            for (int j = 0; j < a->dv; j++) {
+                float gz = z[(size_t)vh * a->dv + j];
+                oh[j] = oh[j] * r * a->L->lin_norm.v[j] * sigmoid(gz);
+            }
         }
     }
 }
@@ -1236,6 +1449,22 @@ static void full_attn(q4_model *m, q4_layer *L, int l,
     /* write current position into KV cache */
     memcpy(kc + (size_t)pos * kvdim, k, (size_t)kvdim * sizeof(float));
     memcpy(vc + (size_t)pos * kvdim, v, (size_t)kvdim * sizeof(float));
+    /* QSA indexer raw key for this position (the drafter's own cache has no
+     * indexer state and is skipped). */
+    if (!kc_override && m->idxcache[l] && L->idx_qk.w) {
+        const int idim = c->index_head_dim > 0 ? c->index_head_dim : 128;
+        const int comp = c->index_compress > 0 ? c->index_compress : 4;
+        const int ioff = c->index_heads * idim;
+        if (idim > 0 && idim <= 512) {
+            float kraw[512];
+            cwick_gemv_bf16(kraw, D, idim, x,
+                            (const uint16_t *)L->idx_qk.w + (size_t)ioff * D);
+            memcpy(m->idxcache[l] + (size_t)pos * idim, kraw,
+                   (size_t)idim * sizeof(float));
+            if (((pos + 1) % comp) == 0)
+                q4_idx_block_build(m, L, l, pos / comp);
+        }
+    }
     if (fmk) fmk = q4_prof_mark(&qp_fa_proj, fmk);
 
     float *o = (float *)q4_calloc(qdim, sizeof(float));
@@ -1875,6 +2104,94 @@ static void q4_gemm_bf16(float *out, int64_t rows, int64_t k, int64_t cols,
  * result byte-for-byte identical to the token-major path — a plain sgemm
  * accumulates in a different order and changed the greedy answer in testing.
  * The elementwise gate/inject stages are unchanged in formula. */
+/* Layer-major prefill batches n tokens per call, so the elementwise stages
+ * inside the hyper-connection mix and the residual combine can run one dispatch
+ * over tokens instead of a serial loop on the calling thread. Each output
+ * element keeps the exact arithmetic and accumulation order of the serial
+ * form (per-token grouped_rms, per-d s-ascending double sum), so the batched
+ * walk stays bit-identical to the token-major path. */
+typedef struct {
+    const float *R, *normw;
+    float *xn;
+    int HD, E, HC;
+    float eps;
+} q4_pf_rms_batch_arg;
+
+static void q4_pf_rms_batch_range(void *argp, int64_t t0, int64_t t1) {
+    q4_pf_rms_batch_arg *a = (q4_pf_rms_batch_arg *)argp;
+    for (int64_t t = t0; t < t1; t++)
+        grouped_rms(a->xn + (size_t)t * a->HD, a->R + (size_t)t * a->HD,
+                    a->normw, a->HC, a->E, a->eps);
+}
+
+typedef struct {
+    float *lo;
+    int64_t n;
+} q4_pf_silu_range_arg;
+
+static void q4_pf_silu_range(void *argp, int64_t i0, int64_t i1) {
+    q4_pf_silu_range_arg *a = (q4_pf_silu_range_arg *)argp;
+    for (int64_t i = i0; i < i1; i++)
+        a->lo[i] = silu(a->lo[i] / (float)a->n);
+}
+
+typedef struct {
+    const float *gate, *xn;
+    float *mixed;
+    int E, HC, n;
+} q4_pf_hcmix_batch_arg;
+
+static void q4_pf_hcmix_batch_range(void *argp, int64_t i0, int64_t i1) {
+    q4_pf_hcmix_batch_arg *a = (q4_pf_hcmix_batch_arg *)argp;
+    const int E = a->E, HC = a->HC;
+    for (int64_t i = i0; i < i1; i++) {
+        int t = (int)(i / E), d = (int)(i % E);
+        const float *gt = a->gate + (size_t)t * (E * HC);
+        const float *xt = a->xn + (size_t)t * (E * HC);
+        double acc = 0.0;
+        for (int s = 0; s < HC; s++) {
+            int j = s * E + d;
+            acc += (double)sigmoid(gt[j]) * xt[j];
+        }
+        a->mixed[(size_t)t * E + d] = (float)(acc / HC);
+    }
+}
+
+typedef struct {
+    const float *tmp;
+    float *inj;
+    int HC, n;
+} q4_pf_inj_batch_arg;
+
+static void q4_pf_inj_batch_range(void *argp, int64_t i0, int64_t i1) {
+    q4_pf_inj_batch_arg *a = (q4_pf_inj_batch_arg *)argp;
+    for (int64_t i = i0; i < i1; i++) {
+        int t = (int)(i / a->HC), s = (int)(i % a->HC);
+        a->inj[i] = 2.0f * sigmoid(a->tmp[(size_t)t * a->HC + s] / (float)a->HC);
+    }
+}
+
+typedef struct {
+    float *R;
+    const float *out, *inj;
+    int E, HC;
+} q4_pf_combine_batch_arg;
+
+static void q4_pf_combine_batch_range(void *argp, int64_t t0, int64_t t1) {
+    q4_pf_combine_batch_arg *a = (q4_pf_combine_batch_arg *)argp;
+    const int E = a->E, HC = a->HC;
+    for (int64_t t = t0; t < t1; t++) {
+        float *R = a->R + (size_t)t * (E * HC);
+        const float *out = a->out + (size_t)t * E;
+        const float *inj = a->inj + (size_t)t * HC;
+        for (int s = 0; s < HC; s++) {
+            float *dst = R + (size_t)s * E;
+            float g = inj[s];
+            for (int d = 0; d < E; d++) dst[d] += g * out[d];
+        }
+    }
+}
+
 static void hc_mix_batch(q4_model *m, const q4_vec *norm, const q4_mat *down,
                          const q4_mat *up, const q4_mat *inject,
                          int n, const float *R, float *mixed, float *inj,
@@ -1882,9 +2199,10 @@ static void hc_mix_batch(q4_model *m, const q4_vec *norm, const q4_mat *down,
     const q4_config *c = &m->cfg;
     const int E = c->dim, HC = c->hc_count, HD = E * HC, RANK = c->hc_lowrank;
     (void)m;
-    for (int t = 0; t < n; t++)
-        grouped_rms(xn + (size_t)t * HD, R + (size_t)t * HD,
-                    norm->v, HC, E, c->rms_eps);
+    {
+        q4_pf_rms_batch_arg ra = { R, norm->v, xn, HD, E, HC, c->rms_eps };
+        cwick_pool_for(n, &ra, q4_pf_rms_batch_range);
+    }
     if (q4_pf_gemm_on()) {
         q4_gemm_bf16(lo, n, HD, RANK, xn, down->w);
     } else {
@@ -1896,7 +2214,10 @@ static void hc_mix_batch(q4_model *m, const q4_vec *norm, const q4_mat *down,
         }
         cwick_gemv_bf16_group(items, n);
     }
-    for (size_t i = 0; i < (size_t)n * RANK; i++) lo[i] = silu(lo[i] / (float)HC);
+    {
+        q4_pf_silu_range_arg sa = { lo, HC };
+        cwick_pool_for((int64_t)n * RANK, &sa, q4_pf_silu_range);
+    }
     if (q4_pf_gemm_on()) {
         q4_gemm_bf16(gate, n, RANK, HD, lo, up->w);
     } else {
@@ -1908,17 +2229,9 @@ static void hc_mix_batch(q4_model *m, const q4_vec *norm, const q4_mat *down,
         }
         cwick_gemv_bf16_group(items, n);
     }
-    for (int t = 0; t < n; t++) {
-        const float *xt = xn + (size_t)t * HD, *gt = gate + (size_t)t * HD;
-        float *mt = mixed + (size_t)t * E;
-        for (int d = 0; d < E; d++) {
-            double acc = 0.0;
-            for (int s = 0; s < HC; s++) {
-                int j = s * E + d;
-                acc += (double)sigmoid(gt[j]) * xt[j];
-            }
-            mt[d] = (float)(acc / HC);
-        }
+    {
+        q4_pf_hcmix_batch_arg ma = { gate, xn, mixed, E, HC, n };
+        cwick_pool_for((int64_t)n * E, &ma, q4_pf_hcmix_batch_range);
     }
     if (inject && inj) {
         if (q4_pf_gemm_on()) {
@@ -1932,9 +2245,10 @@ static void hc_mix_batch(q4_model *m, const q4_vec *norm, const q4_mat *down,
             }
             cwick_gemv_bf16_group(items, n);
         }
-        for (int t = 0; t < n; t++)
-            for (int s = 0; s < HC; s++)
-                inj[(size_t)t * HC + s] = 2.0f * sigmoid(tmp[(size_t)t * HC + s] / (float)HC);
+        {
+            q4_pf_inj_batch_arg ia = { tmp, inj, HC, n };
+            cwick_pool_for((int64_t)n * HC, &ia, q4_pf_inj_batch_range);
+        }
     }
 }
 
@@ -1991,63 +2305,41 @@ static void linear_attn_batch(q4_model *m, q4_layer *L, int l,
 
     if (mk) mk = q4_prof_mark(&qpf_la_proj, mk);
     const float qscale = 1.0f / sqrtf((float)dk);
-    for (int t = 0; t < n; t++) {
-        const float *qkv_v = qkv_all + (size_t)t * qkv;
-        const float *z = z_all + (size_t)t * vd;
-        const float *bb = b_all + (size_t)t * HV;
-        const float *aa = a_all + (size_t)t * HV;
-        float *conv = conv_all + (size_t)t * qkv;
-        float *o = o_all + (size_t)t * vd;
+    {
         const float *hist = m->conv_state[l];
-        /* One channel per item: the taps and the accumulation order are the
-         * token-major path's, only the dispatch is shared. */
-        {
-            q4_conv_arg ca = { L->lin_conv.v, hist, qkv_v, conv, qkv, K };
-            if (q4_conv_para_wanted())
-                cwick_pool_for(qkv, &ca, q4_conv_range);
-            else
-                q4_conv_range(&ca, 0, qkv);
-        }
-        for (int j = 0; j < K - 2; j++)
-            memmove((float *)(hist + (size_t)j * qkv), hist + (size_t)(j + 1) * qkv,
-                    (size_t)qkv * sizeof(float));
-        if (K >= 2)
-            memcpy((float *)(hist + (size_t)(K - 2) * qkv), qkv_v, (size_t)qkv * sizeof(float));
+        q4_conv_batch_arg cb = { L->lin_conv.v, hist, qkv_all, conv_all,
+                                 qkv, K, n };
+        if (q4_conv_para_wanted())
+            cwick_pool_for(qkv, &cb, q4_conv_batch_range);
+        else
+            q4_conv_batch_range(&cb, 0, qkv);
+    }
+    for (int t = 0; t < n; t++) {
+        float *conv = conv_all + (size_t)t * qkv;
         for (int h = 0; h < HK; h++) {
             l2_norm(conv + (size_t)h * dk, dk, c->l2_eps);
             l2_norm(conv + kd + (size_t)h * dk, dk, c->l2_eps);
             for (int i = 0; i < dk; i++) conv[(size_t)h * dk + i] *= qscale;
         }
-        if (mk) mk = q4_prof_mark(&qpf_la_conv, mk);
-        const float *q = conv, *k = conv + kd, *v = conv + 2 * kd;
-        /* The delta-rule update is serial in time but not in the value head:
-         * every (vh, j) entry owns a disjoint slice of `ssm_state`. The
-         * token-major path has always split that over the pool; this batched
-         * walk was doing 32 heads x 128 rows on the calling thread, which is
-         * 2.9 ms of the 10.5 ms a prefill token costs. Same worker, same
-         * arithmetic, one dispatch per token. */
-        {
-            q4_gdn_arg ga = { L, q, k, v, z, bb, aa, o, m->ssm_state[l],
-                              dk, dv, HV / HK, q4_rec_scalar_wanted() };
-            if (q4_rec_para_wanted())
-                cwick_pool_for_items((int64_t)HV * 2, &ga, q4_gdn_range);
-            else
-                q4_gdn_range(&ga, 0, (int64_t)HV * 2);
-        }
-        if (mk) mk = q4_prof_mark(&qpf_la_rec, mk);
-        for (int vh = 0; vh < HV; vh++) {
-            float *oh = o + (size_t)vh * dv;
-            float ss = 0.0f;
-            for (int j = 0; j < dv; j++) ss += oh[j] * oh[j];
-            float r = 1.0f / sqrtf(ss / (float)dv + c->rms_eps);
-            for (int j = 0; j < dv; j++) {
-                float gz = z[(size_t)vh * dv + j];
-                oh[j] = oh[j] * r * L->lin_norm.v[j] * sigmoid(gz);
-            }
-        }
-        if (mk) mk = q4_prof_mark(&qpf_la_onorm, mk);
-        (void)pos;   /* conv/state recurrences carry position implicitly */
     }
+    if (mk) mk = q4_prof_mark(&qpf_la_conv, mk);
+    {
+        q4_gdn_batch_arg ga = { L, conv_all, z_all, b_all, a_all, o_all,
+                                m->ssm_state[l], kd, qkv, vd, n, dk, dv,
+                                HV, HV / HK, q4_rec_scalar_wanted() };
+        if (q4_rec_para_wanted())
+            cwick_pool_for_items((int64_t)HV * 2, &ga, q4_gdn_batch_range);
+        else
+            q4_gdn_batch_range(&ga, 0, (int64_t)HV * 2);
+    }
+    if (mk) mk = q4_prof_mark(&qpf_la_rec, mk);
+    {
+        q4_pf_onorm_batch_arg oa = { L, z_all, o_all, HV, vd, dv, n,
+                                     c->rms_eps };
+        cwick_pool_for(n, &oa, q4_pf_onorm_batch_range);
+    }
+    if (mk) mk = q4_prof_mark(&qpf_la_onorm, mk);
+    (void)pos;   /* conv/state recurrences carry position implicitly */
     if (q4_pf_gemm_on()) {
         q4_gemm_bf16(out, n, vd, D, o_all, L->lin_o.w);
     } else {
@@ -2197,6 +2489,25 @@ static void full_attn_batch(q4_model *m, q4_layer *L, int l,
         for (int h = 0; h < KVH; h++) rope_apply(k + (size_t)h * HD, RD, rc, rs);
         memcpy(m->kcache[l] + (size_t)ppos * kvdim, k, (size_t)kvdim * sizeof(float));
         memcpy(m->vcache[l] + (size_t)ppos * kvdim, v, (size_t)kvdim * sizeof(float));
+    }
+    /* QSA indexer raw keys: project the key half of index_qk_proj only. The
+     * query half is only needed when selecting blocks, which the dense
+     * prefill does not do; decode reads it from the cache. */
+    if (m->idxcache[l] && L->idx_qk.w) {
+        const int idim = c->index_head_dim > 0 ? c->index_head_dim : 128;
+        const int comp = c->index_compress > 0 ? c->index_compress : 4;
+        const int ioff = c->index_heads * idim;
+        float *idxk_all = cwick_xmalloc(nb * (size_t)idim * sizeof(float));
+        q4_gemm_bf16(idxk_all, n, D, idim, x,
+                     (const uint16_t *)L->idx_qk.w + (size_t)ioff * D);
+        for (int t = 0; t < n; t++)
+            memcpy(m->idxcache[l] + (size_t)(pos + t) * idim,
+                   idxk_all + (size_t)t * idim, (size_t)idim * sizeof(float));
+        free(idxk_all);
+        int64_t b0 = pos / comp;
+        int64_t b1 = (pos + n) / comp - 1;
+        for (int64_t b = b0; b <= b1; b++)
+            if ((b + 1) * comp <= pos + n) q4_idx_block_build(m, L, l, b);
     }
     if (mk) mk = q4_prof_mark(&qpf_fa_rope, mk);
     /* GPU flash-attention over the same qg_all/o_all the CPU loop would read
@@ -2969,16 +3280,20 @@ static int q4_model_forward_prefill_layer(q4_model *m, const int32_t *ids, int n
         else
             full_attn_batch(m, L, l, mixed, blk, pos, n);
         pfmark = q4_prof_mark(&qpf_mixer, pfmark);
-        for (int t = 0; t < n; t++)
-            hc_combine(m, R + (size_t)t * HD, blk + (size_t)t * D, inj + (size_t)t * HC);
+        {
+            q4_pf_combine_batch_arg ca = { R, blk, inj, D, HC };
+            cwick_pool_for(n, &ca, q4_pf_combine_batch_range);
+        }
         pfmark = q4_prof_mark(&qpf_combine, pfmark);
         hc_mix_batch(m, &L->hc_ffn_norm, &L->hc_ffn_down, &L->hc_ffn_up,
                      &L->hc_ffn_inj, n, R, mixed, inj, xn, lo, gate, tmp);
         pfmark = q4_prof_mark(&qpf_ffn_mix, pfmark);
         moe_layer_batch(m, L, mixed, blk, n);
         pfmark = q4_prof_mark(&qpf_moe, pfmark);
-        for (int t = 0; t < n; t++)
-            hc_combine(m, R + (size_t)t * HD, blk + (size_t)t * D, inj + (size_t)t * HC);
+        {
+            q4_pf_combine_batch_arg ca = { R, blk, inj, D, HC };
+            cwick_pool_for(n, &ca, q4_pf_combine_batch_range);
+        }
     }
     /* Only the last token's logits are consumed by the caller. */
     {

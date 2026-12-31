@@ -113,6 +113,7 @@ apps/**/*.sqlite3
 /sample.txt
 /output/
 /input/
+/datasets/
 
 # Methodology notes for building this kind of runtime, kept locally: the
 # markdown is long-lived reference material for whoever works on the engine,

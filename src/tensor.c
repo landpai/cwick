@@ -163,6 +163,55 @@ static inline float32x4_t bf16_hi(uint16x8_t h) {
 }
 #endif
 
+#if defined(__x86_64__)
+#include <immintrin.h>
+
+/* Runtime dispatch keeps the binary runnable on older x86_64 hosts while
+ * using the full AVX2+FMA width on machines that expose them. */
+static int cwick_x86_avx2_fma(void) {
+    static int have = -1;
+    if (have < 0)
+        have = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) ? 1 : 0;
+    return have;
+}
+
+/* 16 bf16 weights -> two f32 vectors: widening unsigned 16->32 then shifting
+ * left by 16 bits reproduces the exact bf16 bit pattern, as on NEON. Four
+ * independent FMA chains hide the 4-cycle latency on Intel cores. */
+__attribute__((target("avx2,fma")))
+static void gemv_bf16_one_avx2(const uint16_t *row, const float *in,
+                               float *out, int64_t k) {
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+    int64_t j = 0;
+    for (; j + 32 <= k; j += 32) {
+        __m128i h0 = _mm_loadu_si128((const __m128i *)(row + j));
+        __m128i h1 = _mm_loadu_si128((const __m128i *)(row + j + 8));
+        __m128i h2 = _mm_loadu_si128((const __m128i *)(row + j + 16));
+        __m128i h3 = _mm_loadu_si128((const __m128i *)(row + j + 24));
+        __m256 w0 = _mm256_castsi256_ps(
+            _mm256_slli_epi32(_mm256_cvtepu16_epi32(h0), 16));
+        __m256 w1 = _mm256_castsi256_ps(
+            _mm256_slli_epi32(_mm256_cvtepu16_epi32(h1), 16));
+        __m256 w2 = _mm256_castsi256_ps(
+            _mm256_slli_epi32(_mm256_cvtepu16_epi32(h2), 16));
+        __m256 w3 = _mm256_castsi256_ps(
+            _mm256_slli_epi32(_mm256_cvtepu16_epi32(h3), 16));
+        a0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(in + j), a0);
+        a1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(in + j + 8), a1);
+        a2 = _mm256_fmadd_ps(w2, _mm256_loadu_ps(in + j + 16), a2);
+        a3 = _mm256_fmadd_ps(w3, _mm256_loadu_ps(in + j + 24), a3);
+    }
+    __m256 s = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
+    __m128 t = _mm_add_ps(_mm256_castps256_ps128(s), _mm256_extractf128_ps(s, 1));
+    t = _mm_add_ps(t, _mm_movehl_ps(t, t));
+    t = _mm_add_ss(t, _mm_shuffle_ps(t, t, 1));
+    float acc = _mm_cvtss_f32(t);
+    for (; j < k; j++) acc += cwick_bf16_fast(row[j]) * in[j];
+    *out = acc;
+}
+#endif
+
 typedef struct {
     const void *w;
     const float *in;
@@ -181,6 +230,9 @@ typedef struct {
 static void gemv_bf16_one(const uint16_t *w, const float *in, float *out,
                           int64_t c, int64_t k) {
     const uint16_t *row = w + (size_t)c * (size_t)k;
+#if defined(__x86_64__)
+    if (cwick_x86_avx2_fma()) { gemv_bf16_one_avx2(row, in, out + c, k); return; }
+#endif
 #if defined(CWICK_BF16_VEC)
     float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
     float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
